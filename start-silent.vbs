@@ -1,6 +1,6 @@
 Option Explicit
 
-' Focus-Line · silent Windows launcher
+' Focus-Line - silent Windows launcher
 ' Double-click this file (or put a shortcut in shell:startup) to start the
 ' desktop clothesline without a console window.
 
@@ -24,8 +24,8 @@ Else
   If fso.FileExists(fallback) Then
     shell.Run "cmd.exe /c """ & fallback & """ .", 0, False
   Else
-    MsgBox "尚未安装 Electron。" & vbCrLf & vbCrLf & _
-      "请先在项目目录运行：" & vbCrLf & "npm install", _
+    MsgBox "Electron is not installed yet." & vbCrLf & vbCrLf & _
+      "Please run in the project folder first:" & vbCrLf & "npm install", _
       vbExclamation, "Focus-Line"
   End If
 End If
