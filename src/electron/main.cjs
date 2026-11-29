@@ -34,6 +34,7 @@ const EDGE_DWELL_MS = 95;
 const DROP_ZONE_HEIGHT = 365;
 const EDGE_INSET = 48;
 const RETRACT_GRACE_MS = 420;
+const HIDE_AFTER_RETRACT_MS = 520;
 
 const PEEK_MS = {
   note_added: 4200,
@@ -48,6 +49,7 @@ let store = null;
 let targetPort = sanitizePort(process.env.FOCUS_LINE_PORT);
 let cursorTimer = null;
 let externalSyncTimer = null;
+let hideWindowTimer = null;
 let currentCount = 0;
 let triggerSince = 0;
 let triggerActive = false;
@@ -66,7 +68,7 @@ let screenHandlers = [];
 const overlayState = {
   isOpen: false,
   isPinned: false,
-  showHandle: true,
+  showHandle: false,
   isComposing: false,
   isInteractive: false,
   peekUntil: 0,
@@ -132,6 +134,53 @@ function isWindowUsable() {
   return Boolean(mainWindow && !mainWindow.isDestroyed());
 }
 
+function cancelHideWindow() {
+  if (hideWindowTimer) {
+    clearTimeout(hideWindowTimer);
+    hideWindowTimer = null;
+  }
+}
+
+function ensureWindowVisible() {
+  cancelHideWindow();
+  if (!isWindowUsable()) return;
+  if (!mainWindow.isVisible()) {
+    try {
+      mainWindow.showInactive();
+    } catch {
+      // Ignore window-manager races while revealing.
+    }
+  }
+  try {
+    mainWindow.setAlwaysOnTop(true, "screen-saver");
+  } catch {
+    // Ignore transient window-manager failures.
+  }
+}
+
+function scheduleHideWindowIfIdle() {
+  cancelHideWindow();
+  if (
+    !overlayState.isOpen &&
+    !overlayState.showHandle &&
+    !overlayState.isPinned &&
+    !overlayState.isComposing
+  ) {
+    hideWindowTimer = setTimeout(() => {
+      hideWindowTimer = null;
+      if (
+        isWindowUsable() &&
+        !overlayState.isOpen &&
+        !overlayState.showHandle &&
+        !overlayState.isPinned &&
+        !overlayState.isComposing
+      ) {
+        mainWindow.hide();
+      }
+    }, HIDE_AFTER_RETRACT_MS);
+  }
+}
+
 function sendToRenderer(channel, payload) {
   if (!isWindowUsable()) return;
   const contents = mainWindow.webContents;
@@ -175,6 +224,7 @@ function showClothesline(reason = "manual", payload = null, durationMs = 0) {
   overlayState.reason = reason;
   overlayState.payload = payload ?? null;
   graceDeadline = 0;
+  ensureWindowVisible();
   sendState(true);
 }
 
@@ -195,6 +245,7 @@ function retractClothesline(reason = "leave", { force = false } = {}) {
   graceDeadline = 0;
   applyMouseInteractivity();
   sendState(true);
+  scheduleHideWindowIfIdle();
 }
 
 function setPinned(nextPinned) {
@@ -210,6 +261,11 @@ function setPinned(nextPinned) {
 
 function setShowHandle(nextShowHandle) {
   overlayState.showHandle = Boolean(nextShowHandle);
+  if (overlayState.showHandle) {
+    ensureWindowVisible();
+  } else if (!overlayState.isOpen) {
+    scheduleHideWindowIfIdle();
+  }
   sendState(true);
   rebuildTrayMenu();
 }
@@ -511,6 +567,10 @@ async function createOverlayWindow() {
     ...frame,
     transparent: true,
     frame: false,
+    thickFrame: false,
+    roundedCorners: false,
+    title: "",
+    autoHideMenuBar: true,
     alwaysOnTop: true,
     skipTaskbar: true,
     hasShadow: false,
@@ -532,6 +592,10 @@ async function createOverlayWindow() {
   });
 
   mainWindow.setAlwaysOnTop(true, "screen-saver");
+  mainWindow.on("page-title-updated", (event) => {
+    event.preventDefault();
+  });
+  mainWindow.setTitle("");
   try {
     mainWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
   } catch {
@@ -545,6 +609,7 @@ async function createOverlayWindow() {
   const revealOnce = () => {
     if (shown || !isWindowUsable() || quitting) return;
     shown = true;
+    if (!overlayState.isOpen && !overlayState.showHandle) return;
     try {
       mainWindow.showInactive();
     } catch {
@@ -599,12 +664,7 @@ function pollCursor() {
   const bounds = primaryDisplayBounds();
   displayBounds = bounds;
 
-  let winBounds;
-  try {
-    winBounds = mainWindow.getBounds();
-  } catch {
-    return;
-  }
+  const winBounds = computeWindowFrame(bounds);
 
   let point;
   try {
@@ -943,6 +1003,7 @@ function cleanupScreenListeners() {
 
 async function shutdown() {
   quitting = true;
+  cancelHideWindow();
   if (cursorTimer) {
     clearInterval(cursorTimer);
     cursorTimer = null;
@@ -996,6 +1057,7 @@ function registerAppLifecycle() {
   app.on("before-quit", (event) => {
     if (shutdownComplete) return;
     event.preventDefault();
+    cancelHideWindow();
     if (shutdownStarted) return;
     shutdownStarted = true;
     void shutdown().finally(() => {
