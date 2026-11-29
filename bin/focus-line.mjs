@@ -1,0 +1,586 @@
+#!/usr/bin/env node
+/**
+ * Focus-Line CLI.
+ *
+ * Talks to the running local API first (so a desktop clothesline animates
+ * live). If the API is offline, every command except `peek` transparently
+ * falls back to the local FocusStore.
+ */
+
+import path from "node:path";
+
+import {
+  FocusStore,
+  MAX_SLOTS,
+  VALID_COLORS,
+} from "../src/core/store.mjs";
+
+const ENV_PORT = Number.parseInt(process.env.FOCUS_LINE_PORT ?? "", 10);
+const DEFAULT_PORT =
+  Number.isInteger(ENV_PORT) && ENV_PORT >= 1 && ENV_PORT <= 65535
+    ? ENV_PORT
+    : 17373;
+const HTTP_TIMEOUT_MS = 700;
+
+const USAGE = `Focus-Line 晾衣绳专注便签 CLI
+
+用法:
+  focus-line <command> [options]
+
+命令:
+  list                      查看当前专注便签（0..3 张）
+  add <title>               添加一张便签
+  check                     检查是否还有空位；满时打印提醒
+  done <idOrSlot>           完成一张便签
+  remove <idOrSlot>         移除一张便签（不写入完成历史）
+  peek                      触发桌面晾衣绳预览
+  history                   查看最近的完成历史
+  help                      显示本帮助
+
+add 选项:
+  --detail <text>           便签说明（最多 200 字）
+  --source <name>           来源（默认 manual）
+  --color <color>           cream | sage | apricot
+  --slot <1|2|3>            指定空位；已占用时自动选择最小空位
+
+全局选项:
+  --json                    输出结构化 JSON
+  --port <num>              API 端口（默认 17373）
+  --data-dir <path>         离线模式的数据目录
+
+退出码:
+  0  成功
+  1  参数错误或便签未找到
+  2  晾衣绳已满（CLOTHESLINE_FULL）
+`;
+
+class CliError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "CliError";
+  }
+}
+
+function writeStream(stream, text) {
+  return new Promise((resolve, reject) => {
+    stream.write(text, (error) => {
+      if (error) reject(error);
+      else resolve();
+    });
+  });
+}
+
+function writeStdout(text) {
+  return writeStream(process.stdout, text);
+}
+
+function writeStderr(text) {
+  return writeStream(process.stderr, text);
+}
+
+function parseGlobalArgs(argv) {
+  const options = {
+    json: false,
+    port: DEFAULT_PORT,
+    dataDir: null,
+    command: null,
+    args: [],
+    help: false,
+  };
+
+  for (let index = 0; index < argv.length; index += 1) {
+    const arg = argv[index];
+
+    if (arg === "--json") {
+      options.json = true;
+      continue;
+    }
+
+    if (arg === "--help" || arg === "-h") {
+      options.help = true;
+      continue;
+    }
+
+    if (arg === "--port" || arg.startsWith("--port=")) {
+      const value = arg === "--port" ? argv[++index] : arg.slice("--port=".length);
+      if (value === undefined) {
+        throw new CliError("--port 需要一个数字");
+      }
+      const parsed = Number(value);
+      if (!Number.isInteger(parsed) || parsed < 1 || parsed > 65535) {
+        throw new CliError(`无效端口：${value}`);
+      }
+      options.port = parsed;
+      continue;
+    }
+
+    if (arg === "--data-dir" || arg.startsWith("--data-dir=")) {
+      const value =
+        arg === "--data-dir" ? argv[++index] : arg.slice("--data-dir=".length);
+      if (value === undefined || value.trim() === "") {
+        throw new CliError("--data-dir 需要一个路径");
+      }
+      options.dataDir = path.resolve(value);
+      continue;
+    }
+
+    if (!options.command) {
+      options.command = arg;
+    } else {
+      options.args.push(arg);
+    }
+  }
+
+  return options;
+}
+
+function readOptionValue(args, index, name) {
+  const value = args[index];
+  if (value === undefined) {
+    throw new CliError(`${name} 需要一个值`);
+  }
+  return value;
+}
+
+function parseAddArgs(args) {
+  const parsed = {
+    detail: undefined,
+    source: undefined,
+    color: undefined,
+    slot: undefined,
+  };
+  const positionals = [];
+
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index];
+    const equalsIndex = arg.indexOf("=");
+    const key =
+      arg.startsWith("--") && arg.length > 2
+        ? arg.slice(2, equalsIndex === -1 ? undefined : equalsIndex)
+        : null;
+
+    if (key && ["detail", "source", "color", "slot"].includes(key)) {
+      const value =
+        equalsIndex === -1
+          ? readOptionValue(args, ++index, `--${key}`)
+          : arg.slice(equalsIndex + 1);
+      parsed[key] = value;
+      continue;
+    }
+
+    if (arg.startsWith("--")) {
+      throw new CliError(`未知参数：${arg}`);
+    }
+
+    positionals.push(arg);
+  }
+
+  const title = positionals.join(" ").trim();
+  if (!title) {
+    throw new CliError("add 需要一个标题，例如：focus-line add \"完成项目提案\"");
+  }
+
+  if (parsed.slot !== undefined) {
+    const slot = Number(parsed.slot);
+    if (!Number.isInteger(slot) || slot < 1 || slot > MAX_SLOTS) {
+      throw new CliError("--slot 必须是 1、2 或 3");
+    }
+    parsed.slot = slot;
+  }
+
+  if (parsed.color !== undefined && !VALID_COLORS.includes(parsed.color)) {
+    throw new CliError(`--color 必须是：${VALID_COLORS.join(" / ")}`);
+  }
+
+  return { title, ...parsed };
+}
+
+function parseHistoryArgs(args) {
+  let limit = 20;
+
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index];
+    if (arg === "--limit" || arg.startsWith("--limit=")) {
+      const value =
+        arg === "--limit" ? readOptionValue(args, ++index, "--limit") : arg.slice("--limit=".length);
+      const parsed = Number.parseInt(value, 10);
+      if (!Number.isInteger(parsed) || parsed < 1) {
+        throw new CliError(`无效的 --limit：${value}`);
+      }
+      limit = Math.min(parsed, 100);
+      continue;
+    }
+    throw new CliError(`未知参数：${arg}`);
+  }
+
+  return { limit };
+}
+
+async function httpJson(port, pathname, { method = "GET", body } = {}) {
+  const headers = {};
+  if (body !== undefined) {
+    headers["Content-Type"] = "application/json";
+  }
+
+  const response = await fetch(`http://127.0.0.1:${port}${pathname}`, {
+    method,
+    headers,
+    body: body === undefined ? undefined : JSON.stringify(body),
+    signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
+  });
+
+  const text = await response.text();
+  if (!text.trim()) return {};
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new Error(`Focus-Line API 返回了非法 JSON（HTTP ${response.status}）`);
+  }
+}
+
+function localStore(options) {
+  return new FocusStore({ dataDir: options.dataDir || undefined });
+}
+
+async function callWithFallback(options, httpCall, localCall) {
+  try {
+    return await httpCall();
+  } catch {
+    return await localCall();
+  }
+}
+
+function resultExitCode(result) {
+  if (!result) return 1;
+  if (result.code === "CLOTHESLINE_FULL") return 2;
+  if (result.ok === false) return 1;
+  return 0;
+}
+
+function errorText(result) {
+  return `错误：${result.error || result.code || "未知错误"}\n`;
+}
+
+function formatList(result) {
+  if (!result.ok) return errorText(result);
+  const lines = [`晾衣绳上的专注便签（${result.count}/${result.maxSlots}）`];
+  if (!result.notes || result.notes.length === 0) {
+    lines.push("  （空的）");
+  } else {
+    for (const note of result.notes) {
+      lines.push(`  [${note.slot}] ${note.title}  · ${note.color}`);
+      if (note.detail) lines.push(`      ${note.detail}`);
+    }
+  }
+  lines.push(
+    `剩余空位：${result.remainingSlots}/${result.maxSlots}`,
+    result.statusMessage || "",
+  );
+  return `${lines.filter(Boolean).join("\n")}\n`;
+}
+
+function formatFullReminder(reminder, attemptedTask) {
+  if (!reminder) return "晾衣绳已满（3/3），先完成眼前的事。\n";
+  return [
+    reminder.headline,
+    attemptedTask ? `被拒绝的新任务：${attemptedTask}` : "",
+    "",
+    `给 AI 智能体：${reminder.agentMessage}`,
+    "",
+    `语音播报：${reminder.spokenText}`,
+    "",
+    `桌面提示：${reminder.uiToast}`,
+    "",
+    "先完成或移除一张便签，再考虑新任务。",
+  ]
+    .filter((line) => line !== undefined)
+    .join("\n")
+    .concat("\n");
+}
+
+function formatCheck(result) {
+  if (!result.ok) return errorText(result);
+  if (!result.isFull) {
+    return `可以添加。当前 ${result.count}/${result.maxSlots}，还剩 ${result.remainingSlots} 个空位。\n`;
+  }
+  return formatFullReminder(result.reminder);
+}
+
+function formatAdd(result) {
+  if (!result.ok && result.code !== "CLOTHESLINE_FULL") {
+    return errorText(result);
+  }
+  if (result.code === "CLOTHESLINE_FULL") {
+    return formatFullReminder(result.reminder, result.attemptedTask);
+  }
+  return [
+    result.agentMessage || "便签已添加。",
+    "",
+    `[${result.note.slot}] ${result.note.title}  · ${result.note.color}`,
+    `当前 ${result.count}/${result.maxSlots}，剩余空位：${result.remainingSlots}`,
+  ].join("\n").concat("\n");
+}
+
+function formatCompleted(result) {
+  return [
+    result.agentMessage || `已完成：${result.note.title}`,
+    `当前 ${result.count}/${result.maxSlots}，剩余空位：${result.remainingSlots}`,
+  ].join("\n").concat("\n");
+}
+
+function formatRemoved(result) {
+  return [
+    `已从晾衣绳取下面签 [${result.note.slot}] ${result.note.title}。`,
+    `当前 ${result.count}/${result.maxSlots}，剩余空位：${result.remainingSlots}`,
+  ].join("\n").concat("\n");
+}
+
+function formatHistory(result) {
+  if (!result.ok) return errorText(result);
+  if (!result.history || result.history.length === 0) {
+    return "还没有完成记录。\n";
+  }
+  const lines = ["最近完成的便签："];
+  for (const entry of result.history) {
+    lines.push(
+      `  [${entry.slot}] ${entry.title}  · 完成于 ${entry.completedAt || "未知时间"}`,
+    );
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+async function runList(options) {
+  const result = await callWithFallback(
+    options,
+    () => httpJson(options.port, "/api/notes"),
+    () => localStore(options).listNotes(),
+  );
+  return { result, human: formatList(result) };
+}
+
+async function runCheck(options) {
+  const result = await callWithFallback(
+    options,
+    () => httpJson(options.port, "/api/guard"),
+    () => localStore(options).checkCapacity(),
+  );
+  return { result, human: formatCheck(result) };
+}
+
+async function runAdd(options, args) {
+  const parsed = parseAddArgs(args);
+  const payload = {
+    title: parsed.title,
+    detail: parsed.detail,
+    source: parsed.source,
+    color: parsed.color,
+    slot: parsed.slot,
+  };
+
+  const result = await callWithFallback(
+    options,
+    () => httpJson(options.port, "/api/notes", { method: "POST", body: payload }),
+    () => localStore(options).addNote(payload),
+  );
+
+  return { result, human: formatAdd(result) };
+}
+
+async function runDone(options, args) {
+  if (args.length !== 1) {
+    throw new CliError("done 需要一个便签 id 或 slot（1/2/3）");
+  }
+  const target = args[0];
+
+  const result = await callWithFallback(
+    options,
+    () =>
+      httpJson(
+        options.port,
+        `/api/notes/${encodeURIComponent(target)}/complete`,
+        { method: "POST" },
+      ),
+    () => localStore(options).completeNote(target),
+  );
+
+  return {
+    result,
+    human: result.ok ? formatCompleted(result) : `错误：${result.error}\n`,
+  };
+}
+
+async function runRemove(options, args) {
+  if (args.length !== 1) {
+    throw new CliError("remove 需要一个便签 id 或 slot（1/2/3）");
+  }
+  const target = args[0];
+
+  const result = await callWithFallback(
+    options,
+    () =>
+      httpJson(options.port, `/api/notes/${encodeURIComponent(target)}`, {
+        method: "DELETE",
+      }),
+    () => localStore(options).removeNote(target),
+  );
+
+  return {
+    result,
+    human: result.ok ? formatRemoved(result) : `错误：${result.error}\n`,
+  };
+}
+
+async function runHistory(options, args) {
+  const { limit } = parseHistoryArgs(args);
+
+  const result = await callWithFallback(
+    options,
+    () => httpJson(options.port, `/api/history?limit=${limit}`),
+    () => localStore(options).getHistory(limit),
+  );
+
+  return { result, human: formatHistory(result) };
+}
+
+async function runPeek(options, args) {
+  if (args.length !== 0) {
+    throw new CliError("peek 不接受额外参数");
+  }
+
+  let result;
+  try {
+    result = await httpJson(options.port, "/api/ui/peek", {
+      method: "POST",
+      body: { reason: "cli_peek" },
+    });
+  } catch {
+    result = {
+      ok: false,
+      status: 503,
+      code: "API_UNAVAILABLE",
+      error:
+        "桌面 API 未运行，peek 需要先启动 focus-line API（npm run api）或桌面应用。",
+    };
+  }
+
+  return {
+    result,
+    human: result.ok
+      ? "已触发晾衣绳预览。\n"
+      : `错误：${result.error}\n`,
+  };
+}
+
+async function dispatch(options) {
+  const args = options.args;
+
+  switch (options.command) {
+    case "list":
+      if (args.length !== 0) throw new CliError("list 不接受额外参数");
+      return runList(options);
+    case "check":
+      if (args.length !== 0) throw new CliError("check 不接受额外参数");
+      return runCheck(options);
+    case "add":
+      return runAdd(options, args);
+    case "done":
+      return runDone(options, args);
+    case "remove":
+      return runRemove(options, args);
+    case "history":
+      return runHistory(options, args);
+    case "peek":
+      return runPeek(options, args);
+    default:
+      throw new CliError(`未知命令：${options.command}`);
+  }
+}
+
+async function main() {
+  let options;
+  try {
+    options = parseGlobalArgs(process.argv.slice(2));
+  } catch (error) {
+    const json = process.argv.includes("--json");
+    if (json) {
+      await writeStdout(
+        `${JSON.stringify(
+          {
+            ok: false,
+            code: "INVALID_ARGUMENTS",
+            status: 400,
+            error: error.message,
+          },
+          null,
+          2,
+        )}\n`,
+      );
+    } else {
+      await writeStderr(`错误：${error.message}\n\n${USAGE}`);
+    }
+    return 1;
+  }
+
+  if (options.help || !options.command || options.command === "help") {
+    await writeStdout(USAGE);
+    return 0;
+  }
+
+  let outcome;
+  try {
+    outcome = await dispatch(options);
+  } catch (error) {
+    if (error instanceof CliError) {
+      if (options.json) {
+        await writeStdout(
+          `${JSON.stringify(
+            {
+              ok: false,
+              code: "INVALID_ARGUMENTS",
+              status: 400,
+              error: error.message,
+            },
+            null,
+            2,
+          )}\n`,
+        );
+      } else {
+        await writeStderr(`错误：${error.message}\n\n${USAGE}`);
+      }
+      return 1;
+    }
+
+    if (options.json) {
+      await writeStdout(
+        `${JSON.stringify(
+          {
+            ok: false,
+            code: "CLI_ERROR",
+            status: 1,
+            error: error.message,
+          },
+          null,
+          2,
+        )}\n`,
+      );
+    } else {
+      await writeStderr(`错误：${error.message}\n`);
+    }
+    return 1;
+  }
+
+  const { result, human } = outcome;
+
+  if (options.json) {
+    await writeStdout(`${JSON.stringify(result, null, 2)}\n`);
+  } else if (result.ok === false) {
+    await writeStderr(human);
+  } else {
+    await writeStdout(human);
+  }
+
+  return resultExitCode(result);
+}
+
+const exitCode = await main();
+process.exit(exitCode);

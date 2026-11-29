@@ -1,0 +1,24 @@
+{
+  "name": "focus-line",
+  "version": "1.0.0",
+  "description": "Focus-Line (晾衣绳专注便签) - a minimalist 3-note focus guardrail for humans and AI agents.",
+  "type": "module",
+  "main": "src/electron/main.cjs",
+  "bin": {
+    "focus-line": "./bin/focus-line.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "api": "node src/server/start-api.mjs",
+    "cli": "node bin/focus-line.mjs",
+    "mcp": "node src/mcp/server.mjs",
+    "start": "electron ."
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "devDependencies": {
+    "electron": "^35.0.0"
+  },
+  "license": "MIT"
+}

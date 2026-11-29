@@ -1,0 +1,879 @@
+/**
+ * Focus-Line local HTTP + SSE API.
+ *
+ * The API is deliberately dependency-free so the Electron overlay, the CLI,
+ * the MCP server and browser previews can all talk to the same tiny service.
+ */
+
+import http from "node:http";
+import { promises as fs } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { MAX_SLOTS } from "../core/store.mjs";
+import { buildFullReminder } from "../core/messages.mjs";
+
+export const DEFAULT_PORT = 17373;
+
+const PROJECT_ROOT = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  "..",
+  "..",
+);
+
+const CORS_HEADERS = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "GET,POST,PATCH,DELETE,OPTIONS",
+  "Access-Control-Allow-Headers": "Content-Type",
+};
+
+const STORE_EVENTS = [
+  "note_added",
+  "note_completed",
+  "note_removed",
+  "note_updated",
+  "limit_rejected",
+];
+
+const MIME_TYPES = {
+  ".html": "text/html; charset=utf-8",
+  ".htm": "text/html; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".mjs": "text/javascript; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".gif": "image/gif",
+  ".webp": "image/webp",
+  ".ico": "image/x-icon",
+  ".woff": "font/woff",
+  ".woff2": "font/woff2",
+  ".txt": "text/plain; charset=utf-8",
+  ".map": "application/json; charset=utf-8",
+};
+
+const MAX_BODY_BYTES = 1024 * 1024;
+
+class HttpError extends Error {
+  constructor(status, code, message) {
+    super(message);
+    this.name = "HttpError";
+    this.status = status;
+    this.code = code;
+  }
+}
+
+function setCors(res) {
+  for (const [name, value] of Object.entries(CORS_HEADERS)) {
+    res.setHeader(name, value);
+  }
+}
+
+function sendJson(res, status, payload) {
+  if (res.writableEnded || res.destroyed) return;
+  const body = Buffer.from(JSON.stringify(payload), "utf8");
+  res.writeHead(status, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Content-Length": body.length,
+  });
+  res.end(body);
+}
+
+function methodNotAllowed(res, allow) {
+  res.setHeader("Allow", allow);
+  sendJson(res, 405, {
+    ok: false,
+    code: "METHOD_NOT_ALLOWED",
+    error: `该方法不被支持，请使用：${allow}`,
+  });
+}
+
+function notFound(res, message = "接口不存在") {
+  sendJson(res, 404, {
+    ok: false,
+    code: "NOT_FOUND",
+    error: message,
+  });
+}
+
+function mimeFor(file) {
+  return (
+    MIME_TYPES[path.extname(file).toLowerCase()] ||
+    "application/octet-stream"
+  );
+}
+
+function readJsonBody(req) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    let tooLarge = false;
+    const chunks = [];
+
+    req.on("data", (chunk) => {
+      size += chunk.length;
+      if (size > MAX_BODY_BYTES) {
+        tooLarge = true;
+        return;
+      }
+      chunks.push(chunk);
+    });
+
+    req.on("end", () => {
+      if (tooLarge) {
+        reject(
+          new HttpError(
+            413,
+            "PAYLOAD_TOO_LARGE",
+            `请求体不能超过 ${MAX_BODY_BYTES} 字节`,
+          ),
+        );
+        return;
+      }
+
+      const raw = Buffer.concat(chunks).toString("utf8").trim();
+      if (!raw) {
+        resolve({});
+        return;
+      }
+
+      try {
+        const parsed = JSON.parse(raw);
+        resolve(
+          parsed && typeof parsed === "object" && !Array.isArray(parsed)
+            ? parsed
+            : {},
+        );
+      } catch (error) {
+        reject(
+          new HttpError(
+            400,
+            "INVALID_JSON",
+            `请求体不是合法的 JSON：${error.message}`,
+          ),
+        );
+      }
+    });
+
+    req.on("error", (error) => reject(error));
+  });
+}
+
+function buildSchema({ host, port }) {
+  const sampleNotes = [
+    {
+      id: "note_8a1b2c3d",
+      slot: 1,
+      title: "完成项目提案",
+      detail: "先写完第一版，不追求完美",
+      color: "cream",
+      source: "manual",
+      createdAt: "2025-01-01T09:00:00.000Z",
+    },
+    {
+      id: "note_4e5f6a7b",
+      slot: 2,
+      title: "回复重要邮件",
+      detail: "只处理最必要的一封",
+      color: "sage",
+      source: "antigravity",
+      createdAt: "2025-01-01T09:01:00.000Z",
+    },
+    {
+      id: "note_9c8d7e6f",
+      slot: 3,
+      title: "整理本周计划",
+      detail: "写完三件最重要的事就停",
+      color: "apricot",
+      source: "moss",
+      createdAt: "2025-01-01T09:02:00.000Z",
+    },
+  ];
+
+  const reminder = buildFullReminder({
+    attemptedTask: "再开一个新项目",
+    currentNotes: sampleNotes,
+  });
+
+  const limitRejection = {
+    ok: false,
+    status: 409,
+    code: "CLOTHESLINE_FULL",
+    reason: "MAX_FOCUS_LIMIT_REACHED",
+    canAdd: false,
+    count: 3,
+    maxSlots: 3,
+    remainingSlots: 0,
+    isFull: true,
+    attemptedTask: "再开一个新项目",
+    currentNotes: sampleNotes,
+    shouldRemindUser: true,
+    reminder,
+  };
+
+  return {
+    ok: true,
+    service: "focus-line",
+    version: "1.0.0",
+    protocol: "http+sse",
+    baseUrl: `http://${host}:${port}`,
+    maxSlots: MAX_SLOTS,
+    philosophy:
+      "晾衣绳最多同时挂 3 张专注便签。超过 3 张时必须拒绝，并提醒用户先完成眼前的事，不要再增加项目或待办。",
+    cors: CORS_HEADERS,
+    endpoints: [
+      {
+        method: "GET",
+        path: "/api/health",
+        description: "服务健康检查与版本信息。",
+        response: {
+          ok: true,
+          service: "focus-line",
+          version: "1.0.0",
+          maxSlots: 3,
+          port,
+        },
+      },
+      {
+        method: "GET",
+        path: "/api/notes",
+        description: "列出当前 0..3 张专注便签，按 slot 升序。",
+        response: {
+          ok: true,
+          notes: [sampleNotes[0]],
+          count: 1,
+          maxSlots: 3,
+          remainingSlots: 2,
+          isFull: false,
+          canAdd: true,
+          statusMessage: "晾衣绳上还有 2 个空位，保持专注。",
+        },
+      },
+      {
+        method: "POST",
+        path: "/api/notes",
+        description:
+          "添加一张专注便签。满 3 张时返回 409 CLOTHESLINE_FULL 且不修改状态。",
+        request: {
+          contentType: "application/json",
+          body: {
+            title: "完成项目提案",
+            detail: "先写完第一版",
+            source: "manual",
+            color: "cream",
+            slot: 1,
+          },
+          required: ["title"],
+        },
+        statuses: {
+          201: "NOTE_ADDED",
+          400: "INVALID_INPUT",
+          409: "CLOTHESLINE_FULL",
+        },
+        response: {
+          ok: true,
+          status: 201,
+          code: "NOTE_ADDED",
+          note: sampleNotes[0],
+          count: 1,
+          maxSlots: 3,
+          remainingSlots: 2,
+          isFull: false,
+          canAdd: true,
+          agentMessage: "已把「完成项目提案」挂到 1 号位。",
+          spokenText: "好，已经把完成项目提案挂到第1号位了。",
+        },
+      },
+      {
+        method: "GET",
+        path: "/api/guard",
+        description: "检查是否还能添加便签；满时返回 reminder。",
+        response: {
+          ok: true,
+          canAdd: false,
+          isFull: true,
+          count: 3,
+          maxSlots: 3,
+          remainingSlots: 0,
+          currentNotes: sampleNotes,
+          shouldRemindUser: true,
+          reminder,
+        },
+      },
+      {
+        method: "GET",
+        path: "/api/can-add",
+        description: "GET /api/guard 的别名。",
+      },
+      {
+        method: "PATCH",
+        path: "/api/notes/:idOrSlot",
+        description: "按便签 id 或 slot（1/2/3）更新 title、detail、color。",
+        request: {
+          contentType: "application/json",
+          body: { title: "新的标题", detail: "新的说明", color: "sage" },
+        },
+        statuses: { 200: "NOTE_UPDATED", 400: "INVALID_INPUT", 404: "NOTE_NOT_FOUND" },
+      },
+      {
+        method: "POST",
+        path: "/api/notes/:idOrSlot/complete",
+        description: "完成便签：从晾衣绳取下并写入完成历史。",
+        statuses: { 200: "NOTE_COMPLETED", 404: "NOTE_NOT_FOUND" },
+      },
+      {
+        method: "DELETE",
+        path: "/api/notes/:idOrSlot",
+        description: "移除便签，但不写入完成历史。",
+        statuses: { 200: "NOTE_REMOVED", 404: "NOTE_NOT_FOUND" },
+      },
+      {
+        method: "GET",
+        path: "/api/history",
+        description: "最近的完成历史，支持 ?limit=20（最多 100）。",
+        query: { limit: { type: "integer", default: 20, minimum: 1, maximum: 100 } },
+      },
+      {
+        method: "POST",
+        path: "/api/ui/peek",
+        description: "广播 ui_peek SSE 事件，让桌面晾衣绳短暂展示。",
+        request: {
+          contentType: "application/json",
+          body: { durationMs: 4000, reason: "manual_peek" },
+        },
+        response: { ok: true, code: "PEEK_TRIGGERED" },
+      },
+      {
+        method: "GET",
+        path: "/api/events",
+        description:
+          "SSE 事件流。连接后先收到 event: init，之后接收 note_added、note_completed、note_removed、note_updated、limit_rejected、ui_peek。",
+        contentType: "text/event-stream; charset=utf-8",
+      },
+      {
+        method: "GET",
+        path: "/api/schema",
+        description: "本清单：供 Moss 等智能体自动发现接口与 409 提醒契约。",
+      },
+    ],
+    models: {
+      note: {
+        id: "string (note_xxxxxxxx)",
+        slot: "integer 1|2|3",
+        title: "string, 1..80 chars after trim",
+        detail: "string, 0..200 chars after trim",
+        color: "cream|sage|apricot",
+        source: "string (manual|antigravity|moss|...)",
+        createdAt: "ISO-8601 string",
+      },
+      reminder: {
+        headline: "string",
+        agentMessage: "string: directive for text/chat agents",
+        spokenText: "string: natural spoken Chinese for voice agents",
+        uiToast: "string: short desktop toast",
+        tone: "warm-firm-focus-coach",
+      },
+    },
+    contracts: {
+      CLOTHESLINE_FULL: {
+        httpStatus: 409,
+        code: "CLOTHESLINE_FULL",
+        reason: "MAX_FOCUS_LIMIT_REACHED",
+        description:
+          "当晾衣绳已有 3 张便签时，任何添加请求都必须被拒绝，状态保持不变，并返回完整提醒。",
+        reminderFields: {
+          agentMessage: "给 Anti-Gravity 等文本智能体的明确指令",
+          spokenText: "给 Moss 等语音智能体的自然中文口播，无 Markdown",
+          uiToast: "桌面 UI Toast 文案",
+        },
+        exampleResponse: limitRejection,
+      },
+    },
+    errors: {
+      INVALID_JSON: {
+        httpStatus: 400,
+        code: "INVALID_JSON",
+        description: "请求体不是合法 JSON。",
+      },
+      INVALID_INPUT: {
+        httpStatus: 400,
+        code: "INVALID_INPUT",
+        description: "title/detail/color 等字段不合法。",
+      },
+      NOTE_NOT_FOUND: {
+        httpStatus: 404,
+        code: "NOTE_NOT_FOUND",
+        description: "找不到对应 id 或 slot 的便签。",
+      },
+      CLOTHESLINE_FULL: {
+        httpStatus: 409,
+        code: "CLOTHESLINE_FULL",
+        reason: "MAX_FOCUS_LIMIT_REACHED",
+      },
+    },
+    sseEvents: [
+      "init",
+      "note_added",
+      "note_completed",
+      "note_removed",
+      "note_updated",
+      "limit_rejected",
+      "ui_peek",
+    ],
+  };
+}
+
+/**
+ * @param {{ store: import("../core/store.mjs").FocusStore, rendererDir?: string, host?: string, port?: number }} options
+ */
+export function createApiServer({
+  store,
+  rendererDir,
+  host = "127.0.0.1",
+  port = DEFAULT_PORT,
+} = {}) {
+  if (!store) {
+    throw new Error("createApiServer requires a FocusStore instance");
+  }
+
+  const rendererRoot = path.resolve(
+    rendererDir || path.join(PROJECT_ROOT, "renderer"),
+  );
+
+  const requestedPort = typeof port === "number" ? port : Number.parseInt(port, 10);
+  let serverPort =
+    Number.isInteger(requestedPort) && requestedPort >= 0 && requestedPort <= 65535
+      ? requestedPort
+      : DEFAULT_PORT;
+  let stopping = false;
+
+  /** @type {Map<import("node:http").ServerResponse, NodeJS.Timeout>} */
+  const sseClients = new Map();
+  const storeListeners = new Map();
+
+  function broadcast(event, payload) {
+    const frame = `event: ${event}\ndata: ${JSON.stringify(payload ?? null)}\n\n`;
+    for (const [res, timer] of sseClients) {
+      if (res.writableEnded || res.destroyed) {
+        clearInterval(timer);
+        sseClients.delete(res);
+        continue;
+      }
+      try {
+        res.write(frame);
+      } catch {
+        clearInterval(timer);
+        sseClients.delete(res);
+      }
+    }
+  }
+
+  for (const eventName of STORE_EVENTS) {
+    const handler = (payload) => broadcast(eventName, payload);
+    store.on(eventName, handler);
+    storeListeners.set(eventName, handler);
+  }
+
+  async function openSse(req, res) {
+    res.writeHead(200, {
+      "Content-Type": "text/event-stream; charset=utf-8",
+      "Cache-Control": "no-cache",
+      Connection: "keep-alive",
+      "X-Accel-Buffering": "no",
+      ...CORS_HEADERS,
+    });
+
+    if (typeof res.flushHeaders === "function") res.flushHeaders();
+
+    const timer = setInterval(() => {
+      try {
+        res.write(": keepalive\n\n");
+      } catch {
+        // The close handler will clean this client up.
+      }
+    }, 20_000);
+    if (typeof timer.unref === "function") timer.unref();
+
+    sseClients.set(res, timer);
+
+    const cleanup = () => {
+      const activeTimer = sseClients.get(res);
+      if (activeTimer) {
+        clearInterval(activeTimer);
+        sseClients.delete(res);
+      }
+    };
+
+    res.on("close", cleanup);
+    res.on("error", cleanup);
+    req.on("aborted", cleanup);
+
+    try {
+      const initial = await store.listNotes();
+      if (!res.writableEnded && !res.destroyed) {
+        res.write(`event: init\ndata: ${JSON.stringify(initial)}\n\n`);
+      }
+    } catch (error) {
+      if (!res.writableEnded && !res.destroyed) {
+        res.write(
+          `event: error\ndata: ${JSON.stringify({
+            ok: false,
+            code: "INIT_FAILED",
+            error: error.message,
+          })}\n\n`,
+        );
+      }
+    }
+  }
+
+  async function servePreview(res) {
+    const indexFile = path.join(rendererRoot, "index.html");
+    try {
+      const data = await fs.readFile(indexFile);
+      res.writeHead(200, {
+        "Content-Type": "text/html; charset=utf-8",
+        "Content-Length": data.length,
+      });
+      res.end(data);
+    } catch {
+      sendJson(res, 200, {
+        ok: true,
+        service: "focus-line",
+        message:
+          "Focus-Line API 正在运行。桌面预览尚未构建，可以直接使用下面的接口。",
+        health: "/api/health",
+        schema: "/api/schema",
+        notes: "/api/notes",
+        preview: "/preview",
+      });
+    }
+  }
+
+  async function serveRendererFile(res, relativePath) {
+    if (relativePath.includes("\0")) {
+      sendJson(res, 400, {
+        ok: false,
+        code: "INVALID_PATH",
+        error: "路径不合法",
+      });
+      return;
+    }
+
+    const caseInsensitive = process.platform === "win32";
+    const rootForCompare = caseInsensitive
+      ? rendererRoot.toLowerCase()
+      : rendererRoot;
+    const rootWithSeparator = `${rootForCompare}${path.sep}`;
+
+    let resolved = path.resolve(rendererRoot, relativePath || "index.html");
+    let resolvedForCompare = caseInsensitive
+      ? resolved.toLowerCase()
+      : resolved;
+
+    if (
+      resolvedForCompare !== rootForCompare &&
+      !resolvedForCompare.startsWith(rootWithSeparator)
+    ) {
+      sendJson(res, 403, {
+        ok: false,
+        code: "FORBIDDEN",
+        error: "禁止访问 renderer 目录之外的文件",
+      });
+      return;
+    }
+
+    try {
+      let stat = await fs.stat(resolved);
+      if (stat.isDirectory()) {
+        resolved = path.join(resolved, "index.html");
+        resolvedForCompare = caseInsensitive
+          ? resolved.toLowerCase()
+          : resolved;
+        if (!resolvedForCompare.startsWith(rootWithSeparator)) {
+          sendJson(res, 403, {
+            ok: false,
+            code: "FORBIDDEN",
+            error: "禁止访问 renderer 目录之外的文件",
+          });
+          return;
+        }
+        stat = await fs.stat(resolved);
+      }
+
+      if (!stat.isFile()) {
+        notFound(res, "静态文件不存在");
+        return;
+      }
+
+      const data = await fs.readFile(resolved);
+      res.writeHead(200, {
+        "Content-Type": mimeFor(resolved),
+        "Content-Length": data.length,
+        "Cache-Control": "no-cache",
+      });
+      res.end(data);
+    } catch (error) {
+      if (error.code === "ENOENT" || error.code === "ENOTDIR") {
+        notFound(res, "静态文件不存在");
+        return;
+      }
+      throw error;
+    }
+  }
+
+  async function handleRequest(req, res) {
+    setCors(res);
+
+    const method = (req.method || "GET").toUpperCase();
+
+    if (method === "OPTIONS") {
+      res.writeHead(204, CORS_HEADERS);
+      res.end();
+      return;
+    }
+
+    const url = new URL(req.url || "/", "http://localhost");
+
+    let pathname;
+    try {
+      pathname = decodeURIComponent(url.pathname);
+    } catch {
+      throw new HttpError(400, "INVALID_PATH", "请求路径编码不合法");
+    }
+
+    if (pathname.length > 1 && pathname.endsWith("/")) {
+      pathname = pathname.replace(/\/+$/, "") || "/";
+    }
+
+    if (pathname === "/api/health") {
+      if (method !== "GET") return methodNotAllowed(res, "GET");
+      sendJson(res, 200, {
+        ok: true,
+        service: "focus-line",
+        version: "1.0.0",
+        maxSlots: MAX_SLOTS,
+        port: server.address()?.port ?? serverPort,
+      });
+      return;
+    }
+
+    if (pathname === "/api/notes") {
+      if (method === "GET") {
+        sendJson(res, 200, await store.listNotes());
+        return;
+      }
+      if (method === "POST") {
+        const body = await readJsonBody(req);
+        const result = await store.addNote(body);
+        sendJson(res, result.status || (result.ok ? 201 : 400), result);
+        return;
+      }
+      return methodNotAllowed(res, "GET, POST");
+    }
+
+    if (pathname === "/api/guard" || pathname === "/api/can-add") {
+      if (method !== "GET") return methodNotAllowed(res, "GET");
+      sendJson(res, 200, await store.checkCapacity());
+      return;
+    }
+
+    if (pathname === "/api/history") {
+      if (method !== "GET") return methodNotAllowed(res, "GET");
+      const rawLimit = url.searchParams.get("limit");
+      const parsedLimit = rawLimit === null ? 20 : Number.parseInt(rawLimit, 10);
+      const limit =
+        Number.isFinite(parsedLimit) && parsedLimit > 0
+          ? Math.min(parsedLimit, 100)
+          : 20;
+      sendJson(res, 200, await store.getHistory(limit));
+      return;
+    }
+
+    if (pathname === "/api/ui/peek") {
+      if (method !== "POST") return methodNotAllowed(res, "POST");
+      const body = await readJsonBody(req);
+      const numericDuration = Number(body.durationMs);
+      const durationMs =
+        Number.isFinite(numericDuration) && numericDuration > 0
+          ? Math.floor(numericDuration)
+          : 4000;
+      const reason =
+        typeof body.reason === "string" && body.reason.trim().length > 0
+          ? body.reason.trim()
+          : "manual_peek";
+
+      broadcast("ui_peek", { durationMs, reason });
+      sendJson(res, 200, { ok: true, code: "PEEK_TRIGGERED" });
+      return;
+    }
+
+    if (pathname === "/api/events") {
+      if (method !== "GET") return methodNotAllowed(res, "GET");
+      await openSse(req, res);
+      return;
+    }
+
+    if (pathname === "/api/schema") {
+      if (method !== "GET") return methodNotAllowed(res, "GET");
+      sendJson(
+        res,
+        200,
+        buildSchema({
+          host,
+          port: server.address()?.port ?? serverPort,
+        }),
+      );
+      return;
+    }
+
+    const completeMatch = pathname.match(/^\/api\/notes\/([^/]+)\/complete$/);
+    if (completeMatch) {
+      if (method !== "POST") return methodNotAllowed(res, "POST");
+      const target = completeMatch[1];
+      const result = await store.completeNote(target);
+      sendJson(res, result.status || (result.ok ? 200 : 400), result);
+      return;
+    }
+
+    const noteMatch = pathname.match(/^\/api\/notes\/([^/]+)$/);
+    if (noteMatch) {
+      const target = noteMatch[1];
+      if (method === "PATCH") {
+        const body = await readJsonBody(req);
+        const result = await store.updateNote(target, body);
+        sendJson(res, result.status || (result.ok ? 200 : 400), result);
+        return;
+      }
+      if (method === "DELETE") {
+        const result = await store.removeNote(target);
+        sendJson(res, result.status || (result.ok ? 200 : 400), result);
+        return;
+      }
+      return methodNotAllowed(res, "PATCH, DELETE");
+    }
+
+    if (pathname === "/" || pathname === "/preview") {
+      if (method !== "GET") return methodNotAllowed(res, "GET");
+      await servePreview(res);
+      return;
+    }
+
+    if (pathname === "/renderer" || pathname.startsWith("/renderer/")) {
+      if (method !== "GET") return methodNotAllowed(res, "GET");
+      const relativePath =
+        pathname === "/renderer"
+          ? "index.html"
+          : pathname.slice("/renderer/".length);
+      await serveRendererFile(res, relativePath);
+      return;
+    }
+
+    notFound(res);
+  }
+
+  const server = http.createServer((req, res) => {
+    handleRequest(req, res).catch((error) => {
+      if (res.writableEnded || res.destroyed) return;
+      if (res.headersSent) {
+        try {
+          res.end();
+        } catch {
+          // Connection already gone.
+        }
+        return;
+      }
+
+      if (error instanceof HttpError) {
+        sendJson(res, error.status, {
+          ok: false,
+          code: error.code,
+          error: error.message,
+        });
+        return;
+      }
+
+      sendJson(res, 500, {
+        ok: false,
+        code: "INTERNAL_ERROR",
+        error: error.message,
+      });
+    });
+  });
+
+  server.on("clientError", (error, socket) => {
+    if (socket.writable) {
+      socket.end("HTTP/1.1 400 Bad Request\r\n\r\n");
+    }
+  });
+
+  const api = {
+    server,
+
+    async start() {
+      if (server.listening) {
+        serverPort = server.address().port;
+        return api;
+      }
+
+      await new Promise((resolve, reject) => {
+        const onError = (error) => {
+          server.off("listening", onListening);
+          reject(error);
+        };
+        const onListening = () => {
+          server.off("error", onError);
+          serverPort = server.address().port;
+          resolve();
+        };
+
+        server.once("error", onError);
+        server.once("listening", onListening);
+        server.listen(serverPort, host);
+      });
+
+      return api;
+    },
+
+    async stop() {
+      if (stopping) return;
+      stopping = true;
+
+      for (const [res, timer] of sseClients) {
+        clearInterval(timer);
+        try {
+          res.end();
+        } catch {
+          // Already closed.
+        }
+      }
+      sseClients.clear();
+
+      for (const [eventName, handler] of storeListeners) {
+        store.off(eventName, handler);
+      }
+      storeListeners.clear();
+
+      await new Promise((resolve) => {
+        if (!server.listening) {
+          resolve();
+          return;
+        }
+
+        server.close(() => resolve());
+        if (typeof server.closeAllConnections === "function") {
+          server.closeAllConnections();
+        }
+      });
+    },
+
+    broadcast,
+
+    getPort() {
+      return server.listening ? server.address().port : serverPort;
+    },
+  };
+
+  return api;
+}

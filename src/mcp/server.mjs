@@ -1,0 +1,492 @@
+#!/usr/bin/env node
+/**
+ * Focus-Line MCP server (JSON-RPC 2.0 over newline-delimited JSON on stdio).
+ *
+ * stdout is reserved exclusively for JSON-RPC messages. Anything fatal goes
+ * to stderr. Tool calls try the live desktop API first (600 ms) so the
+ * clothesline animates, then fall back to the local FocusStore.
+ */
+
+import readline from "node:readline";
+
+import { FocusStore } from "../core/store.mjs";
+
+const DEFAULT_PORT = 17373;
+const API_TIMEOUT_MS = 600;
+
+const parsedPort = Number.parseInt(process.env.FOCUS_LINE_PORT ?? "", 10);
+const API_PORT =
+  Number.isInteger(parsedPort) && parsedPort > 0 && parsedPort <= 65535
+    ? parsedPort
+    : DEFAULT_PORT;
+const API_BASE = `http://127.0.0.1:${API_PORT}`;
+
+let localStore = null;
+
+function getStore() {
+  if (!localStore) {
+    localStore = new FocusStore();
+  }
+  return localStore;
+}
+
+async function requestApi(pathname, { method = "GET", body } = {}) {
+  const headers = {};
+  if (body !== undefined) headers["Content-Type"] = "application/json";
+
+  const response = await fetch(`${API_BASE}${pathname}`, {
+    method,
+    headers,
+    body: body === undefined ? undefined : JSON.stringify(body),
+    signal: AbortSignal.timeout(API_TIMEOUT_MS),
+  });
+
+  const text = await response.text();
+  if (!text.trim()) return {};
+  return JSON.parse(text);
+}
+
+async function withFallback(httpCall, localCall) {
+  try {
+    return await httpCall();
+  } catch {
+    return await localCall();
+  }
+}
+
+const TOOLS = [
+  {
+    name: "focus_list_notes",
+    description:
+      "列出晾衣绳上当前的专注便签（最多 3 张）。List the current focus notes on the clothesline (0-3 notes), sorted by slot 1/2/3.",
+    inputSchema: {
+      type: "object",
+      properties: {},
+      required: [],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "focus_add_note",
+    description:
+      "挂一张新的专注便签。晾衣绳最多 3 张；满 3 张时会被拒绝并返回 CLOTHESLINE_FULL 提醒，智能体必须转告用户先完成眼前的事，不要再增加任务。Hang one new focus note (max 3). A fourth note is rejected with a full reminder payload.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        title: {
+          type: "string",
+          minLength: 1,
+          maxLength: 80,
+          description:
+            "便签标题，必填，最多 80 字。Required note title, up to 80 characters.",
+        },
+        detail: {
+          type: "string",
+          maxLength: 200,
+          default: "",
+          description:
+            "可选的补充说明，最多 200 字。Optional detail, up to 200 characters.",
+        },
+        source: {
+          type: "string",
+          default: "antigravity",
+          description:
+            "便签来源，例如 antigravity、moss、manual。Origin of the note.",
+        },
+        color: {
+          type: "string",
+          enum: ["cream", "sage", "apricot"],
+          description: "便签颜色。Note color.",
+        },
+        slot: {
+          type: "integer",
+          enum: [1, 2, 3],
+          description:
+            "希望使用的空位；已占用或省略时自动选择最小空位。Preferred free slot.",
+        },
+      },
+      required: ["title"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "focus_check_capacity",
+    description:
+      "检查晾衣绳是否还能再挂一张便签。满 3 张时返回 shouldRemindUser 和完整 reminder（agentMessage / spokenText / uiToast）。Check whether another note can be added; when full, returns the complete reminder payload.",
+    inputSchema: {
+      type: "object",
+      properties: {},
+      required: [],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "focus_complete_note",
+    description:
+      "完成一张便签：从晾衣绳取下并写入完成历史，释放一个空位。Complete a note by id or slot, freeing a slot and recording history.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        target: {
+          anyOf: [{ type: "string", minLength: 1 }, { type: "integer", enum: [1, 2, 3] }],
+          description:
+            "便签 id（如 note_ab12cd34）或空位号 1/2/3。Note id or slot number.",
+        },
+      },
+      required: ["target"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "focus_remove_note",
+    description:
+      "移除一张便签但不写入完成历史，释放一个空位。Remove a note by id or slot without adding it to completion history.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        target: {
+          anyOf: [{ type: "string", minLength: 1 }, { type: "integer", enum: [1, 2, 3] }],
+          description:
+            "便签 id（如 note_ab12cd34）或空位号 1/2/3。Note id or slot number.",
+        },
+      },
+      required: ["target"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "focus_peek_clothesline",
+    description:
+      "让桌面晾衣绳短暂展示一下（需要本地 API / 桌面应用在运行）。Ask the desktop clothesline overlay to peek briefly; requires the local API or desktop app.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        durationMs: {
+          type: "integer",
+          minimum: 500,
+          maximum: 30000,
+          default: 4000,
+          description:
+            "展示时长（毫秒），默认 4000。Peek duration in milliseconds.",
+        },
+      },
+      required: [],
+      additionalProperties: false,
+    },
+  },
+];
+
+function buildToolText(result) {
+  if (result && result.code === "CLOTHESLINE_FULL") {
+    const reminder = result.reminder || {};
+    return [
+      "【Focus-Line 晾衣绳已满 3/3】不要再添加新任务！",
+      "",
+      "请立即用温和但坚定的语气提醒用户，不要再为更多项目或待办操心，其实没有那么多非做不可的事；先集中精力完成现有的 3 件事之一。",
+      "",
+      reminder.agentMessage ? `给智能体的指令：${reminder.agentMessage}` : "",
+      reminder.spokenText ? `对用户直接说：${reminder.spokenText}` : "",
+      reminder.uiToast ? `桌面提示：${reminder.uiToast}` : "",
+      "",
+      "结构化结果：",
+      JSON.stringify(result, null, 2),
+    ]
+      .filter((line) => line !== undefined)
+      .join("\n");
+  }
+
+  return JSON.stringify(result ?? null, null, 2);
+}
+
+function isToolError(result) {
+  return Boolean(
+    result &&
+      result.ok === false &&
+      ["API_UNAVAILABLE", "INTERNAL_ERROR", "INVALID_INPUT"].includes(
+        result.code,
+      ),
+  );
+}
+
+function toolContent(result) {
+  return {
+    content: [{ type: "text", text: buildToolText(result) }],
+    isError: isToolError(result),
+  };
+}
+
+async function executeTool(name, args) {
+  switch (name) {
+    case "focus_list_notes":
+      return withFallback(
+        () => requestApi("/api/notes"),
+        () => getStore().listNotes(),
+      );
+
+    case "focus_add_note": {
+      const payload = {
+        title: args.title,
+        detail: args.detail,
+        source: args.source === undefined ? "antigravity" : args.source,
+        color: args.color,
+        slot: args.slot,
+      };
+      return withFallback(
+        () =>
+          requestApi("/api/notes", {
+            method: "POST",
+            body: payload,
+          }),
+        () => getStore().addNote(payload),
+      );
+    }
+
+    case "focus_check_capacity":
+      return withFallback(
+        () => requestApi("/api/guard"),
+        () => getStore().checkCapacity(),
+      );
+
+    case "focus_complete_note": {
+      if (args.target === undefined || args.target === null || args.target === "") {
+        return {
+          ok: false,
+          status: 400,
+          code: "INVALID_INPUT",
+          error: "target 必填：便签 id 或 slot 1/2/3",
+        };
+      }
+      return withFallback(
+        () =>
+          requestApi(
+            `/api/notes/${encodeURIComponent(String(args.target))}/complete`,
+            { method: "POST" },
+          ),
+        () => getStore().completeNote(args.target),
+      );
+    }
+
+    case "focus_remove_note": {
+      if (args.target === undefined || args.target === null || args.target === "") {
+        return {
+          ok: false,
+          status: 400,
+          code: "INVALID_INPUT",
+          error: "target 必填：便签 id 或 slot 1/2/3",
+        };
+      }
+      return withFallback(
+        () =>
+          requestApi(
+            `/api/notes/${encodeURIComponent(String(args.target))}`,
+            { method: "DELETE" },
+          ),
+        () => getStore().removeNote(args.target),
+      );
+    }
+
+    case "focus_peek_clothesline": {
+      const numeric = Number(args.durationMs);
+      const durationMs =
+        Number.isFinite(numeric) && numeric > 0 ? Math.floor(numeric) : 4000;
+      try {
+        return await requestApi("/api/ui/peek", {
+          method: "POST",
+          body: { durationMs, reason: "mcp_peek" },
+        });
+      } catch {
+        return {
+          ok: false,
+          status: 503,
+          code: "API_UNAVAILABLE",
+          error:
+            "Focus-Line 桌面 API 未运行；peek 需要本地 API 或桌面应用启动后才能触发展示。",
+        };
+      }
+    }
+
+    default:
+      return null;
+  }
+}
+
+function send(message) {
+  process.stdout.write(`${JSON.stringify(message)}\n`);
+}
+
+function sendResult(id, result) {
+  send({ jsonrpc: "2.0", id, result });
+}
+
+function sendError(id, code, message, data) {
+  const error = { code, message };
+  if (data !== undefined) error.data = data;
+  send({ jsonrpc: "2.0", id, error });
+}
+
+function chooseProtocolVersion(requested) {
+  return requested === "2024-11-05" || requested === "2025-03-26"
+    ? requested
+    : "2024-11-05";
+}
+
+async function handleMessage(message) {
+  if (!message || typeof message !== "object" || Array.isArray(message)) {
+    sendError(null, -32600, "Invalid Request");
+    return;
+  }
+
+  const hasId = Object.prototype.hasOwnProperty.call(message, "id");
+  const id = hasId ? message.id : null;
+  const method = message.method;
+
+  if (typeof method !== "string") {
+    if (hasId) sendError(id, -32600, "Invalid Request: method must be a string");
+    return;
+  }
+
+  // JSON-RPC notifications never receive a response.
+  if (method.startsWith("notifications/")) {
+    return;
+  }
+
+  if (!hasId) {
+    // Unknown notifications are ignored rather than answered.
+    return;
+  }
+
+  const params = message.params;
+
+  switch (method) {
+    case "initialize": {
+      const requested = params && params.protocolVersion;
+      sendResult(id, {
+        protocolVersion: chooseProtocolVersion(requested),
+        capabilities: { tools: {} },
+        serverInfo: { name: "focus-line", version: "1.0.0" },
+      });
+      return;
+    }
+
+    case "ping":
+      sendResult(id, {});
+      return;
+
+    case "tools/list":
+      sendResult(id, { tools: TOOLS });
+      return;
+
+    case "tools/call": {
+      const name = params && params.name;
+      if (typeof name !== "string" || name.length === 0) {
+        sendError(id, -32602, "Invalid params: tools/call requires a tool name");
+        return;
+      }
+
+      const known = TOOLS.some((tool) => tool.name === name);
+      if (!known) {
+        sendResult(id, {
+          content: [
+            {
+              type: "text",
+              text: `Unknown Focus-Line tool: ${name}. Available tools: ${TOOLS.map((tool) => tool.name).join(", ")}`,
+            },
+          ],
+          isError: true,
+        });
+        return;
+      }
+
+      const args =
+        params.arguments &&
+        typeof params.arguments === "object" &&
+        !Array.isArray(params.arguments)
+          ? params.arguments
+          : {};
+
+      try {
+        const result = await executeTool(name, args);
+        sendResult(id, toolContent(result));
+      } catch (error) {
+        sendResult(id, {
+          content: [
+            {
+              type: "text",
+              text: `Focus-Line tool error: ${error.message}`,
+            },
+          ],
+          isError: true,
+        });
+      }
+      return;
+    }
+
+    default:
+      sendError(id, -32601, `Method not found: ${method}`);
+  }
+}
+
+let pending = 0;
+let stdinClosed = false;
+let exiting = false;
+
+async function flushAndExit() {
+  if (exiting) return;
+  exiting = true;
+  await new Promise((resolve) => {
+    process.stdout.write("", resolve);
+  });
+  process.exit(0);
+}
+
+function maybeFinish() {
+  if (stdinClosed && pending === 0) {
+    void flushAndExit();
+  }
+}
+
+const rl = readline.createInterface({
+  input: process.stdin,
+  crlfDelay: Infinity,
+  terminal: false,
+});
+
+rl.on("line", (line) => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+
+  pending += 1;
+
+  void (async () => {
+    try {
+      let message;
+      try {
+        message = JSON.parse(trimmed);
+      } catch {
+        sendError(null, -32700, "Parse error");
+        return;
+      }
+      await handleMessage(message);
+    } catch (error) {
+      process.stderr.write(`Focus-Line MCP error: ${error.stack || error}\n`);
+    } finally {
+      pending -= 1;
+      maybeFinish();
+    }
+  })();
+});
+
+rl.on("close", () => {
+  stdinClosed = true;
+  maybeFinish();
+});
+
+process.on("uncaughtException", (error) => {
+  process.stderr.write(`Focus-Line MCP fatal error: ${error.stack || error}\n`);
+  process.exit(1);
+});
+
+process.on("unhandledRejection", (error) => {
+  process.stderr.write(`Focus-Line MCP fatal rejection: ${error.stack || error}\n`);
+  process.exit(1);
+});
