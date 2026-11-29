@@ -8,8 +8,17 @@
  *   FOCUS_LINE_DATA_DIR default <project>/data
  */
 
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
 import { FocusStore } from "../core/store.mjs";
 import { createApiServer, DEFAULT_PORT } from "./api.mjs";
+
+const rendererDir = path.join(
+  path.dirname(fileURLToPath(import.meta.url)),
+  "..",
+  "renderer",
+);
 
 function resolvePort(raw) {
   const parsed = Number.parseInt(raw ?? "", 10);
@@ -23,7 +32,7 @@ const host = process.env.FOCUS_LINE_HOST || "127.0.0.1";
 const port = resolvePort(process.env.FOCUS_LINE_PORT);
 
 const store = new FocusStore();
-const api = createApiServer({ store, host, port });
+const api = createApiServer({ store, rendererDir, host, port });
 
 try {
   await api.start();

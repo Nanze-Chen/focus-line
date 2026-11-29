@@ -1,0 +1,58 @@
+"use strict";
+
+/**
+ * Narrow, context-isolated bridge between the washi-paper renderer and the
+ * Electron overlay. No Node primitives or unrestricted ipcRenderer access are
+ * exposed to page scripts.
+ */
+
+const { contextBridge, ipcRenderer } = require("electron");
+
+const STATE_CHANNEL = "clothesline:state";
+
+contextBridge.exposeInMainWorld("focusLineBridge", {
+  isElectron: true,
+
+  setInteractive(interactive) {
+    ipcRenderer.send("overlay:set-interactive", Boolean(interactive));
+  },
+
+  focusWindow() {
+    ipcRenderer.send("overlay:focus-window");
+  },
+
+  setComposing(composing) {
+    ipcRenderer.send("overlay:set-composing", Boolean(composing));
+  },
+
+  requestPeek(durationMs, reason) {
+    ipcRenderer.send("overlay:peek", {
+      durationMs: Number(durationMs) || 4000,
+      reason: typeof reason === "string" ? reason : "renderer_peek",
+    });
+  },
+
+  requestRetract() {
+    ipcRenderer.send("overlay:request-retract");
+  },
+
+  getConfig() {
+    return ipcRenderer.invoke("overlay:get-config");
+  },
+
+  onStateChange(callback) {
+    if (typeof callback !== "function") {
+      return () => {};
+    }
+
+    const listener = (_event, state) => {
+      callback(state);
+    };
+
+    ipcRenderer.on(STATE_CHANNEL, listener);
+
+    return () => {
+      ipcRenderer.removeListener(STATE_CHANNEL, listener);
+    };
+  },
+});

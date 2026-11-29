@@ -1,0 +1,479 @@
+# Focus-Line 接入指南
+
+本指南面向两类协作者：
+
+1. **Anti-Gravity Agent**：通过 MCP Server 使用 `focus_*` 工具。
+2. **Moss / Personal Voice Agent**：通过本地 HTTP REST API 挂便签、检查容量、直接播报满额提醒。
+
+默认地址是 `http://127.0.0.1:17373`。如果修改了 `FOCUS_LINE_PORT`，Electron、CLI、MCP 与所有调用方必须使用同一个端口。
+
+---
+
+## 0. 先让晾衣绳在场
+
+```powershell
+cd "D:\Projects\迷你项目\focus-line"
+npm install
+npm start
+```
+
+或者双击 `start-silent.vbs` 静默启动。桌面应用会同时启动本地 API。只想联调接口时，也可以单独运行：
+
+```powershell
+npm run api
+```
+
+健康检查：
+
+```powershell
+curl.exe http://127.0.0.1:17373/api/health
+```
+
+```json
+{
+  "ok": true,
+  "service": "focus-line",
+  "version": "1.0.0",
+  "maxSlots": 3,
+  "port": 17373
+}
+```
+
+---
+
+## 1. Anti-Gravity Agent 接入
+
+### 1.1 MCP 配置
+
+Focus-Line 的 MCP Server 是一个 **stdio JSON-RPC** 进程，入口为 `src/mcp/server.mjs`。在 Anti-Gravity 的 MCP 配置（通常是 `mcpServers`，也可能是项目根目录的 `.mcp.json`）中加入：
+
+```json
+{
+  "mcpServers": {
+    "focus-line": {
+      "type": "stdio",
+      "command": "node",
+      "args": [
+        "D:\\Projects\\迷你项目\\focus-line\\src\\mcp\\server.mjs"
+      ],
+      "env": {
+        "FOCUS_LINE_PORT": "17373",
+        "FOCUS_LINE_DATA_DIR": "D:\\Projects\\迷你项目\\focus-line\\data"
+      }
+    }
+  }
+}
+```
+
+保存后重启 Anti-Gravity 的 MCP 连接。可以先用 MCP inspector 或直接发一条 `tools/list` 验证：
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"anti-gravity","version":"1.0.0"}}}
+{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}
+```
+
+### 1.2 六个工具
+
+| 工具 | 用途 |
+| --- | --- |
+| `focus_list_notes` | 列出当前 0–3 张便签 |
+| `focus_add_note` | 挂一张新便签；第 4 张会被拒绝 |
+| `focus_check_capacity` | 检查是否还有空位，满时返回完整 reminder |
+| `focus_complete_note` | 按 id 或 slot 完成一张便签 |
+| `focus_remove_note` | 按 id 或 slot 取下便签（不写入完成历史） |
+| `focus_peek_clothesline` | 让桌面晾衣绳短暂展示（需要本地 API/桌面应用） |
+
+`focus_add_note` 参数：
+
+```json
+{
+  "title": "完成项目提案",
+  "detail": "先写完第一版，不追求完美",
+  "source": "antigravity",
+  "color": "cream",
+  "slot": 1
+}
+```
+
+`title` 必填（1–80 字），`detail` 可选（0–200 字），`color` 为 `cream | sage | apricot`，`slot` 为 `1 | 2 | 3`。槽位被占用时会自动选择最小空位。
+
+### 1.3 CLI 用法
+
+MCP 与 CLI 使用同一套存储和提醒契约。手动联调时：
+
+```powershell
+node .\bin\focus-line.mjs add "完成项目提案" --detail "先写完第一版" --source antigravity
+node .\bin\focus-line.mjs list
+node .\bin\focus-line.mjs check
+node .\bin\focus-line.mjs done 1
+node .\bin\focus-line.mjs remove 2
+node .\bin\focus-line.mjs peek
+```
+
+退出码：
+
+| 退出码 | 含义 |
+| --- | --- |
+| `0` | 成功 |
+| `1` | 参数错误、连接失败或便签不存在 |
+| `2` | 晾衣绳已满（`CLOTHESLINE_FULL`） |
+
+### 1.4 满 3 张时的行为约定
+
+这是产品规则，不是建议：
+
+1. 第 4 张添加请求必须被拒绝，工具返回 `CLOTHESLINE_FULL`，状态不变。
+2. Anti-Gravity 必须**明确告诉用户**：不要再添加更多项目、任务或待办，也不要换一种说法绕过限制。
+3. 不要自动重试、换标题重试、拆成子任务再添加，或调用 `PATCH` 偷换内容。
+4. 引导用户从当前 3 件里挑一件完成；完成或取下之后才会有空位。
+5. 直接使用工具结果中的 `reminder.agentMessage` / `reminder.spokenText`，不要自行发明更严厉或更冗长的训诫。
+
+建议在 Agent 的系统提示中固定写入：
+
+```text
+当 Focus-Line 返回 CLOTHESLINE_FULL 时：
+- 不要再尝试添加第 4 张便签，也不要用改写标题、拆任务或换工具的方式绕过。
+- 用温和但坚定的语气告诉用户：晾衣绳已经满了，先完成眼前的一件。
+- 向用户复述当前三件便签，并邀请其选择一件开始。
+- 只有当用户完成或移除一张，或 GET /api/guard 显示 canAdd=true 后，才可以继续添加。
+```
+
+---
+
+## 2. Moss / Personal Voice Agent 接入
+
+### 2.1 REST 端点
+
+| 方法 | 路径 | 用途 |
+| --- | --- | --- |
+| `POST` | `/api/notes` | 添加便签；满 3 张返回 409 |
+| `GET` | `/api/notes` | 当前便签 |
+| `GET` | `/api/guard` | 是否还能添加；满时带完整 reminder |
+| `GET` | `/api/schema` | 机器可读的接口清单与 409 契约 |
+| `POST` | `/api/notes/:idOrSlot/complete` | 完成一张 |
+| `DELETE` | `/api/notes/:idOrSlot` | 取下但不算完成 |
+| `GET` | `/api/events` | SSE：`init`、`note_added`、`note_completed`、`note_removed`、`note_updated`、`limit_rejected`、`ui_peek` |
+| `POST` | `/api/ui/peek` | 广播一次短暂展示 |
+
+所有接口允许 CORS，本地语音服务可直接调用。
+
+### 2.2 添加便签：curl
+
+```bash
+curl -sS -X POST http://127.0.0.1:17373/api/notes \
+  -H "Content-Type: application/json" \
+  -d '{"title":"完成项目提案","detail":"先写完第一版","source":"moss"}'
+```
+
+Windows PowerShell 7：
+
+```powershell
+$body = @{
+  title  = "完成项目提案"
+  detail = "先写完第一版"
+  source = "moss"
+} | ConvertTo-Json
+
+$response = Invoke-RestMethod `
+  -Uri "http://127.0.0.1:17373/api/notes" `
+  -Method Post `
+  -ContentType "application/json; charset=utf-8" `
+  -Body ([Text.Encoding]::UTF8.GetBytes($body)) `
+  -SkipHttpErrorCheck `
+  -StatusCodeVariable status
+
+if ($status -eq 409 -and $response.code -eq "CLOTHESLINE_FULL") {
+  Write-Host $response.reminder.spokenText
+} elseif ($status -eq 201) {
+  Write-Host $response.spokenText
+} else {
+  Write-Host ($response | ConvertTo-Json -Depth 8)
+}
+```
+
+Windows PowerShell 5.1（`Invoke-RestMethod` 遇到 409 会抛异常）：
+
+```powershell
+$payload = @{ title = "完成项目提案"; source = "moss" } | ConvertTo-Json
+try {
+  $ok = Invoke-RestMethod -Uri "http://127.0.0.1:17373/api/notes" `
+    -Method Post -ContentType "application/json" -Body $payload
+  Write-Host $ok.spokenText
+} catch {
+  $reader = New-Object System.IO.StreamReader(
+    $_.Exception.Response.GetResponseStream()
+  )
+  $raw = $reader.ReadToEnd()
+  $body = $raw | ConvertFrom-Json
+  if ($body.code -eq "CLOTHESLINE_FULL") {
+    Write-Host $body.reminder.spokenText
+  } else {
+    Write-Host $body.error
+  }
+}
+```
+
+### 2.3 添加成功（HTTP 201）
+
+```json
+{
+  "ok": true,
+  "status": 201,
+  "code": "NOTE_ADDED",
+  "note": {
+    "id": "note_8a1b2c3d",
+    "slot": 1,
+    "title": "完成项目提案",
+    "detail": "先写完第一版",
+    "color": "cream",
+    "source": "moss",
+    "createdAt": "2025-01-01T09:00:00.000Z"
+  },
+  "count": 1,
+  "maxSlots": 3,
+  "remainingSlots": 2,
+  "isFull": false,
+  "canAdd": true,
+  "agentMessage": "已把「完成项目提案」挂到 1 号位。当前晾衣绳 1/3，还剩 2 个空位。请围绕这张便签推进，不要同时开启更多任务；空位不是必须填满的。",
+  "spokenText": "好，已经把完成项目提案挂到第1号位了。现在晾衣绳上有1件，还剩2个空位，先专心做这一件，不用急着加更多。"
+}
+```
+
+### 2.4 检查容量：GET /api/guard
+
+```bash
+curl -sS http://127.0.0.1:17373/api/guard
+```
+
+未满时：
+
+```json
+{
+  "ok": true,
+  "canAdd": true,
+  "isFull": false,
+  "count": 2,
+  "maxSlots": 3,
+  "remainingSlots": 1,
+  "currentNotes": [
+    {
+      "id": "note_8a1b2c3d",
+      "slot": 1,
+      "title": "完成项目提案",
+      "detail": "",
+      "color": "cream",
+      "source": "manual",
+      "createdAt": "2025-01-01T09:00:00.000Z"
+    },
+    {
+      "id": "note_4e5f6a7b",
+      "slot": 2,
+      "title": "回复重要邮件",
+      "detail": "",
+      "color": "sage",
+      "source": "moss",
+      "createdAt": "2025-01-01T09:01:00.000Z"
+    }
+  ],
+  "shouldRemindUser": false,
+  "reminder": null
+}
+```
+
+满时：
+
+```json
+{
+  "ok": true,
+  "canAdd": false,
+  "isFull": true,
+  "count": 3,
+  "maxSlots": 3,
+  "remainingSlots": 0,
+  "shouldRemindUser": true,
+  "reminder": {
+    "headline": "晾衣绳已经挂满 3 张便签了，别再加新任务了。",
+    "agentMessage": "……",
+    "spokenText": "……",
+    "uiToast": "晾衣绳已满（3/3）· 别再加新待办，先做好眼前的事",
+    "tone": "warm-firm-focus-coach"
+  }
+}
+```
+
+### 2.5 第 4 张：完整 409 响应
+
+请求：
+
+```bash
+curl -sS -X POST http://127.0.0.1:17373/api/notes \
+  -H "Content-Type: application/json" \
+  -d '{"title":"再开一个新项目","source":"moss"}'
+```
+
+响应（HTTP `409`）：
+
+```json
+{
+  "ok": false,
+  "status": 409,
+  "code": "CLOTHESLINE_FULL",
+  "reason": "MAX_FOCUS_LIMIT_REACHED",
+  "canAdd": false,
+  "count": 3,
+  "maxSlots": 3,
+  "remainingSlots": 0,
+  "isFull": true,
+  "attemptedTask": "再开一个新项目",
+  "currentNotes": [
+    {
+      "id": "note_8a1b2c3d",
+      "slot": 1,
+      "title": "完成项目提案",
+      "detail": "先写完第一版，不追求完美",
+      "color": "cream",
+      "source": "manual",
+      "createdAt": "2025-01-01T09:00:00.000Z"
+    },
+    {
+      "id": "note_4e5f6a7b",
+      "slot": 2,
+      "title": "回复重要邮件",
+      "detail": "只处理最必要的一封",
+      "color": "sage",
+      "source": "antigravity",
+      "createdAt": "2025-01-01T09:01:00.000Z"
+    },
+    {
+      "id": "note_9c8d7e6f",
+      "slot": 3,
+      "title": "整理本周计划",
+      "detail": "写完三件最重要的事就停",
+      "color": "apricot",
+      "source": "moss",
+      "createdAt": "2025-01-01T09:02:00.000Z"
+    }
+  ],
+  "shouldRemindUser": true,
+  "reminder": {
+    "headline": "晾衣绳已经挂满 3 张便签了，别再加新任务了。",
+    "agentMessage": "【Focus-Line 拦截】「再开一个新项目」没有加入晾衣绳：3 个专注位已经全部占满。请明确告诉用户，不要再添加更多项目、任务或待办，也不要换一种说法绕过 3 张便签的限制；其实没有那么多非做不可的事，先集中精力完成已经挂着的这 3 件中的一件。当前晾衣绳：1 号位「完成项目提案」；2 号位「回复重要邮件」；3 号位「整理本周计划」。请用温和但坚定的语气，引导用户从这 3 件里挑一件开始做；完成或移除其中一件之后，才会有空位考虑新任务。",
+    "spokenText": "晾衣绳上已经挂满三张便签了，“再开一个新项目”这个新任务我们暂时不挂。先别急着给自己加更多事情，其实没有那么多非做不可的事。现在眼前有这三件：第1件是完成项目提案，第2件是回复重要邮件，第3件是整理本周计划。先挑一件开始做，做完一件或者取下一件，晾衣绳上就有空位了。",
+    "uiToast": "晾衣绳已满（3/3）· 别再加新待办，先做好眼前的事",
+    "tone": "warm-firm-focus-coach"
+  }
+}
+```
+
+**语音智能体的正确做法**：收到 409 时，直接播报 `reminder.spokenText`。它已经是自然中文口播稿，不含 Markdown、列表符号或需要二次解释的占位符。不要播报整段 JSON，不要继续尝试添加，不要用“帮你换个名字再挂一次”之类的话术绕过。
+
+### 2.6 语音智能体参考实现（Python）
+
+```python
+import requests
+
+BASE = "http://127.0.0.1:17373"
+
+def speak(text: str) -> None:
+    # 接入你自己的 TTS
+    print(f"[Moss] {text}")
+
+def hang_note(title: str, detail: str = "") -> bool:
+    response = requests.post(
+        f"{BASE}/api/notes",
+        json={"title": title, "detail": detail, "source": "moss"},
+        timeout=5,
+    )
+    body = response.json()
+
+    if response.status_code == 409 and body.get("code") == "CLOTHESLINE_FULL":
+        speak(body["reminder"]["spokenText"])
+        return False
+
+    response.raise_for_status()
+    speak(body["spokenText"])
+    return True
+
+def guard() -> bool:
+    body = requests.get(f"{BASE}/api/guard", timeout=5).json()
+    if not body["canAdd"]:
+        speak(body["reminder"]["spokenText"])
+    return body["canAdd"]
+```
+
+### 2.7 接口自发现：GET /api/schema
+
+```bash
+curl -sS http://127.0.0.1:17373/api/schema
+```
+
+重点字段：
+
+- `endpoints`：全部路径、请求体、状态码。
+- `contracts.CLOTHESLINE_FULL.exampleResponse`：可直接用于生成类型/测试的 409 完整示例。
+- `models.reminder.spokenText`：语音字段说明。
+- `sseEvents`：可订阅的事件名。
+
+### 2.8 SSE：让语音端实时感知完成
+
+```javascript
+const events = new EventSource("http://127.0.0.1:17373/api/events");
+
+events.addEventListener("init", (event) => {
+  const state = JSON.parse(event.data);
+  console.log(`当前 ${state.count}/${state.maxSlots}`);
+});
+
+events.addEventListener("limit_rejected", (event) => {
+  const data = JSON.parse(event.data);
+  // 可选：与桌面 UI 同步播报
+  console.log(data.reminder.spokenText);
+});
+
+events.addEventListener("note_completed", (event) => {
+  const data = JSON.parse(event.data);
+  console.log(`空出一个位置：${data.state.remainingSlots}`);
+});
+```
+
+浏览器端 `EventSource` 会自动重连；如果使用 Node.js 或语音框架自行实现 SSE 客户端，请在断线后以 1–8 秒退避重连，并在重连成功后等待 `init` 再恢复操作。
+
+---
+
+## 3. 联调检查表
+
+- [ ] `GET /api/health` 返回 `maxSlots: 3`。
+- [ ] 连续挂 3 张后，第 4 张返回 `409 CLOTHESLINE_FULL`。
+- [ ] 第 4 张被拒绝后，`GET /api/notes` 仍然是同样的 3 张，没有被写入。
+- [ ] 语音端只播报 `reminder.spokenText`，没有自行拼接 Markdown。
+- [ ] Anti-Gravity 没有重试或拆任务绕过限制。
+- [ ] 完成一张后，`GET /api/guard` 的 `canAdd` 变回 `true`。
+- [ ] 桌面晾衣绳在 `note_added`、`limit_rejected`、`note_completed` 时会自动短暂展示。
+- [ ] 如果端口被已有 Focus-Line 占用，Electron 仍能连接旧服务，且托盘数量会更新。
+
+---
+
+## 4. 一键 curl 验收
+
+```bash
+# 1) 查看当前状态
+curl -sS http://127.0.0.1:17373/api/notes
+
+# 2) 挂三张（可重复执行；已满时返回 409）
+curl -sS -X POST http://127.0.0.1:17373/api/notes \
+  -H "Content-Type: application/json" \
+  -d '{"title":"任务一","source":"moss"}'
+
+# 3) 第 4 张应返回 409
+curl -sS -i -X POST http://127.0.0.1:17373/api/notes \
+  -H "Content-Type: application/json" \
+  -d '{"title":"第四个新项目","source":"moss"}'
+
+# 4) 完成 1 号位，恢复一个空位
+curl -sS -X POST http://127.0.0.1:17373/api/notes/1/complete
+
+# 5) 让桌面晾衣绳展示 6 秒
+curl -sS -X POST http://127.0.0.1:17373/api/ui/peek \
+  -H "Content-Type: application/json" \
+  -d '{"durationMs":6000,"reason":"integration_check"}'
+```

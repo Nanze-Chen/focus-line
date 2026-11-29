@@ -1,0 +1,185 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1, viewport-fit=cover"
+    />
+    <meta name="color-scheme" content="light" />
+    <meta
+      name="description"
+      content="Focus-Line · 晾衣绳专注便签，一条只挂三件事的温柔晾衣绳。"
+    />
+    <title>Focus-Line · 晾衣绳专注便签</title>
+    <link
+      rel="stylesheet"
+      href="/renderer/styles.css"
+      onerror="this.onerror=null;this.href='./styles.css'"
+    />
+  </head>
+  <body>
+    <div class="ambient-wash" aria-hidden="true"></div>
+
+    <main id="app" class="stage-shell is-open show-handle" aria-label="晾衣绳专注便签">
+      <div id="clothesline-stage" class="clothesline-stage">
+        <svg
+          id="rope-svg"
+          class="clothesline-svg"
+          aria-hidden="true"
+          xmlns="http://www.w3.org/2000/svg"
+        >
+          <defs>
+            <filter id="rope-blur" x="-10%" y="-100%" width="120%" height="300%">
+              <feGaussianBlur stdDeviation="1.35" />
+            </filter>
+
+            <filter id="pin-shadow" x="-120%" y="-40%" width="340%" height="200%">
+              <feDropShadow
+                dx="0"
+                dy="1.4"
+                stdDeviation="1.15"
+                flood-color="#2f2113"
+                flood-opacity="0.34"
+              />
+            </filter>
+
+            <filter id="pin-soft-shadow" x="-120%" y="-120%" width="340%" height="340%">
+              <feGaussianBlur stdDeviation="1.1" />
+            </filter>
+
+            <filter id="washi-grain" x="0" y="0" width="100%" height="100%">
+              <feTurbulence
+                type="fractalNoise"
+                baseFrequency="0.86"
+                numOctaves="3"
+                seed="7"
+                stitchTiles="stitch"
+                result="grain-noise"
+              />
+              <feColorMatrix type="saturate" values="0" />
+              <feComponentTransfer>
+                <feFuncA type="linear" slope="0.58" intercept="0" />
+              </feComponentTransfer>
+            </filter>
+
+            <linearGradient id="brass" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0%" stop-color="#E0C38E" />
+              <stop offset="48%" stop-color="#C9A66B" />
+              <stop offset="100%" stop-color="#9B7947" />
+            </linearGradient>
+
+            <linearGradient id="pin-wood" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stop-color="#E7C697" />
+              <stop offset="52%" stop-color="#C99D69" />
+              <stop offset="100%" stop-color="#A97B48" />
+            </linearGradient>
+
+            <linearGradient id="pin-wood-lift" x1="0" y1="0" x2="1" y2="0">
+              <stop offset="0%" stop-color="#F0D6AF" stop-opacity="0.8" />
+              <stop offset="48%" stop-color="#D3A877" stop-opacity="0.18" />
+              <stop offset="100%" stop-color="#906538" stop-opacity="0.24" />
+            </linearGradient>
+
+            <radialGradient id="brass-glow" cx="35%" cy="28%" r="72%">
+              <stop offset="0%" stop-color="#FFF2D4" stop-opacity="0.85" />
+              <stop offset="52%" stop-color="#D8B779" stop-opacity="0.42" />
+              <stop offset="100%" stop-color="#6E502C" stop-opacity="0" />
+            </radialGradient>
+          </defs>
+
+          <g id="rope-layer" class="rope-layer">
+            <path id="rope-shadow" class="rope-shadow" fill="none" />
+            <path id="rope-base" class="rope-base" fill="none" />
+            <path id="rope-braid" class="rope-braid" fill="none" />
+          </g>
+          <g id="eyelets" class="eyelets" aria-hidden="true"></g>
+        </svg>
+
+        <div id="slots" class="slots" aria-live="polite"></div>
+
+        <div
+          id="reminder-pill"
+          class="reminder-pill"
+          role="status"
+          aria-live="assertive"
+          aria-hidden="true"
+        >
+          <span class="reminder-accent" aria-hidden="true"></span>
+          <div class="reminder-copy">
+            <p id="reminder-main" class="reminder-main">
+              晾衣绳已满（3/3）· 别再加新待办，先做好眼前的事
+            </p>
+            <p id="reminder-sub" class="reminder-sub" hidden></p>
+          </div>
+        </div>
+      </div>
+
+      <button
+        id="top-handle"
+        class="top-handle"
+        type="button"
+        aria-label="放下晾衣绳"
+        title="拉下晾衣绳"
+      >
+        <span class="top-handle-thread" aria-hidden="true"></span>
+      </button>
+    </main>
+
+    <section id="preview-bar" class="preview-bar" aria-label="预览工作室">
+      <div class="studio-identity" aria-hidden="true">
+        <span class="studio-mark"></span>
+        <span class="studio-wordmark">
+          <b>FOCUS-LINE</b>
+          <small>PREVIEW STUDIO</small>
+        </span>
+      </div>
+      <div class="studio-actions">
+        <button id="btn-toggle" class="studio-btn studio-btn--primary" type="button">
+          收起 / 放下晾衣绳
+        </button>
+        <button id="btn-moss" class="studio-btn" type="button">模拟 Moss 添加便签</button>
+        <button id="btn-agy" class="studio-btn" type="button">
+          模拟 Anti-Gravity 添加便签
+        </button>
+        <button id="btn-full" class="studio-btn studio-btn--full" type="button">
+          测试满额拦截 (第 4 张)
+        </button>
+        <button id="btn-refresh" class="studio-btn" type="button">刷新状态</button>
+      </div>
+    </section>
+
+    <section id="inspector" class="inspector" aria-live="polite" hidden>
+      <header class="inspector-head">
+        <div>
+          <span class="inspector-eyebrow">LOCAL API · INSPECTOR</span>
+          <strong id="inspector-title">最近一次接口返回</strong>
+        </div>
+        <button id="inspector-close" class="inspector-close" type="button" aria-label="收起检查器">
+          收起
+        </button>
+      </header>
+      <div class="inspector-grid">
+        <div class="inspector-field">
+          <span class="inspector-label">spokenText · 语音播报</span>
+          <p id="inspector-spoken">—</p>
+        </div>
+        <div class="inspector-field">
+          <span class="inspector-label">agentMessage · 智能体指令</span>
+          <p id="inspector-agent">—</p>
+        </div>
+      </div>
+      <details id="inspector-details" class="inspector-details">
+        <summary>完整 JSON</summary>
+        <pre id="inspector-json">—</pre>
+      </details>
+    </section>
+
+    <div id="sr-status" class="sr-only" aria-live="polite"></div>
+    <script
+      src="/renderer/app.js"
+      defer
+      onerror="this.onerror=null;var s=document.createElement('script');s.src='./app.js';s.defer=true;document.head.appendChild(s);"
+    ></script>
+  </body>
+</html>
