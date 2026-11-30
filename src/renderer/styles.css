@@ -291,6 +291,16 @@ body.preview-mode .stage-shell {
   filter: url(#rope-blur);
 }
 
+.overlay-mode .is-open #rope-grip {
+  pointer-events: stroke;
+  cursor: grab;
+  touch-action: none;
+}
+
+.overlay-mode #rope-grip:active {
+  cursor: grabbing;
+}
+
 .rope-base {
   stroke: #9B7D5D;
   stroke-width: 2.6;

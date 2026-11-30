@@ -13,6 +13,10 @@ const STATE_CHANNEL = "clothesline:state";
 contextBridge.exposeInMainWorld("focusLineBridge", {
   isElectron: true,
 
+  ropeDrag(phase) {
+    ipcRenderer.send("overlay:rope-drag", phase);
+  },
+
   setInteractive(interactive) {
     ipcRenderer.send("overlay:set-interactive", Boolean(interactive));
   },

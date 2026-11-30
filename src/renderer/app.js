@@ -26,6 +26,8 @@
   const ropeShadow = document.getElementById("rope-shadow");
   const ropeBase = document.getElementById("rope-base");
   const ropeBraid = document.getElementById("rope-braid");
+  const ropeGrip = document.getElementById("rope-grip");
+  let dragPointer = null;
   const eyeletsRoot = document.getElementById("eyelets");
   const slotsRoot = document.getElementById("slots");
   const topHandle = document.getElementById("top-handle");
@@ -717,6 +719,7 @@
     if (ropeShadow) ropeShadow.setAttribute("d", path.d);
     if (ropeBase) ropeBase.setAttribute("d", path.d);
     if (ropeBraid) ropeBraid.setAttribute("d", path.d);
+    if (ropeGrip) ropeGrip.setAttribute("d", path.d);
 
     for (const record of slotRecords.values()) {
       const geometry = curvePoint(record.t, sceneWidth, spring.value);
@@ -1406,7 +1409,7 @@
     if (!(target instanceof Element)) return false;
     return Boolean(
       target.closest(
-        ".note, .ghost-slot, .composer, .top-handle, .composer-close, .composer-submit",
+        ".note, .ghost-slot, .composer, .top-handle, .composer-close, .composer-submit, #rope-grip",
       ),
     );
   }
@@ -1414,7 +1417,7 @@
   function handlePointerMove(event) {
     if (isElectron) {
       const hovered = interactiveTargetFor(event.target);
-      setInteractive(hovered || composerSlot !== null);
+      setInteractive(dragPointer !== null || hovered || composerSlot !== null);
       return;
     }
 
@@ -1477,7 +1480,7 @@
 
   function handlePointerLeave() {
     if (bridge) {
-      if (composerSlot === null) setInteractive(false);
+      if (composerSlot === null && dragPointer === null) setInteractive(false);
       return;
     }
     if (overlayOpen && !manualPreviewClosed && previewHoverArmed) {
@@ -1593,6 +1596,24 @@
   // ---------------------------------------------------------------------------
 
   function bindUi() {
+    if (bridge && ropeGrip) {
+      ropeGrip.addEventListener("pointerdown", event => {
+        if (event.button !== 0 || dragPointer !== null) return;
+        event.preventDefault();
+        ropeGrip.setPointerCapture(event.pointerId);
+        dragPointer = event.pointerId;
+        bridge.ropeDrag("start");
+      });
+      const finishDrag = event => {
+        if (event.pointerId !== dragPointer) return;
+        dragPointer = null;
+        bridge.ropeDrag(event.type === "pointerup" ? "drop" : "cancel");
+        setInteractive(composerSlot !== null, true);
+      };
+      for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) {
+        ropeGrip.addEventListener(type, finishDrag);
+      }
+    }
     topHandle?.addEventListener("click", () => {
       if (bridge) {
         bridge.requestPeek(6000, "handle_click");

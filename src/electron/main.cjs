@@ -4,7 +4,7 @@
  * Focus-Line Electron main process.
  *
  * The overlay is a transparent, click-through strip pinned to the top edge of
- * the primary display. A 40 ms cursor watcher opens it after a 95 ms dwell,
+ * the selected display. A 40 ms cursor watcher opens it after a 95 ms dwell,
  * keeps it alive while the pointer is inside the drop zone, and retracts it
  * after a 420 ms grace period. Hovering the very top edge (away from screen
  * corners) is the only gesture required, so the clothesline never steals focus
@@ -12,6 +12,7 @@
  */
 
 const path = require("node:path");
+const fs = require("node:fs");
 const zlib = require("node:zlib");
 
 const {
@@ -55,6 +56,8 @@ let triggerSince = 0;
 let triggerActive = false;
 let graceDeadline = 0;
 let displayBounds = { x: 0, y: 0, width: 1220, height: 900 };
+let preferredDisplayId = null;
+let dragOffset = null;
 let quitting = false;
 let shutdownStarted = false;
 let shutdownComplete = false;
@@ -106,12 +109,8 @@ function setCount(count) {
   }
 }
 
-function primaryDisplayBounds() {
-  try {
-    return screen.getPrimaryDisplay().bounds;
-  } catch {
-    return displayBounds;
-  }
+function displayPreferencePath() {
+  return path.join(app.getPath("userData"), "clothesline-display.json");
 }
 
 function computeWindowFrame(bounds) {
@@ -125,9 +124,10 @@ function computeWindowFrame(bounds) {
 }
 
 function windowFrame() {
-  const bounds = primaryDisplayBounds();
-  displayBounds = bounds;
-  return computeWindowFrame(bounds);
+  const display = screen.getAllDisplays().find(d => d.id === preferredDisplayId)
+    ?? screen.getPrimaryDisplay();
+  displayBounds = display.bounds;
+  return computeWindowFrame(displayBounds);
 }
 
 function isWindowUsable() {
@@ -447,6 +447,27 @@ function detachStoreListeners() {
 // ---------------------------------------------------------------------------
 
 function registerIpc() {
+  ipcMain.on("overlay:rope-drag", (event, phase) => {
+    if (!isWindowUsable() || event.sender !== mainWindow.webContents) return;
+    const point = screen.getCursorScreenPoint();
+    if (phase === "start" && overlayState.isOpen) {
+      const frame = mainWindow.getBounds();
+      dragOffset = { x: point.x - frame.x, y: point.y - frame.y };
+      graceDeadline = 0;
+    } else if (dragOffset && (phase === "drop" || phase === "cancel")) {
+      dragOffset = null;
+      if (phase === "drop") {
+        preferredDisplayId = screen.getDisplayNearestPoint(point).id;
+        try {
+          fs.writeFileSync(displayPreferencePath(), JSON.stringify(preferredDisplayId));
+        } catch (error) {
+          console.warn("[Focus-Line] Could not save display preference:", error.message);
+        }
+      }
+      mainWindow.setBounds(windowFrame(), false);
+      showClothesline("rope_drag", null, 1500);
+    }
+  });
   ipcMain.on("overlay:set-interactive", (_event, interactive) => {
     if (!isWindowUsable()) return;
     overlayState.isInteractive = Boolean(interactive);
@@ -510,6 +531,7 @@ function registerIpc() {
 
 function registerScreenListeners() {
   const onDisplayChange = () => {
+    dragOffset = null;
     const frame = windowFrame();
     if (!isWindowUsable()) return;
     try {
@@ -561,7 +583,6 @@ async function loadOverlayPage() {
 async function createOverlayWindow() {
   if (quitting) return;
   const frame = windowFrame();
-  displayBounds = primaryDisplayBounds();
 
   mainWindow = new BrowserWindow({
     ...frame,
@@ -661,8 +682,7 @@ function startCursorWatcher() {
 function pollCursor() {
   if (!isWindowUsable() || quitting) return;
 
-  const bounds = primaryDisplayBounds();
-  displayBounds = bounds;
+  const bounds = displayBounds;
 
   const winBounds = computeWindowFrame(bounds);
 
@@ -675,7 +695,16 @@ function pollCursor() {
 
   const now = Date.now();
 
+  if (dragOffset) {
+    const x = point.x - dragOffset.x;
+    const y = point.y - dragOffset.y;
+    const frame = mainWindow.getBounds();
+    if (frame.x !== x || frame.y !== y) mainWindow.setPosition(x, y, false);
+    return;
+  }
+
   const inTrigger =
+    point.y >= bounds.y &&
     point.y <= bounds.y + 4 &&
     point.x >= winBounds.x + EDGE_INSET &&
     point.x <= winBounds.x + winBounds.width - EDGE_INSET;
@@ -694,6 +723,7 @@ function pollCursor() {
   }
 
   const insideDropZone =
+    point.y >= bounds.y &&
     point.y <= bounds.y + DROP_ZONE_HEIGHT &&
     point.x >= winBounds.x &&
     point.x <= winBounds.x + winBounds.width;
@@ -1078,6 +1108,11 @@ function registerAppLifecycle() {
 }
 
 async function bootstrap() {
+  try {
+    preferredDisplayId = JSON.parse(fs.readFileSync(displayPreferencePath(), "utf8"));
+  } catch (error) {
+    if (error.code !== "ENOENT") console.warn("[Focus-Line] Could not read display preference:", error.message);
+  }
   app.setAppUserModelId("com.focusline.clothesline");
   registerIpc();
   registerAppLifecycle();
