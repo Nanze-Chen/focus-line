@@ -606,6 +606,7 @@ body.preview-mode .stage-shell {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 5px;
   opacity: 0;
   pointer-events: none;
   transform: translateY(4px);
@@ -665,6 +666,17 @@ body.preview-mode .stage-shell {
   border-color: rgba(75, 120, 87, 0.3);
   background: rgba(224, 235, 218, 0.56);
   color: #4B7857;
+}
+
+.note-action--edit {
+  justify-content: center;
+  gap: 4px;
+}
+
+.note-action--edit:hover {
+  border-color: rgba(181, 139, 101, 0.3);
+  background: rgba(247, 238, 222, 0.72);
+  color: #8a6a4b;
 }
 
 .note-action--remove {
@@ -810,16 +822,77 @@ body.preview-mode .stage-shell {
   );
 }
 
+/* Editing keeps the exact washi paper of the note already on the line. */
+.composer[data-color="cream"] {
+  background: linear-gradient(168deg, #FDF9F0 0%, #F7EFE0 100%);
+  border-color: rgba(182, 156, 118, 0.28);
+}
+
+.composer[data-color="sage"] {
+  background: linear-gradient(168deg, #F2F6EC 0%, #E7EEE0 100%);
+  border-color: rgba(126, 150, 114, 0.26);
+}
+
+.composer[data-color="apricot"] {
+  background: linear-gradient(168deg, #FDF3EB 0%, #F7E8DB 100%);
+  border-color: rgba(190, 140, 108, 0.26);
+}
+
 .composer-head {
   position: relative;
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 7px;
   margin-bottom: 10px;
   color: var(--ink-muted);
   font-family: var(--mono-font);
   font-size: 9px;
   letter-spacing: 0.13em;
+}
+
+.composer-swatches {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+
+.composer-swatch {
+  width: 11px;
+  height: 11px;
+  padding: 0;
+  border: 1px solid rgba(154, 129, 96, 0.28);
+  border-radius: 50%;
+  cursor: pointer;
+  transition:
+    transform 150ms ease,
+    box-shadow 150ms ease,
+    border-color 150ms ease;
+}
+
+.composer-swatch[data-color="cream"] {
+  background: linear-gradient(150deg, #FDF9F0 0%, #F1E5CE 100%);
+}
+
+.composer-swatch[data-color="sage"] {
+  background: linear-gradient(150deg, #F2F6EC 0%, #DCE7D2 100%);
+}
+
+.composer-swatch[data-color="apricot"] {
+  background: linear-gradient(150deg, #FDF3EB 0%, #F3DDCC 100%);
+}
+
+.composer-swatch:hover {
+  transform: scale(1.14);
+  border-color: rgba(139, 106, 67, 0.46);
+}
+
+.composer-swatch.is-active {
+  border-color: rgba(151, 115, 74, 0.52);
+  box-shadow:
+    0 0 0 1.5px rgba(255, 252, 244, 0.95),
+    0 0 0 3px rgba(151, 115, 74, 0.28);
 }
 
 .composer-close {

@@ -94,6 +94,8 @@
   let overlayPinned = false;
   let showHandle = true;
   let composerSlot = null;
+  let editingNoteId = null;
+  let quietSyncNoteId = null;
   let composerPosting = false;
   let lastInteractive = null;
   let reminderTimer = null;
@@ -390,6 +392,7 @@
       <time class="note-time"></time>
       <div class="note-actions">
         <button class="note-action note-action--complete" type="button" data-action="complete" aria-label="完成这张便签">✓ 完成</button>
+        <button class="note-action note-action--edit" type="button" data-action="edit" aria-label="编辑这张便签">✎ 编辑</button>
         <button class="note-action note-action--remove" type="button" data-action="remove" aria-label="移除这张便签">×</button>
       </div>
     `;
@@ -434,9 +437,13 @@
     }
 
     const completeButton = element.querySelector('[data-action="complete"]');
+    const editButton = element.querySelector('[data-action="edit"]');
     const removeButton = element.querySelector('[data-action="remove"]');
     if (completeButton) {
       completeButton.setAttribute("aria-label", `完成「${note.title || "这张便签"}」`);
+    }
+    if (editButton) {
+      editButton.setAttribute("aria-label", `编辑「${note.title || "这张便签"}」`);
     }
     if (removeButton) {
       removeButton.setAttribute("aria-label", `移除「${note.title || "这张便签"}」`);
@@ -460,15 +467,50 @@
     return ghost;
   }
 
-  function buildComposer(slot) {
+  function buildComposer(slot, existingNote = null) {
+    const isEdit = Boolean(existingNote);
     const form = document.createElement("form");
     form.className = "composer";
     form.dataset.slot = String(slot);
+    form.dataset.mode = isEdit ? "edit" : "create";
+    form.dataset.color = isEdit
+      ? VALID_COLORS.has(existingNote.color)
+        ? existingNote.color
+        : "cream"
+      : SLOT_CONFIG[slot - 1]?.color || "cream";
+    if (isEdit) form.dataset.noteId = existingNote.id;
     form.setAttribute("novalidate", "novalidate");
+
+    const swatchMarkup = isEdit
+      ? `
+        <div class="composer-swatches" role="group" aria-label="选择纸张颜色">
+          ${[
+            ["cream", "奶油和纸"],
+            ["sage", "鼠尾草和纸"],
+            ["apricot", "杏色和纸"],
+          ]
+            .map(
+              ([color, label]) => `
+            <button
+              class="composer-swatch${form.dataset.color === color ? " is-active" : ""}"
+              type="button"
+              data-color-choice="${color}"
+              data-color="${color}"
+              aria-label="${label}"
+              aria-pressed="${form.dataset.color === color ? "true" : "false"}"
+              title="${label}"
+            ></button>`,
+            )
+            .join("")}
+        </div>
+      `
+      : "";
+
     form.innerHTML = `
       <div class="composer-head">
-        <span>${pad(slot)} · 手写</span>
-        <button class="composer-close" type="button" data-composer-close aria-label="收起手写便签">×</button>
+        <span>${pad(slot)} · ${isEdit ? "编辑" : "手写"}</span>
+        ${swatchMarkup}
+        <button class="composer-close" type="button" data-composer-close aria-label="${isEdit ? "取消编辑" : "收起手写便签"}">×</button>
       </div>
       <label class="composer-field">
         <span>此刻最重要的一件事</span>
@@ -479,11 +521,19 @@
         <input class="composer-input" name="detail" type="text" maxlength="200" autocomplete="off" spellcheck="false" placeholder="例如：只做 25 分钟" />
       </label>
       <div class="composer-foot">
-        <span class="composer-hint">Enter 挂上 · Esc 收起</span>
-        <button class="composer-submit" type="submit">夹上</button>
+        <span class="composer-hint">${isEdit ? "Enter 保存 · Esc 取消" : "Enter 挂上 · Esc 收起"}</span>
+        <button class="composer-submit" type="submit">${isEdit ? "保存" : "夹上"}</button>
       </div>
       <p class="composer-error" role="alert"></p>
     `;
+
+    if (isEdit) {
+      const titleInput = form.querySelector('input[name="title"]');
+      const detailInput = form.querySelector('input[name="detail"]');
+      if (titleInput) titleInput.value = existingNote.title || "";
+      if (detailInput) detailInput.value = existingNote.detail || "";
+    }
+
     return form;
   }
 
@@ -521,7 +571,10 @@
 
     if (composerSlot === record.slot) {
       if (record.composerEl && record.composerEl.isConnected) return;
-      const composer = buildComposer(record.slot);
+      const editingNote = editingNoteId
+        ? model.notes.find((candidate) => candidate.id === editingNoteId) || null
+        : null;
+      const composer = buildComposer(record.slot, editingNote);
       record.composerEl = composer;
       record.noteEl = null;
       record.ghostEl = null;
@@ -545,7 +598,13 @@
       record.noteEl = noteElement;
       record.ghostEl = null;
       record.mount.replaceChildren(noteElement);
-      playEntryAnimations(record);
+      // Returning from an in-place edit: swap the paper back quietly instead of
+      // replaying the full drop-in animation for a note that never left.
+      if (quietSyncNoteId === note.id) {
+        quietSyncNoteId = null;
+      } else {
+        playEntryAnimations(record);
+      }
       return;
     }
 
@@ -584,6 +643,7 @@
     }
 
     composerSlot = record.slot;
+    editingNoteId = null;
     if (bridge) {
       setInteractive(true, true);
       bridge.setComposing(true);
@@ -601,11 +661,50 @@
     });
   }
 
+  function openEditor(record, note) {
+    if (!record || !note) return;
+    if (composerSlot !== null) closeComposer();
+
+    if (!isElectron) {
+      setOpenState(true);
+      manualPreviewClosed = false;
+    }
+
+    composerSlot = record.slot;
+    editingNoteId = note.id;
+    if (bridge) {
+      setInteractive(true, true);
+      bridge.setComposing(true);
+      bridge.focusWindow();
+    }
+
+    syncSlot(record);
+    announce(`正在编辑「${note.title || "这张便签"}」。`);
+
+    const focusTitleInput = () => {
+      const input = record.mount.querySelector('input[name="title"]');
+      if (!input || destroyed) return;
+      input.focus({ preventScroll: true });
+      const length = input.value.length;
+      try {
+        input.setSelectionRange(length, length);
+      } catch {
+        // Some input types do not support selection ranges.
+      }
+    };
+
+    focusTitleInput();
+    window.requestAnimationFrame(focusTitleInput);
+  }
+
   function closeComposer() {
     if (composerSlot === null) return;
     const slot = composerSlot;
+    const editedId = editingNoteId;
     composerSlot = null;
+    editingNoteId = null;
     composerPosting = false;
+    if (editedId && quietSyncNoteId === null) quietSyncNoteId = editedId;
 
     if (bridge) {
       bridge.setComposing(false);
@@ -626,11 +725,18 @@
 
   function setComposerBusy(form, busy) {
     if (!form) return;
+    const isEdit = form.dataset.mode === "edit";
     const submit = form.querySelector(".composer-submit");
     const inputs = form.querySelectorAll(".composer-input");
     if (submit) {
       submit.disabled = busy;
-      submit.textContent = busy ? "正在夹上…" : "夹上";
+      submit.textContent = busy
+        ? isEdit
+          ? "正在保存…"
+          : "正在夹上…"
+        : isEdit
+          ? "保存"
+          : "夹上";
     }
     for (const input of inputs) input.disabled = busy;
   }
@@ -875,6 +981,13 @@
       spring.velocity += reduceMotion ? 0 : (count - previousCount) * 0.42;
     }
 
+    // If the note being edited was completed or removed elsewhere, close the
+    // editor cleanly instead of leaving a card pinned to a vanished note.
+    if (editingNoteId && !nextIds.has(editingNoteId)) {
+      closeComposer();
+      quietSyncNoteId = null;
+    }
+
     renderAllSlots();
     refreshTimestamps();
     return true;
@@ -1022,10 +1135,15 @@
   async function submitComposer(form) {
     if (!form || composerPosting) return;
     const slot = Number(form.dataset.slot);
+    const isEdit = form.dataset.mode === "edit";
+    const noteId = form.dataset.noteId || "";
     const titleInput = form.querySelector('input[name="title"]');
     const detailInput = form.querySelector('input[name="detail"]');
     const title = (titleInput?.value || "").trim();
     const detail = (detailInput?.value || "").trim();
+    const color = VALID_COLORS.has(form.dataset.color)
+      ? form.dataset.color
+      : "cream";
 
     setComposerError(form, "");
     if (!title) {
@@ -1038,6 +1156,29 @@
     setComposerBusy(form, true);
 
     try {
+      if (isEdit && noteId) {
+        const result = await apiRequest(
+          `/api/notes/${encodeURIComponent(noteId)}`,
+          { method: "PATCH", body: { title, detail, color } },
+        );
+
+        if (result.response.ok && result.data.ok) {
+          // The edited note never left the line: bring it back without the
+          // heavy drop-in animation, then let the model refresh settle it.
+          quietSyncNoteId = noteId;
+          closeComposer();
+          await refreshNotes();
+          announce(`已更新「${title}」。`);
+          return;
+        }
+
+        setComposerError(
+          form,
+          result.data.error || `保存失败（HTTP ${result.status}）`,
+        );
+        return;
+      }
+
       const result = await postNote({
         title,
         detail,
@@ -1632,6 +1773,21 @@
         return;
       }
 
+      const swatch = target.closest("[data-color-choice]");
+      if (swatch) {
+        const form = swatch.closest(".composer");
+        if (!form) return;
+        const chosen = swatch.dataset.colorChoice;
+        if (!VALID_COLORS.has(chosen)) return;
+        form.dataset.color = chosen;
+        for (const option of form.querySelectorAll("[data-color-choice]")) {
+          const active = option === swatch;
+          option.classList.toggle("is-active", active);
+          option.setAttribute("aria-pressed", active ? "true" : "false");
+        }
+        return;
+      }
+
       const action = target.closest("[data-action]");
       if (action) {
         const noteElement = action.closest(".note");
@@ -1642,6 +1798,8 @@
         if (!note) return;
         if (action.dataset.action === "complete") {
           void completeNote(note, noteElement);
+        } else if (action.dataset.action === "edit") {
+          openEditor(slotRecords.get(note.slot), note);
         } else if (action.dataset.action === "remove") {
           void removeNote(note, noteElement);
         }
@@ -1653,6 +1811,22 @@
         const slot = Number(ghost.dataset.slot);
         openComposer(slotRecords.get(slot));
       }
+    });
+
+    slotsRoot.addEventListener("dblclick", (event) => {
+      const target = event.target instanceof Element ? event.target : null;
+      if (!target) return;
+      if (target.closest("button, input, .composer")) return;
+      const paper = target.closest(".note-title, .note-detail");
+      if (!paper) return;
+      const noteElement = paper.closest(".note");
+      if (!noteElement) return;
+      const note = model.notes.find(
+        (candidate) => candidate.id === noteElement.dataset.noteId,
+      );
+      if (!note) return;
+      event.preventDefault();
+      openEditor(slotRecords.get(note.slot), note);
     });
 
     slotsRoot.addEventListener("submit", (event) => {
