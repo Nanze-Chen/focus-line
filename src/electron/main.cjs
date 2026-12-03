@@ -370,6 +370,15 @@ async function setupBackend() {
     rendererDir: path.join(__dirname, "../renderer"),
     host: "127.0.0.1",
     port: targetPort,
+    onReload: () => {
+      if (isWindowUsable()) {
+        mainWindow.webContents.reloadIgnoringCache();
+      }
+    },
+    onRelaunch: () => {
+      app.relaunch();
+      app.quit();
+    },
   });
 
   try {
@@ -1237,6 +1246,12 @@ async function bootstrap() {
   if (pendingSecondInstance) {
     pendingSecondInstance = false;
     showClothesline("second_instance", null, 6000);
+  }
+
+  // A direct double-click from the user's own desktop is our only chance to
+  // prove Focus-Line is alive on the real Winsta0\Default desktop.
+  if (overlayState.reason === "boot") {
+    showClothesline("boot_peek", null, 2600);
   }
 }
 

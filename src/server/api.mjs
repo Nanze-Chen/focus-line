@@ -555,13 +555,15 @@ function buildSchema({ host, port }) {
 }
 
 /**
- * @param {{ store: import("../core/store.mjs").FocusStore, rendererDir?: string, host?: string, port?: number }} options
+ * @param {{ store: import("../core/store.mjs").FocusStore, rendererDir?: string, host?: string, port?: number, onReload?: (() => any) | null, onRelaunch?: (() => any) | null }} options
  */
 export function createApiServer({
   store,
   rendererDir,
   host = "127.0.0.1",
   port = DEFAULT_PORT,
+  onReload = null,
+  onRelaunch = null,
 } = {}) {
   if (!store) {
     throw new Error("createApiServer requires a FocusStore instance");
@@ -840,6 +842,37 @@ export function createApiServer({
 
       broadcast("ui_peek", { durationMs, reason });
       sendJson(res, 200, { ok: true, code: "PEEK_TRIGGERED" });
+      return;
+    }
+
+    if (pathname === "/api/ui/reload") {
+      if (method !== "POST") return methodNotAllowed(res, "POST");
+      broadcast("ui_reload", { timestamp: new Date().toISOString() });
+      if (typeof onReload === "function") {
+        await onReload();
+      }
+      sendJson(res, 200, { ok: true, code: "RELOAD_TRIGGERED" });
+      return;
+    }
+
+    if (pathname === "/api/ui/relaunch") {
+      if (method !== "POST") return methodNotAllowed(res, "POST");
+      if (typeof onRelaunch !== "function") {
+        sendJson(res, 501, {
+          ok: false,
+          code: "RELAUNCH_UNSUPPORTED",
+          error: "当前仅独立 API 模式运行，不支持桌面端自重启。",
+        });
+        return;
+      }
+      sendJson(res, 200, { ok: true, code: "RELAUNCH_TRIGGERED" });
+      setTimeout(() => {
+        try {
+          onRelaunch();
+        } catch {
+          // Relaunch failures must not take down the serving process.
+        }
+      }, 120);
       return;
     }
 
