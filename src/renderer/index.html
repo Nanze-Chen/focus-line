@@ -101,6 +101,91 @@
 
         <div id="slots" class="slots" aria-live="polite"></div>
 
+        <button
+          id="drawer-trigger"
+          class="drawer-trigger"
+          type="button"
+          aria-label="拉下暂存抽屉"
+          aria-expanded="false"
+          aria-controls="holding-drawer"
+          title="暂存抽屉"
+        >
+          <svg
+            class="drawer-trigger-icon"
+            viewBox="0 0 18 18"
+            fill="none"
+            aria-hidden="true"
+            focusable="false"
+            xmlns="http://www.w3.org/2000/svg"
+          >
+            <path
+              d="M3 3.1h12"
+              stroke="currentColor"
+              stroke-width="1.15"
+              stroke-linecap="round"
+            />
+            <path
+              d="M4.05 3.4v7.15c0 .8.65 1.45 1.45 1.45h7c.8 0 1.45-.65 1.45-1.45V3.4"
+              stroke="currentColor"
+              stroke-width="1.15"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            />
+            <path
+              d="M7.15 6.55h3.7"
+              stroke="currentColor"
+              stroke-width="1.15"
+              stroke-linecap="round"
+            />
+          </svg>
+          <span class="drawer-trigger-label">暂存</span>
+          <span id="drawer-badge" class="drawer-badge" aria-label="抽屉中有 0 条" hidden>0</span>
+        </button>
+
+        <aside
+          id="holding-drawer"
+          class="holding-drawer"
+          aria-label="暂存抽屉"
+          aria-hidden="true"
+        >
+          <header class="drawer-head">
+            <div class="drawer-heading">
+              <span class="drawer-title">暂存抽屉</span>
+              <span class="drawer-subtitle">勾掉便签时自动取 #1 补位</span>
+            </div>
+            <button
+              id="drawer-close"
+              class="drawer-close"
+              type="button"
+              aria-label="收起暂存抽屉"
+              title="收起暂存抽屉"
+            >
+              ×
+            </button>
+          </header>
+
+          <form id="drawer-form" class="drawer-form">
+            <input
+              class="drawer-input"
+              name="title"
+              type="text"
+              maxlength="80"
+              autocomplete="off"
+              spellcheck="false"
+              placeholder="往抽屉暂存一条待办，Enter 放入…"
+              required
+            />
+            <button class="drawer-submit" type="submit" aria-label="放入暂存抽屉">
+              +
+            </button>
+          </form>
+
+          <div id="drawer-list" class="drawer-list" role="list"></div>
+          <p id="drawer-empty" class="drawer-empty">
+            抽屉空着 · 眼下只专心眼前这几件事就好
+          </p>
+        </aside>
+
         <div
           id="reminder-pill"
           class="reminder-pill"
@@ -149,6 +234,17 @@
           测试满额拦截 (第 4 张)
         </button>
         <button id="btn-refresh" class="studio-btn" type="button">刷新状态</button>
+        <button id="btn-drawer-add" class="studio-btn" type="button">
+          往抽屉存一条
+        </button>
+        <button
+          id="btn-lanes-toggle"
+          class="studio-btn studio-btn--lanes"
+          type="button"
+          aria-pressed="true"
+        >
+          三车道标签：开
+        </button>
       </div>
     </section>
 

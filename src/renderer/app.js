@@ -41,6 +41,15 @@
   const agyButton = document.getElementById("btn-agy");
   const fullButton = document.getElementById("btn-full");
   const refreshButton = document.getElementById("btn-refresh");
+  const drawerAddButton = document.getElementById("btn-drawer-add");
+  const lanesToggleButton = document.getElementById("btn-lanes-toggle");
+  const drawerTrigger = document.getElementById("drawer-trigger");
+  const drawerBadge = document.getElementById("drawer-badge");
+  const holdingDrawer = document.getElementById("holding-drawer");
+  const drawerClose = document.getElementById("drawer-close");
+  const drawerForm = document.getElementById("drawer-form");
+  const drawerList = document.getElementById("drawer-list");
+  const drawerEmpty = document.getElementById("drawer-empty");
   const inspector = document.getElementById("inspector");
   const inspectorTitle = document.getElementById("inspector-title");
   const inspectorSpoken = document.getElementById("inspector-spoken");
@@ -69,9 +78,30 @@
   ).matches;
 
   const SLOT_CONFIG = [
-    { slot: 1, t: 0.23, restTilt: -2.2, color: "cream" },
-    { slot: 2, t: 0.5, restTilt: 0.6, color: "sage" },
-    { slot: 3, t: 0.77, restTilt: 2.1, color: "apricot" },
+    {
+      slot: 1,
+      t: 0.23,
+      restTilt: -2.2,
+      color: "cream",
+      lane: "深度主线",
+      laneHint: "放今天最需要心流的一件事",
+    },
+    {
+      slot: 2,
+      t: 0.5,
+      restTilt: 0.6,
+      color: "sage",
+      lane: "协作推进",
+      laneHint: "放需要跟进或衔接的事",
+    },
+    {
+      slot: 3,
+      t: 0.77,
+      restTilt: 2.1,
+      color: "apricot",
+      lane: "流动轻事",
+      laneHint: "放 15 分钟能顺手清掉的小事",
+    },
   ];
 
   const VALID_COLORS = new Set(["cream", "sage", "apricot"]);
@@ -93,6 +123,9 @@
   let overlayOpen = !isElectron;
   let overlayPinned = false;
   let showHandle = true;
+  let showLanes = true;
+  let isDrawerOpen = false;
+  let drawerModel = { items: [], count: 0 };
   let composerSlot = null;
   let editingNoteId = null;
   let quietSyncNoteId = null;
@@ -108,6 +141,7 @@
   let manualPreviewClosed = false;
   let previewHoverArmed = false;
   let sampleIndex = 0;
+  let drawerSampleIndex = 0;
   let lastFullKey = "";
   let lastFullAt = 0;
 
@@ -168,9 +202,27 @@
   // Mode / fabric of the stage
   // ---------------------------------------------------------------------------
 
+  function slotLane(slot) {
+    return SLOT_CONFIG[slot - 1] || SLOT_CONFIG[0];
+  }
+
+  function applyLaneVisibility() {
+    document.body.classList.toggle("lanes-enabled", showLanes);
+    if (lanesToggleButton) {
+      lanesToggleButton.textContent = showLanes ? "三车道标签：开" : "三车道标签：关";
+      lanesToggleButton.setAttribute("aria-pressed", showLanes ? "true" : "false");
+    }
+  }
+
+  function setShowLanes(next) {
+    showLanes = Boolean(next);
+    applyLaneVisibility();
+  }
+
   function applyMode() {
     document.body.classList.toggle("overlay-mode", isElectron);
     document.body.classList.toggle("preview-mode", !isElectron);
+    applyLaneVisibility();
 
     if (isElectron) {
       overlayOpen = false;
@@ -203,6 +255,7 @@
     if (!next) {
       previewHoverArmed = false;
       if (composerSlot !== null) closeComposer();
+      if (isDrawerOpen) closeDrawer();
       if (bridge) setInteractive(false, true);
     }
   }
@@ -212,8 +265,12 @@
     overlayPinned = Boolean(state.isPinned);
     showHandle = state.showHandle !== false;
     app.classList.toggle("show-handle", showHandle);
+    if (typeof state.showLanes === "boolean") setShowLanes(state.showLanes);
     if (state.payload?.state && Array.isArray(state.payload.state.notes)) {
       applyModel(state.payload.state);
+    }
+    if (state.payload?.drawer) {
+      applyDrawerPayload(state.payload);
     }
     if (
       state.reason === "limit_rejected" &&
@@ -333,6 +390,32 @@
     return String(value).padStart(2, "0");
   }
 
+  function getNoteAgeInfo(createdAt, now = Date.now()) {
+    const timestamp = new Date(createdAt).getTime();
+    if (!Number.isFinite(timestamp)) {
+      return { tier: "fresh", days: 0, label: null };
+    }
+
+    const hours = (now - timestamp) / 3_600_000;
+    const days = Math.max(0, Math.floor(hours / 24));
+
+    if (hours >= 96) {
+      return {
+        tier: "deep",
+        days,
+        label: "挂了 " + days + " 天 · 要拆小一步或先收进抽屉吗？",
+      };
+    }
+    if (hours >= 48) {
+      return {
+        tier: "warm",
+        days,
+        label: "挂了 " + days + " 天 · 要拆小一步或先收进抽屉吗？",
+      };
+    }
+    return { tier: "fresh", days: 0, label: null };
+  }
+
   function formatTimestamp(isoString, now = Date.now()) {
     const date = new Date(isoString);
     if (Number.isNaN(date.getTime())) return "刚刚";
@@ -384,7 +467,10 @@
     element.innerHTML = `
       ${grainMarkup()}
       <header class="note-head">
-        <span class="slot-stamp">${pad(note.slot)}</span>
+        <span class="note-lane">
+          <span class="slot-stamp">${pad(note.slot)}</span>
+          <span class="lane-tag">· ${slotLane(note.slot).lane}</span>
+        </span>
         <span class="source-pill"></span>
       </header>
       <h2 class="note-title"></h2>
@@ -393,6 +479,7 @@
       <div class="note-actions">
         <button class="note-action note-action--complete" type="button" data-action="complete" aria-label="完成这张便签">✓ 完成</button>
         <button class="note-action note-action--edit" type="button" data-action="edit" aria-label="编辑这张便签">✎ 编辑</button>
+        <button class="note-action note-action--park" type="button" data-action="park" title="先收进暂存抽屉" aria-label="先收进暂存抽屉">↓ 暂存</button>
         <button class="note-action note-action--remove" type="button" data-action="remove" aria-label="移除这张便签">×</button>
       </div>
     `;
@@ -416,8 +503,12 @@
     const sourcePill = element.querySelector(".source-pill");
     const time = element.querySelector(".note-time");
     const stamp = element.querySelector(".slot-stamp");
+    const laneTag = element.querySelector(".lane-tag");
+    const iso = note.createdAt || new Date().toISOString();
+    const ageInfo = getNoteAgeInfo(iso);
 
     if (stamp) stamp.textContent = pad(note.slot);
+    if (laneTag) laneTag.textContent = `· ${slotLane(note.slot).lane}`;
     if (title) {
       title.textContent = note.title || "未命名专注便签";
       title.title = note.title || "";
@@ -429,21 +520,31 @@
       sourcePill.textContent = source.label;
       sourcePill.dataset.source = source.key;
     }
+
+    element.dataset.ageTier = ageInfo.tier;
+    element.classList.toggle("is-aging", ageInfo.tier !== "fresh");
+
     if (time) {
-      const iso = note.createdAt || new Date().toISOString();
       time.dateTime = iso;
-      time.textContent = formatTimestamp(iso);
+      time.textContent = ageInfo.label || formatTimestamp(iso);
       time.title = new Date(iso).toLocaleString("zh-CN");
     }
 
     const completeButton = element.querySelector('[data-action="complete"]');
     const editButton = element.querySelector('[data-action="edit"]');
+    const parkButton = element.querySelector('[data-action="park"]');
     const removeButton = element.querySelector('[data-action="remove"]');
     if (completeButton) {
       completeButton.setAttribute("aria-label", `完成「${note.title || "这张便签"}」`);
     }
     if (editButton) {
       editButton.setAttribute("aria-label", `编辑「${note.title || "这张便签"}」`);
+    }
+    if (parkButton) {
+      parkButton.setAttribute(
+        "aria-label",
+        `将「${note.title || "这张便签"}」先收进暂存抽屉`,
+      );
     }
     if (removeButton) {
       removeButton.setAttribute("aria-label", `移除「${note.title || "这张便签"}」`);
@@ -460,9 +561,12 @@
       `第 ${record.slot} 号空位，夹上一张专注便签`,
     );
     ghost.innerHTML = `
-      <span class="ghost-label">${pad(record.slot)} · 空位</span>
+      <span class="ghost-label">
+        <span class="ghost-index">${pad(record.slot)} · 空位</span>
+        <span class="lane-tag">· ${slotLane(record.slot).lane}</span>
+      </span>
       <span class="ghost-hint">+ 夹上一张专注便签</span>
-      <span class="ghost-whisper">只放眼前最重要的一件事</span>
+      <span class="ghost-whisper lane-hint">${slotLane(record.slot).laneHint}</span>
     `;
     return ghost;
   }
@@ -508,7 +612,10 @@
 
     form.innerHTML = `
       <div class="composer-head">
-        <span>${pad(slot)} · ${isEdit ? "编辑" : "手写"}</span>
+        <span class="composer-lane">
+          <span>${pad(slot)} · ${isEdit ? "编辑" : "手写"}</span>
+          <span class="lane-tag">· ${slotLane(slot).lane}</span>
+        </span>
         ${swatchMarkup}
         <button class="composer-close" type="button" data-composer-close aria-label="${isEdit ? "取消编辑" : "收起手写便签"}">×</button>
       </div>
@@ -903,7 +1010,14 @@
       if (!record.noteEl) continue;
       const createdAt = record.noteEl.dataset.createdAt;
       const time = record.noteEl.querySelector(".note-time");
-      if (time && createdAt) time.textContent = formatTimestamp(createdAt, now);
+      if (!createdAt) continue;
+
+      const ageInfo = getNoteAgeInfo(createdAt, now);
+      record.noteEl.dataset.ageTier = ageInfo.tier;
+      record.noteEl.classList.toggle("is-aging", ageInfo.tier !== "fresh");
+      if (time) {
+        time.textContent = ageInfo.label || formatTimestamp(createdAt, now);
+      }
     }
   }
 
@@ -1074,6 +1188,314 @@
   }
 
   // ---------------------------------------------------------------------------
+  // Holding Tank drawer
+  // ---------------------------------------------------------------------------
+
+  function normalizeDrawerItems(rawItems) {
+    if (!Array.isArray(rawItems)) return [];
+    const items = [];
+    for (const [index, raw] of rawItems.entries()) {
+      if (!raw || typeof raw !== "object") continue;
+      items.push({
+        id: String(raw.id || `drawer-${index}`),
+        title:
+          typeof raw.title === "string" && raw.title.trim()
+            ? raw.title
+            : "未命名暂存事项",
+        detail: typeof raw.detail === "string" ? raw.detail : "",
+        color: VALID_COLORS.has(raw.color) ? raw.color : "cream",
+        source: typeof raw.source === "string" ? raw.source : "manual",
+        parkedAt: typeof raw.parkedAt === "string" ? raw.parkedAt : "",
+        reason: typeof raw.reason === "string" ? raw.reason : "",
+      });
+    }
+    return items;
+  }
+
+  function updateDrawerBadge() {
+    const count = drawerModel.count;
+    if (drawerBadge) {
+      drawerBadge.textContent = String(count);
+      drawerBadge.hidden = count === 0;
+      drawerBadge.setAttribute(
+        "aria-label",
+        count > 0 ? `暂存抽屉中有 ${count} 条待办` : "暂存抽屉是空的",
+      );
+    }
+    drawerTrigger?.classList.toggle("has-items", count > 0);
+    drawerTrigger?.setAttribute(
+      "title",
+      count > 0 ? `暂存抽屉 · ${count} 条待办` : "暂存抽屉",
+    );
+  }
+
+  function createDrawerItemElement(item, index) {
+    const element = document.createElement("article");
+    element.className = "drawer-item";
+    element.dataset.drawerId = item.id;
+    element.setAttribute("role", "listitem");
+
+    const source = sourceMeta(item.source);
+
+    const head = document.createElement("div");
+    head.className = "drawer-item-head";
+
+    const indexEl = document.createElement("span");
+    indexEl.className = index === 0 ? "drawer-next-tag" : "drawer-index";
+    indexEl.textContent = index === 0 ? "#1 下一个补位" : `#${index + 1}`;
+    head.appendChild(indexEl);
+
+    const sourceEl = document.createElement("span");
+    sourceEl.className = "drawer-source";
+    sourceEl.dataset.source = source.key;
+    sourceEl.textContent = source.label;
+    head.appendChild(sourceEl);
+
+    const title = document.createElement("p");
+    title.className = "drawer-item-title";
+    title.textContent = item.title;
+
+    const detail = document.createElement("p");
+    detail.className = "drawer-item-detail";
+    detail.textContent = item.detail;
+
+    const actions = document.createElement("div");
+    actions.className = "drawer-item-actions";
+
+    const pullButton = document.createElement("button");
+    pullButton.type = "button";
+    pullButton.className = "drawer-action drawer-action--pull";
+    pullButton.dataset.drawerPull = "";
+    pullButton.textContent = "↑ 挂上";
+    pullButton.setAttribute("title", "挂到晾衣绳上");
+    pullButton.setAttribute("aria-label", `挂上「${item.title}」`);
+
+    const removeButton = document.createElement("button");
+    removeButton.type = "button";
+    removeButton.className = "drawer-action drawer-action--remove";
+    removeButton.dataset.drawerRemove = "";
+    removeButton.textContent = "×";
+    removeButton.setAttribute("title", "从抽屉移除");
+    removeButton.setAttribute("aria-label", `从暂存抽屉移除「${item.title}」`);
+
+    actions.append(pullButton, removeButton);
+    element.append(head, title, detail, actions);
+    return element;
+  }
+
+  function renderDrawer() {
+    if (!drawerList) return;
+    const items = drawerModel.items;
+    drawerList.replaceChildren(...items.map(createDrawerItemElement));
+    if (drawerEmpty) drawerEmpty.hidden = items.length > 0;
+  }
+
+  function applyDrawer(next) {
+    if (!next || typeof next !== "object") return false;
+    const rawItems = Array.isArray(next.items)
+      ? next.items
+      : Array.isArray(next.drawer?.items)
+        ? next.drawer.items
+        : null;
+    if (!rawItems) return false;
+
+    const items = normalizeDrawerItems(rawItems);
+    const count =
+      Number.isInteger(next.count) && next.count >= 0
+        ? next.count
+        : items.length;
+    drawerModel = { items, count };
+    renderDrawer();
+    updateDrawerBadge();
+    return true;
+  }
+
+  function applyDrawerPayload(payload) {
+    if (!payload || typeof payload !== "object") return false;
+    if (Array.isArray(payload.items)) return applyDrawer(payload);
+    if (payload.drawer && Array.isArray(payload.drawer.items)) {
+      return applyDrawer(payload.drawer);
+    }
+    return false;
+  }
+
+  async function refreshDrawer({ quiet = true } = {}) {
+    try {
+      const result = await apiRequest("/api/drawer");
+      if (
+        !result.response.ok ||
+        !result.data ||
+        !Array.isArray(result.data.items)
+      ) {
+        throw new Error(
+          result.data?.error || `暂存抽屉返回了 HTTP ${result.status}`,
+        );
+      }
+      applyDrawer(result.data);
+      return result.data;
+    } catch (error) {
+      if (!quiet) announce(`读取暂存抽屉失败：${error.message}`);
+      return null;
+    }
+  }
+
+  function applyDrawerOpenState(open) {
+    isDrawerOpen = Boolean(open);
+    holdingDrawer?.classList.toggle("is-open", isDrawerOpen);
+    drawerTrigger?.classList.toggle("is-open", isDrawerOpen);
+    drawerTrigger?.setAttribute("aria-expanded", isDrawerOpen ? "true" : "false");
+    drawerTrigger?.setAttribute(
+      "aria-label",
+      isDrawerOpen ? "收起暂存抽屉" : "拉下暂存抽屉",
+    );
+    holdingDrawer?.setAttribute("aria-hidden", isDrawerOpen ? "false" : "true");
+  }
+
+  function openDrawer() {
+    if (isDrawerOpen) return;
+    applyDrawerOpenState(true);
+    setOpenState(true);
+    if (!isElectron) {
+      manualPreviewClosed = false;
+      previewHoverArmed = true;
+    }
+    if (bridge) {
+      bridge.setDrawerOpen(true);
+      setInteractive(true, true);
+    }
+    void refreshDrawer();
+    window.requestAnimationFrame(() => {
+      if (destroyed || !drawerList || !isDrawerOpen) return;
+      drawerList.scrollTop = 0;
+    });
+    announce("已拉下暂存抽屉。");
+  }
+
+  function closeDrawer() {
+    if (!isDrawerOpen) return;
+    applyDrawerOpenState(false);
+    if (bridge) {
+      bridge.setDrawerOpen(false);
+      setInteractive(composerSlot !== null, true);
+    }
+    announce("已收起暂存抽屉。");
+  }
+
+  function toggleDrawer() {
+    if (isDrawerOpen) closeDrawer();
+    else openDrawer();
+  }
+
+  async function submitDrawerForm(form) {
+    if (!form) return;
+    const input = form.querySelector('input[name="title"]');
+    const submit = form.querySelector(".drawer-submit");
+    const title = (input?.value || "").trim();
+    if (!title) {
+      input?.focus({ preventScroll: true });
+      return;
+    }
+
+    if (submit) submit.disabled = true;
+    try {
+      const result = await apiRequest("/api/drawer", {
+        method: "POST",
+        body: { title, source: "manual" },
+      });
+      if (!result.response.ok || !result.data.ok) {
+        throw new Error(result.data.error || `放入失败（HTTP ${result.status}）`);
+      }
+      if (input) input.value = "";
+      await refreshDrawer();
+      if (drawerList) drawerList.scrollTop = drawerList.scrollHeight;
+      announce(`已把「${title}」放进暂存抽屉。`);
+    } catch (error) {
+      announce(`放入暂存抽屉失败：${error.message}`);
+    } finally {
+      if (!destroyed && submit && submit.isConnected) {
+        submit.disabled = false;
+      }
+    }
+  }
+
+  async function pullDrawerItem(item, button) {
+    if (!item || (button && button.dataset.busy === "1")) return;
+    if (button) {
+      button.dataset.busy = "1";
+      button.disabled = true;
+    }
+
+    try {
+      const result = await apiRequest(
+        `/api/drawer/${encodeURIComponent(item.id)}/pull`,
+        { method: "POST", body: {} },
+      );
+
+      if (
+        result.response.status === 409 ||
+        result.data.code === "CLOTHESLINE_FULL"
+      ) {
+        triggerFull(result.data);
+        return;
+      }
+
+      if (!result.response.ok || !result.data.ok) {
+        throw new Error(result.data.error || `挂上失败（HTTP ${result.status}）`);
+      }
+
+      await refreshNotes();
+      await refreshDrawer();
+
+      const pulledTitle = result.data.note?.title || item.title;
+      const remaining = Number.isInteger(result.data.drawerCount)
+        ? result.data.drawerCount
+        : drawerModel.count;
+      showCalmReminder(
+        `已从暂存抽屉挂上「${pulledTitle}」`,
+        remaining > 0 ? `抽屉里还剩 ${remaining} 条待办` : "暂存抽屉已清空",
+        3600,
+      );
+      announce(`已把「${pulledTitle}」挂上晾衣绳。`);
+    } catch (error) {
+      announce(`从暂存抽屉挂上失败：${error.message}`);
+      await refreshDrawer();
+    } finally {
+      if (!destroyed && button && button.isConnected) {
+        delete button.dataset.busy;
+        button.disabled = false;
+      }
+    }
+  }
+
+  async function removeDrawerItem(item, button) {
+    if (!item || (button && button.dataset.busy === "1")) return;
+    if (button) {
+      button.dataset.busy = "1";
+      button.disabled = true;
+    }
+
+    try {
+      const result = await apiRequest(
+        `/api/drawer/${encodeURIComponent(item.id)}`,
+        { method: "DELETE" },
+      );
+      if (!result.response.ok || !result.data.ok) {
+        throw new Error(result.data.error || `移除失败（HTTP ${result.status}）`);
+      }
+      await refreshDrawer();
+      announce(`已从暂存抽屉移除「${item.title}」。`);
+    } catch (error) {
+      announce(`从暂存抽屉移除失败：${error.message}`);
+      await refreshDrawer();
+    } finally {
+      if (!destroyed && button && button.isConnected) {
+        delete button.dataset.busy;
+        button.disabled = false;
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------------
   // Actions
   // ---------------------------------------------------------------------------
 
@@ -1096,8 +1518,29 @@
       if (!result.response.ok || !result.data.ok) {
         throw new Error(result.data.error || `完成失败（HTTP ${result.status}）`);
       }
+
+      const autoPulledNote = result.data.autoPulledNote || null;
+      const drawerCount = Number.isInteger(result.data.drawerCount)
+        ? result.data.drawerCount
+        : null;
+
       await refreshNotes();
-      announce(`「${note.title}」已完成，晾衣绳轻了一点。`);
+      await refreshDrawer();
+
+      if (autoPulledNote) {
+        showCalmReminder(
+          `已完成「${note.title}」· 已从暂存抽屉拉出「${autoPulledNote.title}」补位`,
+          drawerCount && drawerCount > 0
+            ? `抽屉里还剩 ${drawerCount} 条待办`
+            : "暂存抽屉已清空",
+          4200,
+        );
+        announce(
+          `「${note.title}」已完成，已从暂存抽屉拉出「${autoPulledNote.title}」补位。`,
+        );
+      } else {
+        announce(`「${note.title}」已完成，晾衣绳轻了一点。`);
+      }
     } catch (error) {
       noteElement.classList.remove("is-unclipping");
       delete noteElement.dataset.busy;
@@ -1128,6 +1571,49 @@
       noteElement.classList.remove("is-removing");
       delete noteElement.dataset.busy;
       announce(`移除失败：${error.message}`);
+      await refreshNotes();
+    }
+  }
+
+  async function parkNote(note, noteElement) {
+    if (!note || !noteElement || noteElement.dataset.busy === "1") return;
+    noteElement.dataset.busy = "1";
+    noteElement.classList.add("is-removing");
+
+    const state = getPhysics(note.id, note.slot);
+    state.velocity += reduceMotion ? 0 : 2.6;
+    announce(`正在把「${note.title}」收进暂存抽屉。`);
+
+    await sleep(240);
+
+    try {
+      const result = await apiRequest(
+        `/api/notes/${encodeURIComponent(note.id)}/park`,
+        { method: "POST", body: {} },
+      );
+      if (!result.response.ok || !result.data.ok) {
+        throw new Error(result.data.error || `暂存失败（HTTP ${result.status}）`);
+      }
+
+      const drawerCount = Number.isInteger(result.data.drawerCount)
+        ? result.data.drawerCount
+        : null;
+
+      await refreshNotes();
+      await refreshDrawer();
+
+      showCalmReminder(
+        `已将「${note.title}」先收进暂存抽屉，腾出空位`,
+        drawerCount && drawerCount > 0
+          ? `抽屉里还剩 ${drawerCount} 条待办`
+          : "暂存抽屉已清空",
+        4200,
+      );
+      announce(`已将「${note.title}」先收进暂存抽屉。`);
+    } catch (error) {
+      noteElement.classList.remove("is-removing");
+      delete noteElement.dataset.busy;
+      announce(`暂存失败：${error.message}`);
       await refreshNotes();
     }
   }
@@ -1222,9 +1708,35 @@
   // Full-capacity feedback
   // ---------------------------------------------------------------------------
 
+  function showCalmReminder(mainText, subText = "", durationMs = 4200) {
+    if (!pill) return;
+    pill.classList.add("reminder-pill--calm");
+    if (pillMain) pillMain.textContent = mainText;
+    if (pillSub) {
+      if (subText) {
+        pillSub.hidden = false;
+        pillSub.textContent = subText;
+      } else {
+        pillSub.hidden = true;
+        pillSub.textContent = "";
+      }
+    }
+
+    updateReminderPosition();
+    pill.classList.add("is-visible");
+    pill.setAttribute("aria-hidden", "false");
+
+    if (reminderTimer) window.clearTimeout(reminderTimer);
+    reminderTimer = window.setTimeout(() => {
+      reminderTimer = null;
+      if (!destroyed) hideReminder();
+    }, durationMs);
+  }
+
   function hideReminder() {
     if (!pill) return;
     pill.classList.remove("is-visible");
+    pill.classList.remove("reminder-pill--calm");
     pill.setAttribute("aria-hidden", "true");
     if (reminderTimer) {
       window.clearTimeout(reminderTimer);
@@ -1282,6 +1794,7 @@
 
     setOpenState(true);
     if (!isElectron) manualPreviewClosed = false;
+    pill.classList.remove("reminder-pill--calm");
 
     if (pillMain) {
       pillMain.textContent =
@@ -1396,10 +1909,31 @@
     },
   ];
 
+  const DRAWER_SAMPLES = [
+    {
+      title: "等有空再回复的那封邮件",
+      detail: "不急，先放在抽屉里",
+    },
+    {
+      title: "下周再决定的小改动",
+      detail: "不占今天的三个位置",
+    },
+    {
+      title: "想读但还不急的一篇文章",
+      detail: "留到收工后再打开",
+    },
+  ];
+
   function nextSample(source) {
     const list = source === "moss" ? MOSS_SAMPLES : AGY_SAMPLES;
     const item = list[sampleIndex % list.length];
     sampleIndex += 1;
+    return item;
+  }
+
+  function nextDrawerSample() {
+    const item = DRAWER_SAMPLES[drawerSampleIndex % DRAWER_SAMPLES.length];
+    drawerSampleIndex += 1;
     return item;
   }
 
@@ -1522,7 +2056,10 @@
     if (!refreshButton) return;
     setButtonBusy(refreshButton, true);
     try {
-      const data = await refreshNotes({ quiet: false });
+      const [data] = await Promise.all([
+        refreshNotes({ quiet: false }),
+        refreshDrawer({ quiet: false }),
+      ]);
       if (data) {
         announce(
           `状态已刷新，当前晾衣绳上有 ${data.count || 0} 张便签。`,
@@ -1530,6 +2067,42 @@
       }
     } finally {
       setButtonBusy(refreshButton, false);
+    }
+  }
+
+  async function addDrawerSampleFromStudio() {
+    if (!drawerAddButton || drawerAddButton.dataset.busy === "1") return;
+    setButtonBusy(drawerAddButton, true);
+    try {
+      const sample = nextDrawerSample();
+      const result = await apiRequest("/api/drawer", {
+        method: "POST",
+        body: {
+          title: sample.title,
+          detail: sample.detail,
+          source: "manual",
+        },
+      });
+
+      if (result.response.ok && result.data.ok) {
+        await refreshDrawer();
+        openDrawer();
+        announce(`已往暂存抽屉放入「${sample.title}」。`);
+      } else {
+        showInspector(result.data, `请求失败 · HTTP ${result.status}`);
+      }
+    } catch (error) {
+      showInspector(
+        {
+          ok: false,
+          code: "API_UNAVAILABLE",
+          error: error.message,
+          hint: `请确认 http://127.0.0.1:${configPort} 正在运行。`,
+        },
+        "LOCAL API · 连接失败",
+      );
+    } finally {
+      setButtonBusy(drawerAddButton, false);
     }
   }
 
@@ -1550,7 +2123,7 @@
     if (!(target instanceof Element)) return false;
     return Boolean(
       target.closest(
-        ".note, .ghost-slot, .composer, .top-handle, .composer-close, .composer-submit, #rope-grip",
+        ".note, .ghost-slot, .composer, .top-handle, .composer-close, .composer-submit, .drawer-trigger, .holding-drawer, #rope-grip",
       ),
     );
   }
@@ -1589,11 +2162,11 @@
     const overUi = Boolean(
       event.target instanceof Element &&
         event.target.closest(
-          "#preview-bar, #inspector, .composer, .note, .ghost-slot, .top-handle",
+          "#preview-bar, #inspector, .composer, .note, .ghost-slot, .top-handle, .drawer-trigger, .holding-drawer",
         ),
     );
     const insideDropZone =
-      event.clientY <= 365 &&
+      event.clientY <= 385 &&
       event.clientX >= stageRect.left &&
       event.clientX <= stageRect.right;
 
@@ -1614,14 +2187,20 @@
     previewGraceTimer = window.setTimeout(() => {
       previewGraceTimer = null;
       if (destroyed || isElectron || manualPreviewClosed) return;
-      if (composerSlot !== null) return;
+      if (composerSlot !== null || isDrawerOpen) return;
       setOpenState(false);
     }, 420);
   }
 
   function handlePointerLeave() {
     if (bridge) {
-      if (composerSlot === null && dragPointer === null) setInteractive(false);
+      if (
+        composerSlot === null &&
+        dragPointer === null &&
+        !isDrawerOpen
+      ) {
+        setInteractive(false);
+      }
       return;
     }
     if (overlayOpen && !manualPreviewClosed && previewHoverArmed) {
@@ -1688,7 +2267,9 @@
 
     sse.addEventListener("init", (event) => {
       const data = parseEventData(event);
-      if (data) applyModel(data);
+      if (!data) return;
+      applyModel(data);
+      applyDrawerPayload(data);
     });
 
     sse.addEventListener("note_added", (event) => {
@@ -1711,6 +2292,18 @@
     sse.addEventListener("note_updated", (event) => {
       const data = parseEventData(event);
       if (!applyPayloadState(data)) void refreshNotes();
+    });
+
+    sse.addEventListener("note_parked", (event) => {
+      const data = parseEventData(event);
+      if (!data) return;
+      if (!applyPayloadState(data)) void refreshNotes();
+      applyDrawerPayload(data);
+    });
+
+    sse.addEventListener("drawer_updated", (event) => {
+      const data = parseEventData(event);
+      if (!applyDrawerPayload(data)) void refreshDrawer();
     });
 
     sse.addEventListener("limit_rejected", (event) => {
@@ -1764,6 +2357,52 @@
       }
     });
 
+    drawerTrigger?.addEventListener("click", () => {
+      toggleDrawer();
+    });
+
+    drawerClose?.addEventListener("click", () => {
+      closeDrawer();
+    });
+
+    drawerForm?.addEventListener("submit", (event) => {
+      event.preventDefault();
+      void submitDrawerForm(drawerForm);
+    });
+
+    drawerForm?.addEventListener("focusin", (event) => {
+      if (!bridge) return;
+      if (
+        event.target instanceof Element &&
+        event.target.closest(".drawer-input")
+      ) {
+        setInteractive(true, true);
+        bridge.focusWindow();
+      }
+    });
+
+    drawerList?.addEventListener("click", (event) => {
+      const target = event.target instanceof Element ? event.target : null;
+      if (!target) return;
+      const itemElement = target.closest(".drawer-item");
+      if (!itemElement) return;
+      const item = drawerModel.items.find(
+        (candidate) => candidate.id === itemElement.dataset.drawerId,
+      );
+      if (!item) return;
+
+      const pullButton = target.closest("[data-drawer-pull]");
+      if (pullButton) {
+        void pullDrawerItem(item, pullButton);
+        return;
+      }
+
+      const removeButton = target.closest("[data-drawer-remove]");
+      if (removeButton) {
+        void removeDrawerItem(item, removeButton);
+      }
+    });
+
     slotsRoot.addEventListener("click", (event) => {
       const target = event.target instanceof Element ? event.target : null;
       if (!target) return;
@@ -1800,6 +2439,8 @@
           void completeNote(note, noteElement);
         } else if (action.dataset.action === "edit") {
           openEditor(slotRecords.get(note.slot), note);
+        } else if (action.dataset.action === "park") {
+          void parkNote(note, noteElement);
         } else if (action.dataset.action === "remove") {
           void removeNote(note, noteElement);
         }
@@ -1849,9 +2490,15 @@
     });
 
     document.addEventListener("keydown", (event) => {
-      if (event.key === "Escape" && composerSlot !== null) {
+      if (event.key !== "Escape") return;
+      if (composerSlot !== null) {
         event.preventDefault();
         closeComposer();
+        return;
+      }
+      if (isDrawerOpen) {
+        event.preventDefault();
+        closeDrawer();
       }
     });
 
@@ -1890,6 +2537,15 @@
 
     refreshButton?.addEventListener("click", () => {
       void refreshFromStudio();
+    });
+
+    drawerAddButton?.addEventListener("click", () => {
+      void addDrawerSampleFromStudio();
+    });
+
+    lanesToggleButton?.addEventListener("click", () => {
+      setShowLanes(!showLanes);
+      announce(showLanes ? "三车道角色标签已打开。" : "三车道角色标签已收起。");
     });
 
     inspectorClose?.addEventListener("click", hideInspector);
@@ -1935,6 +2591,8 @@
     if (destroyed) return;
     connectSse();
     await refreshNotes();
+    if (destroyed) return;
+    await refreshDrawer();
     if (destroyed) return;
 
     timestampTimer = window.setInterval(refreshTimestamps, 30000);

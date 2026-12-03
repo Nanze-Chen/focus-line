@@ -29,6 +29,10 @@ contextBridge.exposeInMainWorld("focusLineBridge", {
     ipcRenderer.send("overlay:set-composing", Boolean(composing));
   },
 
+  setDrawerOpen(open) {
+    ipcRenderer.send("overlay:set-drawer-open", Boolean(open));
+  },
+
   requestPeek(durationMs, reason) {
     ipcRenderer.send("overlay:peek", {
       durationMs: Number(durationMs) || 4000,

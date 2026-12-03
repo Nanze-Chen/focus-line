@@ -29,10 +29,10 @@ const {
 } = require("electron");
 
 const DEFAULT_PORT = 17373;
-const WINDOW_HEIGHT = 420;
+const WINDOW_HEIGHT = 436;
 const CURSOR_POLL_MS = 40;
 const EDGE_DWELL_MS = 95;
-const DROP_ZONE_HEIGHT = 365;
+const DROP_ZONE_HEIGHT = 385;
 const EDGE_INSET = 48;
 const RETRACT_GRACE_MS = 420;
 const HIDE_AFTER_RETRACT_MS = 520;
@@ -72,7 +72,9 @@ const overlayState = {
   isOpen: false,
   isPinned: false,
   showHandle: false,
+  showLanes: true,
   isComposing: false,
+  isDrawerOpen: false,
   isInteractive: false,
   peekUntil: 0,
   reason: "boot",
@@ -111,6 +113,43 @@ function setCount(count) {
 
 function displayPreferencePath() {
   return path.join(app.getPath("userData"), "clothesline-display.json");
+}
+
+/**
+ * The preference file used to hold a bare display id. Accept both the legacy
+ * number/string form and the richer { displayId, showLanes } form so existing
+ * display placement keeps working after this upgrade.
+ */
+function readPreferences() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(displayPreferencePath(), "utf8"));
+    if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+      return {
+        displayId: raw.displayId ?? null,
+        showLanes: typeof raw.showLanes === "boolean" ? raw.showLanes : true,
+      };
+    }
+    return { displayId: raw ?? null, showLanes: true };
+  } catch (error) {
+    if (error.code !== "ENOENT") {
+      console.warn("[Focus-Line] Could not read display preference:", error.message);
+    }
+    return { displayId: null, showLanes: true };
+  }
+}
+
+function savePreferences() {
+  try {
+    fs.writeFileSync(
+      displayPreferencePath(),
+      JSON.stringify({
+        displayId: preferredDisplayId,
+        showLanes: Boolean(overlayState.showLanes),
+      }),
+    );
+  } catch (error) {
+    console.warn("[Focus-Line] Could not save display preference:", error.message);
+  }
 }
 
 function computeWindowFrame(bounds) {
@@ -164,7 +203,8 @@ function scheduleHideWindowIfIdle() {
     !overlayState.isOpen &&
     !overlayState.showHandle &&
     !overlayState.isPinned &&
-    !overlayState.isComposing
+    !overlayState.isComposing &&
+    !overlayState.isDrawerOpen
   ) {
     hideWindowTimer = setTimeout(() => {
       hideWindowTimer = null;
@@ -173,7 +213,8 @@ function scheduleHideWindowIfIdle() {
         !overlayState.isOpen &&
         !overlayState.showHandle &&
         !overlayState.isPinned &&
-        !overlayState.isComposing
+        !overlayState.isComposing &&
+        !overlayState.isDrawerOpen
       ) {
         mainWindow.hide();
       }
@@ -197,6 +238,8 @@ function sendState(force = false) {
     isOpen: Boolean(overlayState.isOpen),
     isPinned: Boolean(overlayState.isPinned),
     showHandle: Boolean(overlayState.showHandle),
+    showLanes: Boolean(overlayState.showLanes),
+    isDrawerOpen: Boolean(overlayState.isDrawerOpen),
     reason: overlayState.reason,
     payload: overlayState.payload,
   };
@@ -210,7 +253,9 @@ function applyMouseInteractivity() {
   if (!isWindowUsable()) return;
   const shouldBeInteractive =
     overlayState.isOpen &&
-    (Boolean(overlayState.isInteractive) || Boolean(overlayState.isComposing));
+    (Boolean(overlayState.isInteractive) ||
+      Boolean(overlayState.isComposing) ||
+      Boolean(overlayState.isDrawerOpen));
   mainWindow.setIgnoreMouseEvents(!shouldBeInteractive, { forward: true });
 }
 
@@ -229,7 +274,13 @@ function showClothesline(reason = "manual", payload = null, durationMs = 0) {
 }
 
 function retractClothesline(reason = "leave", { force = false } = {}) {
-  if (!force && (overlayState.isPinned || overlayState.isComposing)) return;
+  if (
+    !force &&
+    (overlayState.isPinned || overlayState.isComposing || overlayState.isDrawerOpen)
+  ) {
+    return;
+  }
+  if (force) overlayState.isDrawerOpen = false;
   if (!overlayState.isOpen) {
     overlayState.peekUntil = 0;
     overlayState.payload = null;
@@ -266,6 +317,13 @@ function setShowHandle(nextShowHandle) {
   } else if (!overlayState.isOpen) {
     scheduleHideWindowIfIdle();
   }
+  sendState(true);
+  rebuildTrayMenu();
+}
+
+function setShowLanes(nextShowLanes) {
+  overlayState.showLanes = Boolean(nextShowLanes);
+  savePreferences();
   sendState(true);
   rebuildTrayMenu();
 }
@@ -420,12 +478,26 @@ function attachStoreListeners() {
     sendState(true);
   };
 
+  const onParked = (payload = {}) => {
+    const count = noteCountFromPayload(payload);
+    if (count !== null) setCount(count);
+    overlayState.reason = "note_parked";
+    overlayState.payload = {
+      note: payload.note,
+      drawerItem: payload.drawerItem,
+      state: payload.state,
+      drawer: payload.drawer,
+    };
+    sendState(true);
+  };
+
   storeHandlers = [
     ["note_added", onAdded],
     ["limit_rejected", onRejected],
     ["note_completed", onCompleted],
     ["note_removed", onRemoved],
     ["note_updated", onUpdated],
+    ["note_parked", onParked],
   ];
 
   for (const [eventName, handler] of storeHandlers) {
@@ -458,11 +530,7 @@ function registerIpc() {
       dragOffset = null;
       if (phase === "drop") {
         preferredDisplayId = screen.getDisplayNearestPoint(point).id;
-        try {
-          fs.writeFileSync(displayPreferencePath(), JSON.stringify(preferredDisplayId));
-        } catch (error) {
-          console.warn("[Focus-Line] Could not save display preference:", error.message);
-        }
+        savePreferences();
       }
       mainWindow.setBounds(windowFrame(), false);
       showClothesline("rope_drag", null, 1500);
@@ -471,7 +539,10 @@ function registerIpc() {
   ipcMain.on("overlay:set-interactive", (_event, interactive) => {
     if (!isWindowUsable()) return;
     overlayState.isInteractive = Boolean(interactive);
-    const effective = Boolean(interactive) || overlayState.isComposing;
+    const effective =
+      Boolean(interactive) ||
+      overlayState.isComposing ||
+      overlayState.isDrawerOpen;
     mainWindow.setIgnoreMouseEvents(!effective, { forward: true });
   });
 
@@ -479,6 +550,24 @@ function registerIpc() {
     if (!isWindowUsable()) return;
     // Called only after the user deliberately clicks into the quick-add input.
     mainWindow.focus();
+  });
+
+  ipcMain.on("overlay:set-drawer-open", (_event, open) => {
+    if (!isWindowUsable()) return;
+    const next = Boolean(open);
+    const wasOpen = overlayState.isDrawerOpen;
+    overlayState.isDrawerOpen = next;
+    if (next) {
+      overlayState.isOpen = true;
+      overlayState.peekUntil = 0;
+      graceDeadline = 0;
+      ensureWindowVisible();
+    } else if (wasOpen) {
+      graceDeadline = Date.now() + RETRACT_GRACE_MS;
+    }
+    applyMouseInteractivity();
+    sendState(true);
+    if (!next) scheduleHideWindowIfIdle();
   });
 
   ipcMain.on("overlay:set-composing", (_event, composing) => {
@@ -517,6 +606,7 @@ function registerIpc() {
     port: targetPort,
     isPinned: overlayState.isPinned,
     showHandle: overlayState.showHandle,
+    showLanes: overlayState.showLanes,
     isOpen: overlayState.isOpen,
   }));
 
@@ -524,6 +614,8 @@ function registerIpc() {
     isOpen: overlayState.isOpen,
     isPinned: overlayState.isPinned,
     showHandle: overlayState.showHandle,
+    showLanes: overlayState.showLanes,
+    isDrawerOpen: overlayState.isDrawerOpen,
     reason: overlayState.reason,
     payload: overlayState.payload,
   }));
@@ -731,6 +823,7 @@ function pollCursor() {
   const heldOpen =
     overlayState.isPinned ||
     overlayState.isComposing ||
+    overlayState.isDrawerOpen ||
     now < overlayState.peekUntil;
 
   if (!overlayState.isOpen) {
@@ -985,6 +1078,12 @@ function rebuildTrayMenu() {
       checked: overlayState.showHandle,
       click: (menuItem) => setShowHandle(menuItem.checked),
     },
+    {
+      label: "显示三车道角色标签（试行）",
+      type: "checkbox",
+      checked: overlayState.showLanes,
+      click: (menuItem) => setShowLanes(menuItem.checked),
+    },
     { type: "separator" },
     {
       label: "在浏览器打开预览页",
@@ -1108,11 +1207,9 @@ function registerAppLifecycle() {
 }
 
 async function bootstrap() {
-  try {
-    preferredDisplayId = JSON.parse(fs.readFileSync(displayPreferencePath(), "utf8"));
-  } catch (error) {
-    if (error.code !== "ENOENT") console.warn("[Focus-Line] Could not read display preference:", error.message);
-  }
+  const preferences = readPreferences();
+  preferredDisplayId = preferences.displayId;
+  overlayState.showLanes = preferences.showLanes !== false;
   app.setAppUserModelId("com.focusline.clothesline");
   registerIpc();
   registerAppLifecycle();
