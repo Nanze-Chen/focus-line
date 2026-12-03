@@ -104,6 +104,106 @@ export function buildAddedMessage({
 }
 
 /**
+ * Build the confirmation messages for an item added to the holding-tank drawer.
+ *
+ * @param {{ item?: object, drawerCount?: number }} input
+ * @returns {{ agentMessage: string, spokenText: string }}
+ */
+export function buildDrawerAddedMessage({ item = {}, drawerCount = 0 } = {}) {
+  const title = item && item.title ? item.title : "这件事";
+  const safeCount = Math.max(0, Number(drawerCount) || 0);
+
+  const agentMessage =
+    `已把「${title}」放进暂存抽屉，稍后再处理。抽屉里现在有 ${safeCount} 件事。` +
+    "暂存不是拖延：它只是把现在不急着做的事先收好，让眼前的晾衣绳保持清爽。" +
+    "请不要因此分心，也不要一次从抽屉里取出很多件；等晾衣绳空出来，再一件一件取。";
+
+  const spokenText =
+    safeCount === 1
+      ? `好，先把${title}放进暂存抽屉里了。抽屉里现在只有这一件，先不用管它，专心做眼前的事就好。`
+      : `好，先把${title}放进暂存抽屉里了。现在抽屉里有${safeCount}件事，都先收好，专心做眼前的事就好。`;
+
+  return { agentMessage, spokenText };
+}
+
+/**
+ * Build the messages for parking a stuck/blocked note into the drawer.
+ *
+ * @param {{ note?: object, drawerCount?: number, count?: number, maxSlots?: number, remainingSlots?: number }} input
+ * @returns {{ agentMessage: string, spokenText: string }}
+ */
+export function buildParkedMessage({
+  note = {},
+  drawerCount = 0,
+  count = 0,
+  maxSlots = DEFAULT_MAX_SLOTS,
+  remainingSlots = Math.max(0, maxSlots - count),
+} = {}) {
+  const title = note && note.title ? note.title : "这件任务";
+  const slot = note && note.slot != null ? note.slot : "?";
+  const safeDrawerCount = Math.max(0, Number(drawerCount) || 0);
+  const safeRemaining = Math.max(0, Number(remainingSlots) || 0);
+
+  const agentMessage =
+    `第 ${slot} 号位的「${title}」暂时卡住了，已经把它从晾衣绳上取下来，放进暂存抽屉。` +
+    `晾衣绳现在 ${count}/${maxSlots}，还剩 ${safeRemaining} 个空位；暂存抽屉里有 ${safeDrawerCount} 件事。` +
+    "请温和地告诉用户：卡住、等待中的事不值得一直占着专注位，先收进暂存抽屉，给大脑腾出空间。" +
+    "现在只需专注眼前真正能推进的事，抽屉里的事等有空位或需要时再一件一件取回来。";
+
+  const spokenText =
+    `第${slot}号位的${title}先卡住了，我们把它请下晾衣绳，放进暂存抽屉里。` +
+    "这样眼前就清爽多了，卡着的事不用一直占着心思。" +
+    `现在晾衣绳上还有${count}件，抽屉里有${safeDrawerCount}件，先专心做眼前能做的那一件就好。`;
+
+  return { agentMessage, spokenText };
+}
+
+/**
+ * Build the messages for a completion that immediately auto-pulled the first
+ * drawer item onto the exact slot that was just freed.
+ *
+ * @param {{ completedNote?: object, autoPulledNote?: object, drawerCount?: number, count?: number, maxSlots?: number, remainingSlots?: number }} input
+ * @returns {{ agentMessage: string, spokenText: string }}
+ */
+export function buildCompletedWithAutoPullMessage({
+  completedNote = {},
+  autoPulledNote = {},
+  drawerCount = 0,
+  count = 0,
+  maxSlots = DEFAULT_MAX_SLOTS,
+  remainingSlots = Math.max(0, maxSlots - count),
+} = {}) {
+  const completedTitle =
+    completedNote && completedNote.title ? completedNote.title : "这件任务";
+  const completedSlot =
+    completedNote && completedNote.slot != null ? completedNote.slot : "?";
+  const pulledTitle =
+    autoPulledNote && autoPulledNote.title
+      ? autoPulledNote.title
+      : "抽屉里最前面的一件事";
+  const pulledSlot =
+    autoPulledNote && autoPulledNote.slot != null
+      ? autoPulledNote.slot
+      : completedSlot;
+  const safeDrawerCount = Math.max(0, Number(drawerCount) || 0);
+  const safeRemaining = Math.max(0, Number(remainingSlots) || 0);
+
+  const agentMessage =
+    `第 ${completedSlot} 号位的「${completedTitle}」已经完成，并从晾衣绳上取下。` +
+    `暂存抽屉最前面的「${pulledTitle}」已经自动补到 ${pulledSlot} 号位，` +
+    `当前 ${count}/${maxSlots}，还剩 ${safeRemaining} 个空位，抽屉里还有 ${safeDrawerCount} 件事。` +
+    "请先肯定用户完成了这件事，再温和地提醒：现在只需专注补上来的这一件，不必因为抽屉里还有事情就一次全部取出；" +
+    "晾衣绳保持三件以内，节奏才不会乱。";
+
+  const spokenText =
+    `第${completedSlot}号位的${completedTitle}完成了，真棒。` +
+    `暂存抽屉最前面的${pulledTitle}已经自动挂到第${pulledSlot}号位。` +
+    "先别急着把抽屉里的事都拿出来，现在只要专心做眼前这一件就好，一件一件来。";
+
+  return { agentMessage, spokenText };
+}
+
+/**
  * Build the confirmation messages for a completed note.
  *
  * @param {{ note?: object, count?: number, maxSlots?: number, remainingSlots?: number }} input

@@ -1048,14 +1048,18 @@ test("mcp: initialize, tools/list, 4th add reminder, complete and list", async (
 
   const listedTools = await mcp.request("tools/list");
   const tools = listedTools.result.tools;
-  assert.equal(tools.length, 6);
+  assert.equal(tools.length, 10);
   assert.deepEqual(
     tools.map((tool) => tool.name).sort(),
     [
       "focus_add_note",
       "focus_check_capacity",
       "focus_complete_note",
+      "focus_drawer_add",
+      "focus_drawer_list",
+      "focus_drawer_pull",
       "focus_list_notes",
+      "focus_park_note",
       "focus_peek_clothesline",
       "focus_remove_note",
     ].sort(),
@@ -1143,4 +1147,583 @@ test("mcp: protocol version negotiation falls back to 2024-11-05", async (t) => 
 
   assert.equal(response.result.protocolVersion, "2024-11-05");
   assert.equal(mcp.badLines.length, 0);
+});
+
+// ---------------------------------------------------------------------------
+// Holding Tank drawer
+// ---------------------------------------------------------------------------
+
+test("store: drawer CRUD and parkNote move a stuck note into the Holding Tank", async (t) => {
+  const { dir, store } = await makeStore(t);
+
+  const first = await store.addToDrawer({
+    title: "  以后再做  ",
+    detail: "  等这周忙完  ",
+    color: "sage",
+    source: "test",
+    reason: "  暂时卡住  ",
+  });
+  assert.equal(first.ok, true);
+  assert.equal(first.status, 201);
+  assert.equal(first.code, "DRAWER_ADDED");
+  assert.match(first.item.id, /^drawer_[0-9a-f]{8}$/);
+  assert.equal(first.item.title, "以后再做");
+  assert.equal(first.item.detail, "等这周忙完");
+  assert.equal(first.item.color, "sage");
+  assert.equal(first.item.source, "test");
+  assert.equal(first.item.reason, "暂时卡住");
+  assert.ok(first.item.parkedAt);
+  assert.equal(first.drawerCount, 1);
+  assert.ok(first.agentMessage.length > 0);
+  assert.ok(first.spokenText.length > 0);
+
+  const second = await store.addToDrawer({ title: "第二件" });
+  assert.equal(second.ok, true);
+  assert.equal(second.status, 201);
+  assert.equal(second.item.color, null);
+  assert.equal(second.drawerCount, 2);
+
+  const listed = await store.listDrawer();
+  assert.equal(listed.ok, true);
+  assert.equal(listed.count, 2);
+  assert.deepEqual(
+    listed.items.map((item) => item.title),
+    ["以后再做", "第二件"],
+  );
+
+  const updated = await store.updateDrawerItem(first.item.id, {
+    title: "改过",
+    detail: "新说明",
+    color: "apricot",
+  });
+  assert.equal(updated.ok, true);
+  assert.equal(updated.status, 200);
+  assert.equal(updated.code, "DRAWER_UPDATED");
+  assert.equal(updated.item.title, "改过");
+  assert.equal(updated.item.detail, "新说明");
+  assert.equal(updated.item.color, "apricot");
+
+  const badUpdate = await store.updateDrawerItem(first.item.id, { title: "" });
+  assert.equal(badUpdate.ok, false);
+  assert.equal(badUpdate.status, 400);
+  assert.equal(badUpdate.code, "INVALID_INPUT");
+
+  const missingUpdate = await store.updateDrawerItem("drawer_nope", {
+    title: "x",
+  });
+  assert.equal(missingUpdate.status, 404);
+  assert.equal(missingUpdate.code, "DRAWER_ITEM_NOT_FOUND");
+
+  const invalidAdd = await store.addToDrawer({ title: "" });
+  assert.equal(invalidAdd.ok, false);
+  assert.equal(invalidAdd.status, 400);
+  assert.equal(invalidAdd.code, "INVALID_INPUT");
+
+  const invalidReason = await store.addToDrawer({
+    title: "x",
+    reason: "y".repeat(121),
+  });
+  assert.equal(invalidReason.ok, false);
+  assert.equal(invalidReason.code, "INVALID_INPUT");
+
+  await store.addNote({
+    title: "卡住的任务",
+    detail: "等待外部回复",
+    color: "sage",
+    source: "mcp",
+    slot: 2,
+  });
+
+  const parked = await store.parkNote("2", { reason: "等对方回复" });
+  assert.equal(parked.ok, true);
+  assert.equal(parked.status, 200);
+  assert.equal(parked.code, "NOTE_PARKED");
+  assert.equal(parked.note.title, "卡住的任务");
+  assert.equal(parked.note.slot, 2);
+  assert.equal(parked.drawerItem.title, "卡住的任务");
+  assert.equal(parked.drawerItem.reason, "等对方回复");
+  assert.equal(parked.drawerItem.color, "sage");
+  assert.equal(parked.count, 0);
+  assert.equal(parked.drawerCount, 3);
+  assert.equal(parked.remainingSlots, 3);
+  assert.ok(parked.agentMessage.length > 0);
+  assert.ok(parked.spokenText.length > 0);
+
+  const history = await store.getHistory();
+  assert.equal(history.history.length, 0);
+
+  const notesAfter = await store.listNotes();
+  assert.equal(notesAfter.count, 0);
+
+  const missingPark = await store.parkNote("3");
+  assert.equal(missingPark.status, 404);
+  assert.equal(missingPark.code, "NOTE_NOT_FOUND");
+
+  const removed = await store.removeDrawerItem(second.item.id);
+  assert.equal(removed.ok, true);
+  assert.equal(removed.status, 200);
+  assert.equal(removed.code, "DRAWER_REMOVED");
+  assert.equal(removed.drawerCount, 2);
+
+  const missingRemove = await store.removeDrawerItem(second.item.id);
+  assert.equal(missingRemove.status, 404);
+  assert.equal(missingRemove.code, "DRAWER_ITEM_NOT_FOUND");
+
+  const reloaded = new FocusStore({ dataDir: dir });
+  const reloadedDrawer = await reloaded.listDrawer();
+  assert.equal(reloadedDrawer.count, 2);
+  assert.deepEqual(
+    reloadedDrawer.items.map((item) => item.title),
+    ["改过", "卡住的任务"],
+  );
+});
+
+test("store: auto-pull on complete refills the exact freed slot", async (t) => {
+  const { store } = await makeStore(t);
+
+  await store.addNote({ title: "任务一" });
+  await store.addNote({ title: "任务二" });
+  await store.addNote({ title: "任务三" });
+
+  await store.addToDrawer({
+    title: "抽屉一",
+    detail: "抽屉说明",
+    color: "sage",
+    source: "test",
+  });
+  const secondDrawer = await store.addToDrawer({ title: "抽屉二" });
+  assert.equal(secondDrawer.drawerCount, 2);
+
+  const completed = await store.completeNote("2");
+  assert.equal(completed.ok, true);
+  assert.equal(completed.status, 200);
+  assert.equal(completed.code, "NOTE_COMPLETED");
+  assert.equal(completed.note.title, "任务二");
+  assert.equal(completed.note.slot, 2);
+  assert.notEqual(completed.autoPulledNote, null);
+  assert.equal(completed.autoPulledNote.slot, 2);
+  assert.equal(completed.autoPulledNote.title, "抽屉一");
+  assert.equal(completed.autoPulledNote.detail, "抽屉说明");
+  assert.equal(completed.autoPulledNote.color, "sage");
+  assert.equal(completed.autoPulledNote.source, "test");
+  assert.equal(completed.drawerCount, 1);
+  assert.equal(completed.count, 3);
+  assert.equal(completed.isFull, true);
+  assert.match(completed.agentMessage, /自动/);
+  assert.match(completed.spokenText, /自动/);
+
+  const notesAfter = await store.listNotes();
+  assert.deepEqual(
+    notesAfter.notes.map((note) => note.slot),
+    [1, 2, 3],
+  );
+  assert.equal(
+    notesAfter.notes.find((note) => note.slot === 2).title,
+    "抽屉一",
+  );
+
+  const history = await store.getHistory();
+  assert.equal(history.history.length, 1);
+  assert.equal(history.history[0].title, "任务二");
+
+  const completedNoPull = await store.completeNote(2, { autoPull: false });
+  assert.equal(completedNoPull.ok, true);
+  assert.equal(completedNoPull.autoPulledNote, null);
+  assert.equal(completedNoPull.drawerCount, 1);
+  assert.equal(completedNoPull.count, 2);
+  assert.equal(completedNoPull.remainingSlots, 1);
+
+  const notesAfterNoPull = await store.listNotes();
+  assert.deepEqual(
+    notesAfterNoPull.notes.map((note) => note.slot),
+    [1, 3],
+  );
+
+  const drawerAfter = await store.listDrawer();
+  assert.equal(drawerAfter.count, 1);
+  assert.equal(drawerAfter.items[0].title, "抽屉二");
+});
+
+test("store: pullFromDrawer rejects with 409 while full and succeeds once a slot frees", async (t) => {
+  const { store } = await makeStore(t);
+
+  await store.addNote({ title: "任务一" });
+  await store.addNote({ title: "任务二" });
+  await store.addNote({ title: "任务三" });
+  await store.addToDrawer({ title: "抽屉一" });
+  const secondDrawer = await store.addToDrawer({ title: "抽屉二" });
+
+  const rejected = await store.pullFromDrawer(null);
+  assert.equal(rejected.ok, false);
+  assert.equal(rejected.status, 409);
+  assert.equal(rejected.code, "CLOTHESLINE_FULL");
+  assert.equal(rejected.reason, "MAX_FOCUS_LIMIT_REACHED");
+  assert.equal(rejected.attemptedTask, "抽屉一");
+  assert.equal(rejected.currentNotes.length, 3);
+  assert.equal(rejected.isFull, true);
+  assert.ok(rejected.reminder.agentMessage.length > 0);
+  assert.ok(rejected.reminder.spokenText.length > 0);
+
+  assert.equal((await store.listDrawer()).count, 2);
+  assert.equal((await store.listNotes()).count, 3);
+
+  const completed = await store.completeNote(1, { autoPull: false });
+  assert.equal(completed.count, 2);
+
+  const pulled = await store.pullFromDrawer(null, { slot: 1 });
+  assert.equal(pulled.ok, true);
+  assert.equal(pulled.status, 200);
+  assert.equal(pulled.code, "DRAWER_PULLED");
+  assert.equal(pulled.note.slot, 1);
+  assert.equal(pulled.note.title, "抽屉一");
+  assert.equal(pulled.count, 3);
+  assert.equal(pulled.drawerCount, 1);
+  assert.ok(pulled.agentMessage.length > 0);
+
+  const missing = await store.pullFromDrawer("drawer_nope");
+  assert.equal(missing.status, 404);
+  assert.equal(missing.code, "DRAWER_ITEM_NOT_FOUND");
+
+  await store.removeDrawerItem(secondDrawer.item.id);
+  const empty = await store.pullFromDrawer(null);
+  assert.equal(empty.ok, false);
+  assert.equal(empty.status, 404);
+  assert.equal(empty.code, "DRAWER_EMPTY");
+  assert.equal(empty.error, "暂存抽屉里目前没有便签。");
+});
+
+test("http: drawer routes, park, pull, auto-pull complete and SSE drawer events", async (t) => {
+  const { base } = await startTestApi(t);
+  const client = await openSse(`${base}/api/events`);
+
+  try {
+    const init = await waitForEvent(client, "init");
+    const initial = JSON.parse(init.data);
+    assert.equal(initial.ok, true);
+    assert.equal(initial.count, 0);
+    assert.equal(initial.maxSlots, 3);
+    assert.equal(initial.canAdd, true);
+    assert.ok(initial.statusMessage.length > 0);
+    assert.equal(initial.drawer.ok, true);
+    assert.equal(initial.drawer.count, 0);
+    assert.deepEqual(initial.drawer.items, []);
+
+    const schemaResponse = await readJsonResponse(`${base}/api/schema`);
+    assert.equal(schemaResponse.status, 200);
+    assert.ok(
+      schemaResponse.body.endpoints.some(
+        (endpoint) => endpoint.path === "/api/drawer",
+      ),
+    );
+    assert.ok(
+      schemaResponse.body.endpoints.some(
+        (endpoint) => endpoint.path === "/api/drawer/:id/pull",
+      ),
+    );
+    assert.ok(
+      schemaResponse.body.endpoints.some(
+        (endpoint) => endpoint.path === "/api/notes/:idOrSlot/park",
+      ),
+    );
+    assert.ok(schemaResponse.body.sseEvents.includes("drawer_updated"));
+    assert.ok(schemaResponse.body.sseEvents.includes("note_parked"));
+    assert.ok(schemaResponse.body.models.drawerItem);
+
+    const drawer1 = await postJson(`${base}/api/drawer`, {
+      title: "HTTP 抽屉一",
+      detail: "说明",
+      color: "sage",
+      source: "test",
+      reason: "稍后",
+    });
+    assert.equal(drawer1.status, 201);
+    assert.equal(drawer1.body.code, "DRAWER_ADDED");
+    assert.equal(drawer1.body.drawerCount, 1);
+
+    const drawer2 = await postJson(`${base}/api/drawer`, {
+      title: "HTTP 抽屉二",
+    });
+    assert.equal(drawer2.status, 201);
+    assert.equal(drawer2.body.drawerCount, 2);
+
+    const invalidDrawer = await postJson(`${base}/api/drawer`, { title: "" });
+    assert.equal(invalidDrawer.status, 400);
+    assert.equal(invalidDrawer.body.code, "INVALID_INPUT");
+
+    const drawerList = await readJsonResponse(`${base}/api/drawer`);
+    assert.equal(drawerList.status, 200);
+    assert.equal(drawerList.body.count, 2);
+
+    const patched = await patchJson(
+      `${base}/api/drawer/${drawer1.body.item.id}`,
+      { title: "HTTP 抽屉一改", color: "apricot" },
+    );
+    assert.equal(patched.status, 200);
+    assert.equal(patched.body.code, "DRAWER_UPDATED");
+    assert.equal(patched.body.item.title, "HTTP 抽屉一改");
+
+    const missingPatch = await patchJson(`${base}/api/drawer/drawer_nope`, {
+      title: "x",
+    });
+    assert.equal(missingPatch.status, 404);
+    assert.equal(missingPatch.body.code, "DRAWER_ITEM_NOT_FOUND");
+
+    for (let index = 0; index < 3; index += 1) {
+      const added = await postJson(`${base}/api/notes`, {
+        title: `HTTP 任务 ${index + 1}`,
+      });
+      assert.equal(added.status, 201);
+    }
+
+    const parked = await postJson(`${base}/api/notes/2/park`, {
+      reason: "等回复",
+    });
+    assert.equal(parked.status, 200);
+    assert.equal(parked.body.code, "NOTE_PARKED");
+    assert.equal(parked.body.count, 2);
+    assert.equal(parked.body.drawerCount, 3);
+    assert.equal(parked.body.note.slot, 2);
+
+    const pulled = await postJson(`${base}/api/drawer/pull`, { slot: 2 });
+    assert.equal(pulled.status, 200);
+    assert.equal(pulled.body.code, "DRAWER_PULLED");
+    assert.equal(pulled.body.note.slot, 2);
+    assert.equal(pulled.body.count, 3);
+    assert.equal(pulled.body.drawerCount, 2);
+
+    const rejected = await postJson(
+      `${base}/api/drawer/${drawer2.body.item.id}/pull`,
+      {},
+    );
+    assert.equal(rejected.status, 409);
+    assert.equal(rejected.body.code, "CLOTHESLINE_FULL");
+    assert.ok(rejected.body.reminder.agentMessage.length > 0);
+
+    const completed = await postJson(`${base}/api/notes/2/complete`, {
+      autoPull: true,
+    });
+    assert.equal(completed.status, 200);
+    assert.equal(completed.body.code, "NOTE_COMPLETED");
+    assert.equal(completed.body.note.slot, 2);
+    assert.equal(completed.body.autoPulledNote.slot, 2);
+    assert.equal(completed.body.autoPulledNote.title, "HTTP 抽屉二");
+    assert.equal(completed.body.drawerCount, 1);
+    assert.equal(completed.body.count, 3);
+
+    const remaining = await readJsonResponse(`${base}/api/drawer`);
+    assert.equal(remaining.body.count, 1);
+
+    const removed = await readJsonResponse(
+      `${base}/api/drawer/${remaining.body.items[0].id}`,
+      { method: "DELETE" },
+    );
+    assert.equal(removed.status, 200);
+    assert.equal(removed.body.code, "DRAWER_REMOVED");
+    assert.equal(removed.body.drawerCount, 0);
+
+    const emptyPull = await postJson(`${base}/api/drawer/pull`, {});
+    assert.equal(emptyPull.status, 404);
+    assert.equal(emptyPull.body.code, "DRAWER_EMPTY");
+
+    await waitForEvents(client, ["drawer_updated", "note_parked"]);
+
+    const parkedEvent = client.events.find(
+      (event) => event.event === "note_parked",
+    );
+    const parkedPayload = JSON.parse(parkedEvent.data);
+    assert.equal(parkedPayload.note.slot, 2);
+    assert.equal(parkedPayload.drawerItem.title, "HTTP 任务 2");
+    assert.ok(parkedPayload.state);
+    assert.ok(parkedPayload.drawer.count >= 1);
+
+    const drawerEvents = client.events.filter(
+      (event) => event.event === "drawer_updated",
+    );
+    assert.ok(drawerEvents.length > 0);
+    const lastDrawer = JSON.parse(drawerEvents[drawerEvents.length - 1].data);
+    assert.ok(Array.isArray(lastDrawer.items));
+    assert.equal(typeof lastDrawer.count, "number");
+  } finally {
+    await client.close();
+  }
+});
+
+test("mcp: focus_drawer_add, focus_park_note, focus_drawer_list and focus_drawer_pull", async (t) => {
+  const dir = await makeTempDir("focus-line-mcp-drawer-");
+  const mcp = spawnMcp({ dataDir: dir, port: 1 });
+
+  t.after(async () => {
+    await mcp.close();
+    await removeDir(dir);
+  });
+
+  await mcp.request("initialize", {
+    protocolVersion: "2025-03-26",
+    capabilities: {},
+    clientInfo: { name: "focus-line-drawer-test", version: "1.0.0" },
+  });
+  mcp.notify("notifications/initialized");
+
+  const added = await mcp.request("tools/call", {
+    name: "focus_drawer_add",
+    arguments: {
+      title: "MCP 抽屉一",
+      detail: "稍后处理",
+      source: "antigravity",
+      reason: "先不占用专注位",
+    },
+  });
+  assert.equal(added.result.isError, false);
+  const addedBody = JSON.parse(added.result.content[0].text);
+  assert.equal(addedBody.code, "DRAWER_ADDED");
+  assert.equal(addedBody.drawerCount, 1);
+  assert.equal(addedBody.item.source, "antigravity");
+
+  const note = await mcp.request("tools/call", {
+    name: "focus_add_note",
+    arguments: { title: "MCP 卡住的任务", source: "antigravity" },
+  });
+  const noteBody = JSON.parse(note.result.content[0].text);
+  assert.equal(noteBody.code, "NOTE_ADDED");
+  assert.equal(noteBody.note.slot, 1);
+
+  const parked = await mcp.request("tools/call", {
+    name: "focus_park_note",
+    arguments: { target: noteBody.note.slot, reason: "等外部回复" },
+  });
+  const parkedBody = JSON.parse(parked.result.content[0].text);
+  assert.equal(parkedBody.code, "NOTE_PARKED");
+  assert.equal(parkedBody.note.title, "MCP 卡住的任务");
+  assert.equal(parkedBody.drawerCount, 2);
+  assert.equal(parkedBody.count, 0);
+
+  const list = await mcp.request("tools/call", {
+    name: "focus_drawer_list",
+    arguments: {},
+  });
+  const listBody = JSON.parse(list.result.content[0].text);
+  assert.equal(listBody.count, 2);
+  assert.deepEqual(
+    listBody.items.map((item) => item.title),
+    ["MCP 抽屉一", "MCP 卡住的任务"],
+  );
+
+  const pulled = await mcp.request("tools/call", {
+    name: "focus_drawer_pull",
+    arguments: {},
+  });
+  const pulledBody = JSON.parse(pulled.result.content[0].text);
+  assert.equal(pulledBody.code, "DRAWER_PULLED");
+  assert.equal(pulledBody.note.title, "MCP 抽屉一");
+  assert.equal(pulledBody.note.slot, 1);
+  assert.equal(pulledBody.drawerCount, 1);
+
+  await mcp.request("tools/call", {
+    name: "focus_add_note",
+    arguments: { title: "MCP 任务二" },
+  });
+  await mcp.request("tools/call", {
+    name: "focus_add_note",
+    arguments: { title: "MCP 任务三" },
+  });
+
+  const fullPull = await mcp.request("tools/call", {
+    name: "focus_drawer_pull",
+    arguments: {},
+  });
+  assert.equal(fullPull.result.isError, false);
+  const fullText = fullPull.result.content[0].text;
+  assert.match(fullText, /CLOTHESLINE_FULL/);
+  assert.match(fullText, /不要再添加新任务/);
+  assert.match(fullText, /agentMessage/);
+
+  assert.equal(mcp.badLines.length, 0, mcp.badLines.join("\n"));
+});
+
+test("cli: park and drawer add/list/pull/remove work offline", async (t) => {
+  const dir = await makeTempDir("focus-line-cli-drawer-");
+  t.after(async () => {
+    await removeDir(dir);
+  });
+
+  const baseArgs = ["--json", "--port", "1", "--data-dir", dir];
+
+  const note = await spawnCli([...baseArgs, "add", "CLI 卡住任务"]);
+  assert.equal(note.code, 0, note.stderr);
+  const noteBody = parseJsonOutput(note, "add note for park");
+  assert.equal(noteBody.note.slot, 1);
+
+  const park = await spawnCli([
+    ...baseArgs,
+    "park",
+    "1",
+    "--reason",
+    "暂时卡住",
+  ]);
+  assert.equal(park.code, 0, park.stderr);
+  const parkBody = parseJsonOutput(park, "park");
+  assert.equal(parkBody.code, "NOTE_PARKED");
+  assert.equal(parkBody.drawerCount, 1);
+  assert.equal(parkBody.count, 0);
+
+  const drawerAdd = await spawnCli([
+    ...baseArgs,
+    "drawer",
+    "add",
+    "CLI 抽屉任务",
+    "--detail",
+    "稍后处理",
+    "--color",
+    "sage",
+  ]);
+  assert.equal(drawerAdd.code, 0, drawerAdd.stderr);
+  const drawerAddBody = parseJsonOutput(drawerAdd, "drawer add");
+  assert.equal(drawerAddBody.code, "DRAWER_ADDED");
+  assert.equal(drawerAddBody.item.title, "CLI 抽屉任务");
+  assert.equal(drawerAddBody.drawerCount, 2);
+
+  const drawerList = await spawnCli([...baseArgs, "drawer", "list"]);
+  assert.equal(drawerList.code, 0, drawerList.stderr);
+  const drawerListBody = parseJsonOutput(drawerList, "drawer list");
+  assert.equal(drawerListBody.count, 2);
+
+  const pull = await spawnCli([
+    ...baseArgs,
+    "drawer",
+    "pull",
+    "--slot",
+    "2",
+  ]);
+  assert.equal(pull.code, 0, pull.stderr);
+  const pullBody = parseJsonOutput(pull, "drawer pull");
+  assert.equal(pullBody.code, "DRAWER_PULLED");
+  assert.equal(pullBody.note.title, "CLI 卡住任务");
+  assert.equal(pullBody.note.slot, 2);
+  assert.equal(pullBody.drawerCount, 1);
+
+  const noteTwo = await spawnCli([...baseArgs, "add", "CLI 任务二"]);
+  assert.equal(noteTwo.code, 0, noteTwo.stderr);
+  const noteThree = await spawnCli([...baseArgs, "add", "CLI 任务三"]);
+  assert.equal(noteThree.code, 0, noteThree.stderr);
+
+  const fullPull = await spawnCli([...baseArgs, "drawer", "pull"]);
+  assert.equal(fullPull.code, 2, fullPull.stderr);
+  const fullPullBody = parseJsonOutput(fullPull, "drawer pull full");
+  assert.equal(fullPullBody.code, "CLOTHESLINE_FULL");
+  assert.ok(fullPullBody.reminder.agentMessage.length > 0);
+
+  const remaining = await spawnCli([...baseArgs, "drawer", "list"]);
+  const remainingBody = parseJsonOutput(remaining, "drawer list remaining");
+  assert.equal(remainingBody.count, 1);
+
+  const removed = await spawnCli([
+    ...baseArgs,
+    "drawer",
+    "remove",
+    remainingBody.items[0].id,
+  ]);
+  assert.equal(removed.code, 0, removed.stderr);
+  const removedBody = parseJsonOutput(removed, "drawer remove");
+  assert.equal(removedBody.code, "DRAWER_REMOVED");
+  assert.equal(removedBody.drawerCount, 0);
 });

@@ -33,6 +33,8 @@ const STORE_EVENTS = [
   "note_removed",
   "note_updated",
   "limit_rejected",
+  "drawer_updated",
+  "note_parked",
 ];
 
 const MIME_TYPES = {
@@ -197,6 +199,18 @@ function buildSchema({ host, port }) {
     currentNotes: sampleNotes,
   });
 
+  const sampleDrawer = [
+    {
+      id: "drawer_1a2b3c4d",
+      title: "整理下季度资料",
+      detail: "等这周忙完再开始",
+      color: "sage",
+      source: "manual",
+      parkedAt: "2025-01-01T09:05:00.000Z",
+      reason: "暂时卡住，先腾出专注位",
+    },
+  ];
+
   const limitRejection = {
     ok: false,
     status: 409,
@@ -320,7 +334,12 @@ function buildSchema({ host, port }) {
       {
         method: "POST",
         path: "/api/notes/:idOrSlot/complete",
-        description: "完成便签：从晾衣绳取下并写入完成历史。",
+        description:
+          "完成便签：从晾衣绳取下并写入完成历史。若暂存抽屉非空且 autoPull !== false，会自动把抽屉最前面的便签补到刚空出的同一 slot。",
+        request: {
+          contentType: "application/json",
+          body: { autoPull: true },
+        },
         statuses: { 200: "NOTE_COMPLETED", 404: "NOTE_NOT_FOUND" },
       },
       {
@@ -336,6 +355,95 @@ function buildSchema({ host, port }) {
         query: { limit: { type: "integer", default: 20, minimum: 1, maximum: 100 } },
       },
       {
+        method: "GET",
+        path: "/api/drawer",
+        description:
+          "列出暂存抽屉里的待办，FIFO 顺序：索引 0 是下一次自动补位的便签。",
+        response: { ok: true, items: sampleDrawer, count: 1 },
+      },
+      {
+        method: "POST",
+        path: "/api/drawer",
+        description:
+          "把暂时不做、但以后要做的事放进暂存抽屉；不占用 3 个专注位。",
+        request: {
+          contentType: "application/json",
+          body: {
+            title: "整理下季度资料",
+            detail: "等这周忙完再开始",
+            color: "sage",
+            source: "manual",
+            reason: "暂时卡住",
+          },
+          required: ["title"],
+        },
+        statuses: { 201: "DRAWER_ADDED", 400: "INVALID_INPUT" },
+        response: {
+          ok: true,
+          status: 201,
+          code: "DRAWER_ADDED",
+          item: sampleDrawer[0],
+          drawerCount: 1,
+        },
+      },
+      {
+        method: "PATCH",
+        path: "/api/drawer/:id",
+        description: "更新暂存抽屉里某件事的 title、detail、color。",
+        request: {
+          contentType: "application/json",
+          body: { title: "新的标题", detail: "新的说明", color: "apricot" },
+        },
+        statuses: {
+          200: "DRAWER_UPDATED",
+          400: "INVALID_INPUT",
+          404: "DRAWER_ITEM_NOT_FOUND",
+        },
+      },
+      {
+        method: "DELETE",
+        path: "/api/drawer/:id",
+        description: "从暂存抽屉移除一件事。",
+        statuses: { 200: "DRAWER_REMOVED", 404: "DRAWER_ITEM_NOT_FOUND" },
+      },
+      {
+        method: "POST",
+        path: "/api/drawer/:id/pull",
+        description:
+          "把暂存抽屉里的指定便签挂到晾衣绳；满 3 张时返回 409 CLOTHESLINE_FULL 且不改动任何状态。",
+        request: {
+          contentType: "application/json",
+          body: { slot: 1 },
+        },
+        statuses: {
+          200: "DRAWER_PULLED",
+          404: "DRAWER_ITEM_NOT_FOUND",
+          409: "CLOTHESLINE_FULL",
+        },
+      },
+      {
+        method: "POST",
+        path: "/api/drawer/pull",
+        description:
+          "把暂存抽屉最前面的便签（索引 0）挂到晾衣绳；空抽屉返回 404 DRAWER_EMPTY。",
+        statuses: {
+          200: "DRAWER_PULLED",
+          404: "DRAWER_EMPTY",
+          409: "CLOTHESLINE_FULL",
+        },
+      },
+      {
+        method: "POST",
+        path: "/api/notes/:idOrSlot/park",
+        description:
+          "把卡住/等待中的便签从晾衣绳取下来，放进暂存抽屉，释放专注位但不写入完成历史。",
+        request: {
+          contentType: "application/json",
+          body: { reason: "暂时卡住，先腾出专注位" },
+        },
+        statuses: { 200: "NOTE_PARKED", 404: "NOTE_NOT_FOUND" },
+      },
+      {
         method: "POST",
         path: "/api/ui/peek",
         description: "广播 ui_peek SSE 事件，让桌面晾衣绳短暂展示。",
@@ -349,7 +457,7 @@ function buildSchema({ host, port }) {
         method: "GET",
         path: "/api/events",
         description:
-          "SSE 事件流。连接后先收到 event: init，之后接收 note_added、note_completed、note_removed、note_updated、limit_rejected、ui_peek。",
+          "SSE 事件流。连接后先收到 event: init（包含 notes 与 drawer），之后接收 note_added、note_completed、note_removed、note_updated、limit_rejected、drawer_updated、note_parked、ui_peek。",
         contentType: "text/event-stream; charset=utf-8",
       },
       {
@@ -374,6 +482,15 @@ function buildSchema({ host, port }) {
         spokenText: "string: natural spoken Chinese for voice agents",
         uiToast: "string: short desktop toast",
         tone: "warm-firm-focus-coach",
+      },
+      drawerItem: {
+        id: "string (drawer_xxxxxxxx)",
+        title: "string, 1..80 chars after trim",
+        detail: "string, 0..200 chars after trim",
+        color: "cream|sage|apricot|null",
+        source: "string (manual|antigravity|moss|...)",
+        parkedAt: "ISO-8601 string",
+        reason: "string, 0..120 chars after trim",
       },
     },
     contracts: {
@@ -407,6 +524,16 @@ function buildSchema({ host, port }) {
         code: "NOTE_NOT_FOUND",
         description: "找不到对应 id 或 slot 的便签。",
       },
+      DRAWER_ITEM_NOT_FOUND: {
+        httpStatus: 404,
+        code: "DRAWER_ITEM_NOT_FOUND",
+        description: "找不到对应 id 的暂存抽屉便签。",
+      },
+      DRAWER_EMPTY: {
+        httpStatus: 404,
+        code: "DRAWER_EMPTY",
+        description: "暂存抽屉为空，无法 pull。",
+      },
       CLOTHESLINE_FULL: {
         httpStatus: 409,
         code: "CLOTHESLINE_FULL",
@@ -420,6 +547,8 @@ function buildSchema({ host, port }) {
       "note_removed",
       "note_updated",
       "limit_rejected",
+      "drawer_updated",
+      "note_parked",
       "ui_peek",
     ],
   };
@@ -511,9 +640,14 @@ export function createApiServer({
     req.on("aborted", cleanup);
 
     try {
-      const initial = await store.listNotes();
+      const [initial, drawer] = await Promise.all([
+        store.listNotes(),
+        store.listDrawer(),
+      ]);
       if (!res.writableEnded && !res.destroyed) {
-        res.write(`event: init\ndata: ${JSON.stringify(initial)}\n\n`);
+        res.write(
+          `event: init\ndata: ${JSON.stringify({ ...initial, drawer })}\n\n`,
+        );
       }
     } catch (error) {
       if (!res.writableEnded && !res.destroyed) {
@@ -728,11 +862,69 @@ export function createApiServer({
       return;
     }
 
+    if (pathname === "/api/drawer") {
+      if (method === "GET") {
+        sendJson(res, 200, await store.listDrawer());
+        return;
+      }
+      if (method === "POST") {
+        const body = await readJsonBody(req);
+        const result = await store.addToDrawer(body);
+        sendJson(res, result.status || (result.ok ? 201 : 400), result);
+        return;
+      }
+      return methodNotAllowed(res, "GET, POST");
+    }
+
+    if (pathname === "/api/drawer/pull") {
+      if (method !== "POST") return methodNotAllowed(res, "POST");
+      const body = await readJsonBody(req);
+      const result = await store.pullFromDrawer(null, body);
+      sendJson(res, result.status || (result.ok ? 200 : 400), result);
+      return;
+    }
+
+    const drawerPullMatch = pathname.match(/^\/api\/drawer\/([^/]+)\/pull$/);
+    if (drawerPullMatch) {
+      if (method !== "POST") return methodNotAllowed(res, "POST");
+      const body = await readJsonBody(req);
+      const result = await store.pullFromDrawer(drawerPullMatch[1], body);
+      sendJson(res, result.status || (result.ok ? 200 : 400), result);
+      return;
+    }
+
+    const drawerItemMatch = pathname.match(/^\/api\/drawer\/([^/]+)$/);
+    if (drawerItemMatch) {
+      const target = drawerItemMatch[1];
+      if (method === "PATCH") {
+        const body = await readJsonBody(req);
+        const result = await store.updateDrawerItem(target, body);
+        sendJson(res, result.status || (result.ok ? 200 : 400), result);
+        return;
+      }
+      if (method === "DELETE") {
+        const result = await store.removeDrawerItem(target);
+        sendJson(res, result.status || (result.ok ? 200 : 400), result);
+        return;
+      }
+      return methodNotAllowed(res, "PATCH, DELETE");
+    }
+
+    const parkMatch = pathname.match(/^\/api\/notes\/([^/]+)\/park$/);
+    if (parkMatch) {
+      if (method !== "POST") return methodNotAllowed(res, "POST");
+      const body = await readJsonBody(req);
+      const result = await store.parkNote(parkMatch[1], body);
+      sendJson(res, result.status || (result.ok ? 200 : 400), result);
+      return;
+    }
+
     const completeMatch = pathname.match(/^\/api\/notes\/([^/]+)\/complete$/);
     if (completeMatch) {
       if (method !== "POST") return methodNotAllowed(res, "POST");
       const target = completeMatch[1];
-      const result = await store.completeNote(target);
+      const body = await readJsonBody(req);
+      const result = await store.completeNote(target, body);
       sendJson(res, result.status || (result.ok ? 200 : 400), result);
       return;
     }

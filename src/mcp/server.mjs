@@ -155,6 +155,99 @@ const TOOLS = [
     },
   },
   {
+    name: "focus_drawer_list",
+    description:
+      "列出暂存抽屉（Holding Tank）里的所有事项，FIFO 顺序：第一项是下一次自动补位的便签。List every item in the Holding Tank drawer; index 0 is the next one to be pulled onto the clothesline.",
+    inputSchema: {
+      type: "object",
+      properties: {},
+      required: [],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "focus_drawer_add",
+    description:
+      "把以后要做、现在先不做的事放进暂存抽屉，不占用 3 个专注位。Add a future/queued task to the Holding Tank drawer without occupying one of the 3 clothesline slots.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        title: {
+          type: "string",
+          minLength: 1,
+          maxLength: 80,
+          description: "事项标题，必填，最多 80 字。Required title, up to 80 characters.",
+        },
+        detail: {
+          type: "string",
+          maxLength: 200,
+          default: "",
+          description: "可选说明，最多 200 字。Optional detail, up to 200 characters.",
+        },
+        color: {
+          type: "string",
+          enum: ["cream", "sage", "apricot"],
+          description: "便签颜色。Note color.",
+        },
+        source: {
+          type: "string",
+          default: "antigravity",
+          description: "来源，例如 antigravity、moss、manual。Origin of the item.",
+        },
+        reason: {
+          type: "string",
+          maxLength: 120,
+          description: "为什么先暂存，最多 120 字。Optional reason, up to 120 characters.",
+        },
+      },
+      required: ["title"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "focus_park_note",
+    description:
+      "把卡住、阻塞或等待中的便签从晾衣绳取下，放进暂存抽屉（Holding Tank），释放专注位但不写入完成历史。Move a blocked/stuck active note from the clothesline into the Holding Tank drawer, freeing its slot without recording completion history.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        target: {
+          anyOf: [{ type: "string", minLength: 1 }, { type: "integer", enum: [1, 2, 3] }],
+          description: "便签 id（如 note_ab12cd34）或空位号 1/2/3。Note id or slot number.",
+        },
+        reason: {
+          type: "string",
+          maxLength: 120,
+          description: "暂存原因，最多 120 字。Optional reason, up to 120 characters.",
+        },
+      },
+      required: ["target"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "focus_drawer_pull",
+    description:
+      "把暂存抽屉里的便签挂到晾衣绳；id 省略时取最前面一项（索引 0）。晾衣绳已满 3 张时返回 CLOTHESLINE_FULL 完整提醒且不改变任何状态。Pull an item from the Holding Tank onto the clothesline; omit id to pull the front item. Returns the full CLOTHESLINE_FULL reminder when all 3 slots are occupied.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        id: {
+          type: "string",
+          minLength: 1,
+          description: "可选：暂存便签 id；省略时取最前面一项。Optional drawer item id; defaults to the front item.",
+        },
+        slot: {
+          type: "integer",
+          enum: [1, 2, 3],
+          description: "希望挂到的空位；已占用或省略时自动选择最小空位。Preferred free slot.",
+        },
+      },
+      required: [],
+      additionalProperties: false,
+    },
+  },
+  {
     name: "focus_peek_clothesline",
     description:
       "让桌面晾衣绳短暂展示一下（需要本地 API / 桌面应用在运行）。Ask the desktop clothesline overlay to peek briefly; requires the local API or desktop app.",
@@ -282,6 +375,61 @@ async function executeTool(name, args) {
             { method: "DELETE" },
           ),
         () => getStore().removeNote(args.target),
+      );
+    }
+
+    case "focus_drawer_list":
+      return withFallback(
+        () => requestApi("/api/drawer"),
+        () => getStore().listDrawer(),
+      );
+
+    case "focus_drawer_add": {
+      const payload = {
+        title: args.title,
+        detail: args.detail,
+        source: args.source === undefined ? "antigravity" : args.source,
+        color: args.color,
+        reason: args.reason,
+      };
+      return withFallback(
+        () => requestApi("/api/drawer", { method: "POST", body: payload }),
+        () => getStore().addToDrawer(payload),
+      );
+    }
+
+    case "focus_park_note": {
+      if (args.target === undefined || args.target === null || args.target === "") {
+        return {
+          ok: false,
+          status: 400,
+          code: "INVALID_INPUT",
+          error: "target 必填：便签 id 或 slot 1/2/3",
+        };
+      }
+      const payload = { reason: args.reason };
+      return withFallback(
+        () =>
+          requestApi(
+            `/api/notes/${encodeURIComponent(String(args.target))}/park`,
+            { method: "POST", body: payload },
+          ),
+        () => getStore().parkNote(args.target, payload),
+      );
+    }
+
+    case "focus_drawer_pull": {
+      const id =
+        args.id === undefined || args.id === null || String(args.id).trim() === ""
+          ? null
+          : args.id;
+      const payload = args.slot === undefined ? {} : { slot: args.slot };
+      const pathname = id
+        ? `/api/drawer/${encodeURIComponent(String(id))}/pull`
+        : "/api/drawer/pull";
+      return withFallback(
+        () => requestApi(pathname, { method: "POST", body: payload }),
+        () => getStore().pullFromDrawer(id, payload),
       );
     }
 

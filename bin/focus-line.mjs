@@ -33,6 +33,11 @@ const USAGE = `Focus-Line 晾衣绳专注便签 CLI
   check                     检查是否还有空位；满时打印提醒
   done <idOrSlot>           完成一张便签
   remove <idOrSlot>         移除一张便签（不写入完成历史）
+  park <idOrSlot>           把卡住的便签取下，放进暂存抽屉
+  drawer [list]             查看暂存抽屉（FIFO，索引 0 优先补位）
+  drawer add <title>        往暂存抽屉添加一件以后要做的事
+  drawer pull [id]          把抽屉最前面（或指定 id）的便签挂上晾衣绳
+  drawer remove <id>        从暂存抽屉移除一件事
   peek                      触发桌面晾衣绳预览
   history                   查看最近的完成历史
   help                      显示本帮助
@@ -41,6 +46,17 @@ add 选项:
   --detail <text>           便签说明（最多 200 字）
   --source <name>           来源（默认 manual）
   --color <color>           cream | sage | apricot
+  --slot <1|2|3>            指定空位；已占用时自动选择最小空位
+
+park 选项:
+  --reason <text>           暂存原因（最多 120 字）
+
+drawer add 选项:
+  --detail <text>           说明（最多 200 字）
+  --source <name>           来源（默认 manual）
+  --color <color>           cream | sage | apricot
+
+drawer pull 选项:
   --slot <1|2|3>            指定空位；已占用时自动选择最小空位
 
 全局选项:
@@ -195,9 +211,95 @@ function parseAddArgs(args) {
   return { title, ...parsed };
 }
 
+function parseKeyOptions(args, allowedKeys) {
+  const parsed = {};
+  const positionals = [];
+
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index];
+    const equalsIndex = arg.indexOf("=");
+    const key =
+      arg.startsWith("--") && arg.length > 2
+        ? arg.slice(2, equalsIndex === -1 ? undefined : equalsIndex)
+        : null;
+
+    if (key && allowedKeys.includes(key)) {
+      parsed[key] =
+        equalsIndex === -1
+          ? readOptionValue(args, ++index, `--${key}`)
+          : arg.slice(equalsIndex + 1);
+      continue;
+    }
+
+    if (arg.startsWith("--")) {
+      throw new CliError(`未知参数：${arg}`);
+    }
+
+    positionals.push(arg);
+  }
+
+  return { parsed, positionals };
+}
+
+function parseParkArgs(args) {
+  const { parsed, positionals } = parseKeyOptions(args, ["reason"]);
+  const target = positionals.join(" ").trim();
+
+  if (!target) {
+    throw new CliError(
+      'park 需要一个便签 id 或 slot，例如：focus-line park 2 --reason "暂时卡住"',
+    );
+  }
+
+  return {
+    target,
+    reason: typeof parsed.reason === "string" ? parsed.reason.trim() : undefined,
+  };
+}
+
+function parseDrawerAddArgs(args) {
+  const { parsed, positionals } = parseKeyOptions(args, [
+    "detail",
+    "source",
+    "color",
+  ]);
+  const title = positionals.join(" ").trim();
+
+  if (!title) {
+    throw new CliError(
+      'drawer add 需要一个标题，例如：focus-line drawer add "整理下季度资料"',
+    );
+  }
+
+  if (parsed.color !== undefined && !VALID_COLORS.includes(parsed.color)) {
+    throw new CliError(`--color 必须是：${VALID_COLORS.join(" / ")}`);
+  }
+
+  return { title, ...parsed };
+}
+
+function parseDrawerPullArgs(args) {
+  const { parsed, positionals } = parseKeyOptions(args, ["slot"]);
+
+  if (positionals.length > 1) {
+    throw new CliError("drawer pull 最多接受一个便签 id");
+  }
+
+  const id = positionals.length === 1 ? positionals[0] : null;
+
+  if (parsed.slot !== undefined) {
+    const slot = Number(parsed.slot);
+    if (!Number.isInteger(slot) || slot < 1 || slot > MAX_SLOTS) {
+      throw new CliError("--slot 必须是 1、2 或 3");
+    }
+    parsed.slot = slot;
+  }
+
+  return { id, slot: parsed.slot };
+}
+
 function parseHistoryArgs(args) {
   let limit = 20;
-
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index];
     if (arg === "--limit" || arg.startsWith("--limit=")) {
@@ -349,6 +451,72 @@ function formatHistory(result) {
   return `${lines.join("\n")}\n`;
 }
 
+function formatDrawer(result) {
+  if (!result.ok) return errorText(result);
+  const lines = [`暂存抽屉（${result.count} 件）`];
+  if (!result.items || result.items.length === 0) {
+    lines.push("  （空的）");
+  } else {
+    for (const item of result.items) {
+      lines.push(
+        `  ${item.id} · ${item.title}  · ${item.color || "无颜色"}  · 来自 ${item.source}`,
+      );
+      if (item.detail) lines.push(`      ${item.detail}`);
+      if (item.reason) lines.push(`      原因：${item.reason}`);
+    }
+    lines.push(
+      "提示：完成晾衣绳上的便签时，抽屉最前面的一件会自动补到空出的位置。",
+    );
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+function formatDrawerAdded(result) {
+  if (!result.ok) return errorText(result);
+  return [
+    result.agentMessage || `已把「${result.item.title}」放进暂存抽屉。`,
+    `抽屉里现在有 ${result.drawerCount} 件事。`,
+  ]
+    .join("\n")
+    .concat("\n");
+}
+
+function formatParked(result) {
+  if (!result.ok) return errorText(result);
+  return [
+    result.agentMessage || `已把「${result.note.title}」放进暂存抽屉。`,
+    `晾衣绳当前 ${result.count}/${result.maxSlots}，抽屉里 ${result.drawerCount} 件。`,
+  ]
+    .join("\n")
+    .concat("\n");
+}
+
+function formatDrawerPulled(result) {
+  if (!result.ok && result.code !== "CLOTHESLINE_FULL") {
+    return errorText(result);
+  }
+  if (result.code === "CLOTHESLINE_FULL") {
+    return formatFullReminder(result.reminder, result.attemptedTask);
+  }
+  return [
+    result.agentMessage || `已从暂存抽屉取出「${result.note.title}」。`,
+    `[${result.note.slot}] ${result.note.title}  · ${result.note.color}`,
+    `晾衣绳当前 ${result.count}/${result.maxSlots}，抽屉里还有 ${result.drawerCount} 件。`,
+  ]
+    .join("\n")
+    .concat("\n");
+}
+
+function formatDrawerRemoved(result) {
+  if (!result.ok) return errorText(result);
+  return [
+    `已从暂存抽屉移除「${result.item.title}」。`,
+    `抽屉里还有 ${result.drawerCount} 件事。`,
+  ]
+    .join("\n")
+    .concat("\n");
+}
+
 async function runList(options) {
   const result = await callWithFallback(
     options,
@@ -442,6 +610,103 @@ async function runHistory(options, args) {
   return { result, human: formatHistory(result) };
 }
 
+async function runPark(options, args) {
+  const { target, reason } = parseParkArgs(args);
+  const payload = reason === undefined ? {} : { reason };
+
+  const result = await callWithFallback(
+    options,
+    () =>
+      httpJson(
+        options.port,
+        `/api/notes/${encodeURIComponent(target)}/park`,
+        { method: "POST", body: payload },
+      ),
+    () => localStore(options).parkNote(target, payload),
+  );
+
+  return { result, human: formatParked(result) };
+}
+
+async function runDrawerList(options) {
+  const result = await callWithFallback(
+    options,
+    () => httpJson(options.port, "/api/drawer"),
+    () => localStore(options).listDrawer(),
+  );
+  return { result, human: formatDrawer(result) };
+}
+
+async function runDrawerAdd(options, args) {
+  const parsed = parseDrawerAddArgs(args);
+  const payload = {
+    title: parsed.title,
+    detail: parsed.detail,
+    source: parsed.source,
+    color: parsed.color,
+  };
+
+  const result = await callWithFallback(
+    options,
+    () => httpJson(options.port, "/api/drawer", { method: "POST", body: payload }),
+    () => localStore(options).addToDrawer(payload),
+  );
+
+  return { result, human: formatDrawerAdded(result) };
+}
+
+async function runDrawerPull(options, args) {
+  const { id, slot } = parseDrawerPullArgs(args);
+  const payload = slot === undefined ? {} : { slot };
+  const pathname = id
+    ? `/api/drawer/${encodeURIComponent(id)}/pull`
+    : "/api/drawer/pull";
+
+  const result = await callWithFallback(
+    options,
+    () => httpJson(options.port, pathname, { method: "POST", body: payload }),
+    () => localStore(options).pullFromDrawer(id, payload),
+  );
+
+  return { result, human: formatDrawerPulled(result) };
+}
+
+async function runDrawerRemove(options, args) {
+  if (args.length !== 1) {
+    throw new CliError("drawer remove 需要一个暂存便签 id");
+  }
+  const id = args[0];
+
+  const result = await callWithFallback(
+    options,
+    () =>
+      httpJson(options.port, `/api/drawer/${encodeURIComponent(id)}`, {
+        method: "DELETE",
+      }),
+    () => localStore(options).removeDrawerItem(id),
+  );
+
+  return { result, human: formatDrawerRemoved(result) };
+}
+
+async function runDrawer(options, args) {
+  const subcommand = args[0] || "list";
+
+  switch (subcommand) {
+    case "list":
+      if (args.length > 1) throw new CliError("drawer list 不接受额外参数");
+      return runDrawerList(options);
+    case "add":
+      return runDrawerAdd(options, args.slice(1));
+    case "pull":
+      return runDrawerPull(options, args.slice(1));
+    case "remove":
+      return runDrawerRemove(options, args.slice(1));
+    default:
+      throw new CliError(`未知 drawer 子命令：${subcommand}`);
+  }
+}
+
 async function runPeek(options, args) {
   if (args.length !== 0) {
     throw new CliError("peek 不接受额外参数");
@@ -487,6 +752,10 @@ async function dispatch(options) {
       return runDone(options, args);
     case "remove":
       return runRemove(options, args);
+    case "park":
+      return runPark(options, args);
+    case "drawer":
+      return runDrawer(options, args);
     case "history":
       return runHistory(options, args);
     case "peek":
