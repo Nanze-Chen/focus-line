@@ -47,6 +47,9 @@
   const drawerBadge = document.getElementById("drawer-badge");
   const holdingDrawer = document.getElementById("holding-drawer");
   const drawerClose = document.getElementById("drawer-close");
+  const drawerLip = document.getElementById("drawer-lip");
+  const drawerBackdrop = document.getElementById("drawer-backdrop");
+  const drawerMeta = document.getElementById("drawer-meta");
   const drawerForm = document.getElementById("drawer-form");
   const drawerList = document.getElementById("drawer-list");
   const drawerEmpty = document.getElementById("drawer-empty");
@@ -83,7 +86,7 @@
       t: 0.23,
       restTilt: -2.2,
       color: "cream",
-      lane: "深度主线",
+      lane: "主线",
       laneHint: "放今天最需要心流的一件事",
     },
     {
@@ -91,7 +94,7 @@
       t: 0.5,
       restTilt: 0.6,
       color: "sage",
-      lane: "协作推进",
+      lane: "推进",
       laneHint: "放需要跟进或衔接的事",
     },
     {
@@ -99,7 +102,7 @@
       t: 0.77,
       restTilt: 2.1,
       color: "apricot",
-      lane: "流动轻事",
+      lane: "轻事",
       laneHint: "放 15 分钟能顺手清掉的小事",
     },
   ];
@@ -403,14 +406,14 @@
       return {
         tier: "deep",
         days,
-        label: "挂了 " + days + " 天 · 要拆小一步或先收进抽屉吗？",
+        label: "挂了 " + days + " 天 · 拆小一步或先入匣？",
       };
     }
     if (hours >= 48) {
       return {
         tier: "warm",
         days,
-        label: "挂了 " + days + " 天 · 要拆小一步或先收进抽屉吗？",
+        label: "挂了 " + days + " 天 · 拆小一步或先入匣？",
       };
     }
     return { tier: "fresh", days: 0, label: null };
@@ -469,7 +472,7 @@
       <header class="note-head">
         <span class="note-lane">
           <span class="slot-stamp">${pad(note.slot)}</span>
-          <span class="lane-tag">· ${slotLane(note.slot).lane}</span>
+          <span class="lane-tag">/ ${slotLane(note.slot).lane}</span>
         </span>
         <span class="source-pill"></span>
       </header>
@@ -477,10 +480,21 @@
       <p class="note-detail"></p>
       <time class="note-time"></time>
       <div class="note-actions">
-        <button class="note-action note-action--complete" type="button" data-action="complete" aria-label="完成这张便签">✓ 完成</button>
-        <button class="note-action note-action--edit" type="button" data-action="edit" aria-label="编辑这张便签">✎ 编辑</button>
-        <button class="note-action note-action--park" type="button" data-action="park" title="先收进暂存抽屉" aria-label="先收进暂存抽屉">↓ 暂存</button>
-        <button class="note-action note-action--remove" type="button" data-action="remove" aria-label="移除这张便签">×</button>
+        <button class="note-action note-action--complete" type="button" data-action="complete" aria-label="完成这张便签">
+          <svg viewBox="0 0 12 12" width="11" height="11" fill="none" aria-hidden="true" focusable="false"><path d="M2.4 6.3l2.4 2.4 4.8-5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <span>完成</span>
+        </button>
+        <button class="note-action note-action--edit" type="button" data-action="edit" aria-label="编辑这张便签">
+          <svg viewBox="0 0 12 12" width="11" height="11" fill="none" aria-hidden="true" focusable="false"><path d="M8.6 1.9a1.2 1.2 0 0 1 1.7 1.7L4.2 9.7l-2.3.6.6-2.3 6.1-6.1Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>
+          <span>编辑</span>
+        </button>
+        <button class="note-action note-action--park" type="button" data-action="park" title="先收进暂存纸匣" aria-label="先收进暂存纸匣">
+          <svg viewBox="0 0 12 12" width="11" height="11" fill="none" aria-hidden="true" focusable="false"><path d="M2.1 7.2h2.2l.7 1.2h2l.7-1.2h2.2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/><path d="M6 1.7v3.4M4.6 3.9L6 5.4l1.4-1.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <span>入匣</span>
+        </button>
+        <button class="note-action note-action--remove" type="button" data-action="remove" aria-label="移除这张便签">
+          <svg viewBox="0 0 10 10" width="10" height="10" fill="none" aria-hidden="true" focusable="false"><path d="M2.2 2.2l5.6 5.6M7.8 2.2L2.2 7.8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+        </button>
       </div>
     `;
 
@@ -508,7 +522,7 @@
     const ageInfo = getNoteAgeInfo(iso);
 
     if (stamp) stamp.textContent = pad(note.slot);
-    if (laneTag) laneTag.textContent = `· ${slotLane(note.slot).lane}`;
+    if (laneTag) laneTag.textContent = `/ ${slotLane(note.slot).lane}`;
     if (title) {
       title.textContent = note.title || "未命名专注便签";
       title.title = note.title || "";
@@ -543,7 +557,7 @@
     if (parkButton) {
       parkButton.setAttribute(
         "aria-label",
-        `将「${note.title || "这张便签"}」先收进暂存抽屉`,
+        `将「${note.title || "这张便签"}」先收进暂存纸匣`,
       );
     }
     if (removeButton) {
@@ -563,7 +577,7 @@
     ghost.innerHTML = `
       <span class="ghost-label">
         <span class="ghost-index">${pad(record.slot)} · 空位</span>
-        <span class="lane-tag">· ${slotLane(record.slot).lane}</span>
+        <span class="lane-tag">/ ${slotLane(record.slot).lane}</span>
       </span>
       <span class="ghost-hint">+ 夹上一张专注便签</span>
       <span class="ghost-whisper lane-hint">${slotLane(record.slot).laneHint}</span>
@@ -614,7 +628,7 @@
       <div class="composer-head">
         <span class="composer-lane">
           <span>${pad(slot)} · ${isEdit ? "编辑" : "手写"}</span>
-          <span class="lane-tag">· ${slotLane(slot).lane}</span>
+          <span class="lane-tag">/ ${slotLane(slot).lane}</span>
         </span>
         ${swatchMarkup}
         <button class="composer-close" type="button" data-composer-close aria-label="${isEdit ? "取消编辑" : "收起手写便签"}">×</button>
@@ -1203,7 +1217,7 @@
             ? raw.title
             : "未命名暂存事项",
         detail: typeof raw.detail === "string" ? raw.detail : "",
-        color: VALID_COLORS.has(raw.color) ? raw.color : "cream",
+        color: typeof raw.color === "string" ? raw.color : "",
         source: typeof raw.source === "string" ? raw.source : "manual",
         parkedAt: typeof raw.parkedAt === "string" ? raw.parkedAt : "",
         reason: typeof raw.reason === "string" ? raw.reason : "",
@@ -1215,17 +1229,17 @@
   function updateDrawerBadge() {
     const count = drawerModel.count;
     if (drawerBadge) {
-      drawerBadge.textContent = String(count);
+      drawerBadge.textContent = pad(count);
       drawerBadge.hidden = count === 0;
       drawerBadge.setAttribute(
         "aria-label",
-        count > 0 ? `暂存抽屉中有 ${count} 条待办` : "暂存抽屉是空的",
+        count > 0 ? `暂存纸匣中有 ${count} 条待办` : "暂存纸匣是空的",
       );
     }
     drawerTrigger?.classList.toggle("has-items", count > 0);
     drawerTrigger?.setAttribute(
       "title",
-      count > 0 ? `暂存抽屉 · ${count} 条待办` : "暂存抽屉",
+      count > 0 ? `暂存纸匣 · ${count} 条待办` : "暂存纸匣",
     );
   }
 
@@ -1233,23 +1247,26 @@
     const element = document.createElement("article");
     element.className = "drawer-item";
     element.dataset.drawerId = item.id;
+    element.dataset.color = VALID_COLORS.has(item.color)
+      ? item.color
+      : ["cream", "sage", "apricot"][index % 3];
     element.setAttribute("role", "listitem");
 
     const source = sourceMeta(item.source);
 
-    const head = document.createElement("div");
-    head.className = "drawer-item-head";
+    const number = document.createElement("span");
+    number.className = index === 0 ? "drawer-slip-num is-next" : "drawer-slip-num";
+    const numberValue = document.createElement("b");
+    numberValue.textContent = pad(index + 1);
+    number.appendChild(numberValue);
+    if (index === 0) {
+      const stamp = document.createElement("i");
+      stamp.textContent = "候补";
+      number.appendChild(stamp);
+    }
 
-    const indexEl = document.createElement("span");
-    indexEl.className = index === 0 ? "drawer-next-tag" : "drawer-index";
-    indexEl.textContent = index === 0 ? "#1 下一个补位" : `#${index + 1}`;
-    head.appendChild(indexEl);
-
-    const sourceEl = document.createElement("span");
-    sourceEl.className = "drawer-source";
-    sourceEl.dataset.source = source.key;
-    sourceEl.textContent = source.label;
-    head.appendChild(sourceEl);
+    const copy = document.createElement("div");
+    copy.className = "drawer-slip-copy";
 
     const title = document.createElement("p");
     title.className = "drawer-item-title";
@@ -1257,7 +1274,17 @@
 
     const detail = document.createElement("p");
     detail.className = "drawer-item-detail";
-    detail.textContent = item.detail;
+    detail.textContent = item.detail || item.reason || "";
+
+    copy.append(title, detail);
+
+    const slot = document.createElement("div");
+    slot.className = "drawer-slip-slot";
+
+    const sourceEl = document.createElement("span");
+    sourceEl.className = "drawer-source";
+    sourceEl.dataset.source = source.key;
+    sourceEl.textContent = source.label;
 
     const actions = document.createElement("div");
     actions.className = "drawer-item-actions";
@@ -1265,29 +1292,34 @@
     const pullButton = document.createElement("button");
     pullButton.type = "button";
     pullButton.className = "drawer-action drawer-action--pull";
-    pullButton.dataset.drawerPull = "";
-    pullButton.textContent = "↑ 挂上";
+    pullButton.dataset.drawerPull = item.id;
+    pullButton.innerHTML = `<svg viewBox="0 0 11 11" width="11" height="11" fill="none" aria-hidden="true" focusable="false"><path d="M3 8L8 3M4 3h4v4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg><span>挂上</span>`;
     pullButton.setAttribute("title", "挂到晾衣绳上");
     pullButton.setAttribute("aria-label", `挂上「${item.title}」`);
 
     const removeButton = document.createElement("button");
     removeButton.type = "button";
     removeButton.className = "drawer-action drawer-action--remove";
-    removeButton.dataset.drawerRemove = "";
-    removeButton.textContent = "×";
-    removeButton.setAttribute("title", "从抽屉移除");
-    removeButton.setAttribute("aria-label", `从暂存抽屉移除「${item.title}」`);
+    removeButton.dataset.drawerRemove = item.id;
+    removeButton.innerHTML = `<svg viewBox="0 0 11 11" width="11" height="11" fill="none" aria-hidden="true" focusable="false"><path d="M2.6 2.6l5.8 5.8M8.4 2.6L2.6 8.4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>`;
+    removeButton.setAttribute("title", "从纸匣移除");
+    removeButton.setAttribute("aria-label", `从暂存纸匣移除「${item.title}」`);
 
     actions.append(pullButton, removeButton);
-    element.append(head, title, detail, actions);
+    slot.append(sourceEl, actions);
+    element.append(number, copy, slot);
     return element;
   }
 
   function renderDrawer() {
     if (!drawerList) return;
     const items = drawerModel.items;
+    const count = drawerModel.count;
     drawerList.replaceChildren(...items.map(createDrawerItemElement));
     if (drawerEmpty) drawerEmpty.hidden = items.length > 0;
+    if (drawerMeta) {
+      drawerMeta.textContent = count > 0 ? `${pad(count)} 张候补` : "空匣";
+    }
   }
 
   function applyDrawer(next) {
@@ -1341,12 +1373,13 @@
 
   function applyDrawerOpenState(open) {
     isDrawerOpen = Boolean(open);
+    app?.classList.toggle("drawer-open", isDrawerOpen);
     holdingDrawer?.classList.toggle("is-open", isDrawerOpen);
     drawerTrigger?.classList.toggle("is-open", isDrawerOpen);
     drawerTrigger?.setAttribute("aria-expanded", isDrawerOpen ? "true" : "false");
     drawerTrigger?.setAttribute(
       "aria-label",
-      isDrawerOpen ? "收起暂存抽屉" : "拉下暂存抽屉",
+      isDrawerOpen ? "收起暂存纸匣" : "拉下暂存纸匣",
     );
     holdingDrawer?.setAttribute("aria-hidden", isDrawerOpen ? "false" : "true");
   }
@@ -2121,6 +2154,7 @@
 
   function interactiveTargetFor(target) {
     if (!(target instanceof Element)) return false;
+    if (isDrawerOpen && target.closest(".drawer-backdrop")) return true;
     return Boolean(
       target.closest(
         ".note, .ghost-slot, .composer, .top-handle, .composer-close, .composer-submit, .drawer-trigger, .holding-drawer, #rope-grip",
@@ -2362,6 +2396,14 @@
     });
 
     drawerClose?.addEventListener("click", () => {
+      closeDrawer();
+    });
+
+    drawerLip?.addEventListener("click", () => {
+      closeDrawer();
+    });
+
+    drawerBackdrop?.addEventListener("click", () => {
       closeDrawer();
     });
 

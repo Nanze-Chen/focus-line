@@ -105,85 +105,98 @@
           id="drawer-trigger"
           class="drawer-trigger"
           type="button"
-          aria-label="拉下暂存抽屉"
+          aria-label="拉下暂存纸匣"
           aria-expanded="false"
           aria-controls="holding-drawer"
-          title="暂存抽屉"
+          title="暂存纸匣"
         >
-          <svg
-            class="drawer-trigger-icon"
-            viewBox="0 0 18 18"
-            fill="none"
-            aria-hidden="true"
-            focusable="false"
-            xmlns="http://www.w3.org/2000/svg"
-          >
-            <path
-              d="M3 3.1h12"
-              stroke="currentColor"
-              stroke-width="1.15"
-              stroke-linecap="round"
-            />
-            <path
-              d="M4.05 3.4v7.15c0 .8.65 1.45 1.45 1.45h7c.8 0 1.45-.65 1.45-1.45V3.4"
-              stroke="currentColor"
-              stroke-width="1.15"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-            />
-            <path
-              d="M7.15 6.55h3.7"
-              stroke="currentColor"
-              stroke-width="1.15"
-              stroke-linecap="round"
-            />
-          </svg>
-          <span class="drawer-trigger-label">暂存</span>
-          <span id="drawer-badge" class="drawer-badge" aria-label="抽屉中有 0 条" hidden>0</span>
+          <span class="drawer-trigger-grommet" aria-hidden="true"></span>
+          <span class="drawer-trigger-label">纸匣</span>
+          <span id="drawer-badge" class="drawer-badge" aria-label="纸匣中有 0 条" hidden>00</span>
         </button>
+
+        <div id="drawer-backdrop" class="drawer-backdrop" aria-hidden="true"></div>
 
         <aside
           id="holding-drawer"
           class="holding-drawer"
-          aria-label="暂存抽屉"
+          aria-label="暂存纸匣"
           aria-hidden="true"
         >
-          <header class="drawer-head">
-            <div class="drawer-heading">
-              <span class="drawer-title">暂存抽屉</span>
-              <span class="drawer-subtitle">勾掉便签时自动取 #1 补位</span>
+          <div class="drawer-well">
+            <header class="drawer-head">
+              <div class="drawer-heading">
+                <div class="drawer-title-row">
+                  <span class="drawer-title">暂存纸匣</span>
+                  <span id="drawer-meta" class="drawer-meta">00 · 空匣</span>
+                </div>
+                <span class="drawer-subtitle">勾掉晾衣绳上的便签时，首张纸笺会自动挂上补位</span>
+              </div>
+              <button
+                id="drawer-close"
+                class="drawer-close"
+                type="button"
+                aria-label="推回纸匣"
+                title="推回纸匣 (Esc)"
+              >
+                <svg viewBox="0 0 14 14" width="13" height="13" fill="none" aria-hidden="true">
+                  <path
+                    d="M3.5 8.5L7 5l3.5 3.5"
+                    stroke="currentColor"
+                    stroke-width="1.4"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                  />
+                </svg>
+              </button>
+            </header>
+
+            <form id="drawer-form" class="drawer-form" autocomplete="off">
+              <svg
+                class="drawer-pen-icon"
+                viewBox="0 0 16 16"
+                width="14"
+                height="14"
+                fill="none"
+                aria-hidden="true"
+              >
+                <path
+                  d="M11.8 2.2a1.5 1.5 0 0 1 2.1 2.1L5.6 12.6l-3 .8.8-3 8.4-8.2Z"
+                  stroke="currentColor"
+                  stroke-width="1.25"
+                  stroke-linejoin="round"
+                />
+              </svg>
+              <input
+                class="drawer-input"
+                name="title"
+                type="text"
+                maxlength="80"
+                autocomplete="off"
+                spellcheck="false"
+                placeholder="记下一件稍后再做的事，回车收入木匣…"
+                aria-label="往暂存纸匣添加待办"
+              />
+              <button class="drawer-submit" type="submit" aria-label="收入纸匣" title="收入纸匣">
+                收入 ↵
+              </button>
+            </form>
+
+            <div id="drawer-list" class="drawer-list" role="list"></div>
+            <div id="drawer-empty" class="drawer-empty">
+              <span class="drawer-empty-mark" aria-hidden="true"></span>
+              <p class="drawer-empty-text">木匣空着 · 眼下只专心绳上的事就好</p>
             </div>
-            <button
-              id="drawer-close"
-              class="drawer-close"
-              type="button"
-              aria-label="收起暂存抽屉"
-              title="收起暂存抽屉"
-            >
-              ×
-            </button>
-          </header>
-
-          <form id="drawer-form" class="drawer-form">
-            <input
-              class="drawer-input"
-              name="title"
-              type="text"
-              maxlength="80"
-              autocomplete="off"
-              spellcheck="false"
-              placeholder="往抽屉暂存一条待办，Enter 放入…"
-              required
-            />
-            <button class="drawer-submit" type="submit" aria-label="放入暂存抽屉">
-              +
-            </button>
-          </form>
-
-          <div id="drawer-list" class="drawer-list" role="list"></div>
-          <p id="drawer-empty" class="drawer-empty">
-            抽屉空着 · 眼下只专心眼前这几件事就好
-          </p>
+          </div>
+          <button
+            id="drawer-lip"
+            class="drawer-lip"
+            type="button"
+            aria-label="推回暂存纸匣"
+            title="点击推回纸匣"
+          >
+            <span class="drawer-brass-bar" aria-hidden="true"></span>
+          </button>
         </aside>
 
         <div
