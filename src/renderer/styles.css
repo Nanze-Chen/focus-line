@@ -3406,8 +3406,8 @@ body.overlay-mode .inspector {
    ========================================================================== */
 
 .holding-drawer--case {
-  width: min(1088px, calc(100% - 84px));
-  max-height: 412px;
+  width: min(1136px, calc(100% - 88px));
+  max-height: 522px;
   padding: 0 7px 0;
   background: linear-gradient(180deg, #684B31 0%, #755538 100%);
 }
@@ -3499,7 +3499,7 @@ body.overlay-mode .inspector {
 
 .deck-bays {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr)) 0.86fr;
+  grid-template-columns: repeat(4, minmax(0, 1fr)) 0.85fr;
   gap: 6px;
   min-height: 0;
   padding: 2px 0 4px;
@@ -3509,8 +3509,8 @@ body.overlay-mode .inspector {
   display: flex;
   flex-direction: column;
   min-width: 0;
-  height: 326px;
-  padding: 9px 10px 10px;
+  height: 432px;
+  padding: 9px 9px 9px;
   overflow: hidden;
   border-radius: 3px;
   background: linear-gradient(180deg, #E6DDC8 0%, #EFE8D9 22%, #ECE4D4 100%);
@@ -3627,13 +3627,13 @@ body.overlay-mode .inspector {
   font-size: 9.5px;
   line-height: 1.3;
   cursor: pointer;
-  opacity: 0;
+  opacity: 0.48;
   transition: all 160ms ease;
 }
 
 .deck-bay:hover .bay-archive-btn,
 .deck-bay:focus-within .bay-archive-btn {
-  opacity: 0.85;
+  opacity: 0.88;
 }
 
 .bay-archive-btn:hover {
@@ -3941,7 +3941,8 @@ body.overlay-mode .inspector {
   flex-direction: column;
   gap: 5px;
   min-height: 0;
-  padding-right: 2px;
+  padding: 2px 3px;
+  overflow-x: hidden;
   overflow-y: auto;
   overscroll-behavior: contain;
   scrollbar-width: thin;
@@ -3958,12 +3959,11 @@ body.overlay-mode .inspector {
 }
 
 .bay-fanned-item {
-  display: grid;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
   flex: 0 0 auto;
-  grid-template-columns: 18px 1fr auto;
-  align-items: center;
-  gap: 5px;
-  padding: 5px 6px 5px 5px;
+  padding: 6px 7px 5px;
   border: 1px solid rgba(154, 128, 94, 0.24);
   border-left: 2.5px solid #D5B588;
   border-radius: 2px;
@@ -3980,7 +3980,23 @@ body.overlay-mode .inspector {
   background: #FDF3EB;
 }
 
+.bay-fanned-top {
+  display: flex;
+  align-items: flex-start;
+  gap: 5px;
+  min-width: 0;
+}
+
+.bay-fanned-foot {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
 .bay-fanned-index {
+  margin-top: 2px;
+  flex: 0 0 auto;
   color: #9C8A70;
   font-family: var(--mono-font);
   font-size: 8px;
@@ -3990,6 +4006,7 @@ body.overlay-mode .inspector {
 }
 
 .bay-fanned-copy {
+  flex: 1;
   min-width: 0;
 }
 
@@ -4023,6 +4040,7 @@ body.overlay-mode .inspector {
   display: flex;
   align-items: center;
   gap: 3px;
+  margin-left: auto;
 }
 
 .bay-fanned-action {
@@ -4213,10 +4231,14 @@ body.overlay-mode .inspector {
   display: flex;
   flex: 1;
   flex-direction: column;
-  gap: 6px;
+  justify-content: flex-start;
+  gap: 8px;
   min-width: 0;
   min-height: 0;
-  padding: 3px 1px;
+  padding: 11px 10px;
+  border: 1px dashed rgba(122, 96, 66, 0.34);
+  border-radius: 3px;
+  background: rgba(255, 251, 243, 0.38);
 }
 
 .bay-create-heading {
@@ -4268,7 +4290,7 @@ body.overlay-mode .inspector {
   display: flex;
   align-items: center;
   gap: 5px;
-  margin-top: auto;
+  margin-top: 6px;
 }
 
 .bay-create-submit {
@@ -4333,6 +4355,1003 @@ body.overlay-mode .inspector {
 
 .reminder-pill--above-case {
   z-index: 30;
+}
+
+/* ==========================================================================
+   Pass 2 · Sub-Branch Card Pockets & Hover-Resonance Tokens
+   Stitched kraft-linen pocket sleeves + paired Kintsugi tally seals.
+   ========================================================================== */
+
+.bay-head {
+  flex: 0 0 auto;
+}
+
+.bay-add-pocket-btn {
+  flex: 0 0 auto;
+  height: 18px;
+  padding: 0 6px;
+  border: 1px solid rgba(146, 112, 72, 0.34);
+  border-radius: 999px;
+  background: rgba(255, 251, 242, 0.68);
+  color: #63482A;
+  font-family: var(--humanist-font);
+  font-size: 9px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    border-color 160ms ease,
+    background-color 160ms ease,
+    color 160ms ease;
+}
+
+.bay-add-pocket-btn:hover {
+  border-color: rgba(146, 112, 72, 0.6);
+  background: rgba(255, 253, 246, 0.94);
+  color: #4F3A20;
+}
+
+.bay-add-pocket-btn:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
+/* Inline add-pocket form -------------------------------------------------- */
+
+.pocket-create-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  margin: 5px 0 6px;
+  padding: 4px 6px;
+  border: 1px dashed rgba(138, 106, 68, 0.46);
+  border-radius: 3px;
+  background: rgba(255, 251, 242, 0.74);
+}
+
+.pocket-create-input {
+  flex: 1;
+  min-width: 0;
+  height: 19px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: #33291E;
+  font-family: var(--studio-font);
+  font-size: 10.5px;
+  line-height: 19px;
+  outline: none;
+  user-select: text;
+}
+
+.pocket-create-input::placeholder {
+  color: rgba(126, 102, 74, 0.55);
+}
+
+.pocket-create-submit,
+.pocket-create-cancel {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 1px solid rgba(138, 106, 68, 0.28);
+  border-radius: 3px;
+  background: rgba(255, 252, 245, 0.82);
+  color: #6A5237;
+  font-family: var(--mono-font);
+  font-size: 10px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.pocket-create-submit:hover {
+  border-color: rgba(122, 92, 58, 0.48);
+  background: #FFFDF7;
+}
+
+.pocket-create-cancel {
+  border-color: transparent;
+  background: transparent;
+  color: #8A7963;
+}
+
+.pocket-create-cancel:hover {
+  border-color: rgba(150, 132, 107, 0.26);
+  background: rgba(255, 252, 244, 0.6);
+}
+
+.pocket-create-error {
+  flex: 1 0 100%;
+  margin: 0;
+  color: #A9553F;
+  font-family: var(--humanist-font);
+  font-size: 9px;
+  line-height: 1.4;
+}
+
+.pocket-create-error:empty {
+  display: none;
+}
+
+/* Pockets rail ------------------------------------------------------------ */
+
+.bay-pockets-rail {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 5px;
+  min-height: 0;
+  margin: 3px -2px 0;
+  padding: 2px 3px 2px 2px;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(146, 116, 80, 0.32) transparent;
+}
+
+.bay-pockets-rail::-webkit-scrollbar {
+  width: 4px;
+}
+
+.bay-pockets-rail::-webkit-scrollbar-thumb {
+  border-radius: 999px;
+  background: rgba(146, 116, 80, 0.3);
+}
+
+/* Stitched kraft-linen card pocket ---------------------------------------- */
+
+.card-pocket {
+  position: relative;
+  display: flex;
+  flex: 0 0 auto;
+  flex-direction: column;
+  gap: 4px;
+  padding: 5px 7px 5px;
+  border: 1px solid rgba(138, 108, 74, 0.3);
+  border-radius: 3.5px;
+  background: linear-gradient(180deg, rgba(221, 209, 188, 0.56) 0%, rgba(232, 222, 204, 0.86) 100%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 252, 245, 0.7),
+    0 2px 5px -3px rgba(38, 24, 10, 0.16);
+  transition:
+    border-color 180ms ease,
+    box-shadow 180ms ease;
+}
+
+.card-pocket--unassigned {
+  border-style: dashed;
+  background: rgba(232, 223, 207, 0.48);
+}
+
+.pocket-head {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 17px;
+}
+
+.pocket-stud {
+  flex: 0 0 auto;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: radial-gradient(circle at 35% 30%, #F5DDA9 0%, #A98046 80%);
+  box-shadow: 0 1px 1px rgba(40, 24, 8, 0.25);
+}
+
+.pocket-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: #3D2E1E;
+  font-family: var(--studio-font);
+  font-size: 10.5px;
+  font-weight: 650;
+  line-height: 1.2;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pocket-on-rope,
+.pocket-depth-btn,
+.pocket-icon-btn {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 17px;
+  padding: 0 5px;
+  border: 1px solid rgba(140, 110, 76, 0.3);
+  border-radius: 3px;
+  background: rgba(255, 251, 242, 0.62);
+  color: #6E5A40;
+  font-family: var(--mono-font);
+  font-size: 8.5px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    border-color 160ms ease,
+    background-color 160ms ease,
+    color 160ms ease;
+}
+
+.pocket-on-rope {
+  cursor: default;
+  color: #6E4E2C;
+  background: rgba(168, 123, 73, 0.16);
+}
+
+.pocket-depth-btn:hover,
+.pocket-icon-btn:hover {
+  border-color: rgba(150, 112, 66, 0.5);
+  background: rgba(255, 253, 246, 0.92);
+  color: #4E3A20;
+}
+
+.pocket-icon-btn {
+  width: 17px;
+  padding: 0;
+  font-size: 11px;
+}
+
+.pocket-remove-btn {
+  width: 16px;
+  opacity: 0;
+  border-color: transparent;
+  background: transparent;
+  color: #8C7961;
+  transition:
+    opacity 150ms ease,
+    color 150ms ease,
+    background-color 150ms ease,
+    border-color 150ms ease;
+}
+
+.card-pocket:hover .pocket-remove-btn,
+.card-pocket:focus-within .pocket-remove-btn {
+  opacity: 0.78;
+}
+
+.pocket-remove-btn:hover {
+  opacity: 1 !important;
+  border-color: rgba(184, 92, 71, 0.32);
+  background: rgba(247, 231, 224, 0.85);
+  color: #A75B49;
+}
+
+/* Leading-edge washi top card --------------------------------------------- */
+
+.pocket-top-card {
+  position: relative;
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 6px 8px 5px;
+  border: 1px solid rgba(154, 128, 94, 0.3);
+  border-left: 2.5px solid #D5B588;
+  border-radius: 2.5px 2.5px 1.5px 1.5px;
+  background: #FCF8EF;
+  box-shadow: 0 4px 10px -6px rgba(38, 24, 10, 0.22);
+  transition:
+    opacity 200ms ease,
+    border-color 180ms ease,
+    box-shadow 180ms ease;
+}
+
+.pocket-top-card[data-color="cream"] {
+  border-left-color: #D5B588;
+  background: #FCF8EF;
+}
+
+.pocket-top-card[data-color="sage"] {
+  border-left-color: #85A178;
+  background: #F2F6ED;
+}
+
+.pocket-top-card[data-color="apricot"] {
+  border-left-color: #D49A78;
+  background: #FDF3EB;
+}
+
+.pocket-card-topline {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.pocket-card-index {
+  flex: 0 0 auto;
+  color: #8F7E68;
+  font-family: var(--mono-font);
+  font-size: 8px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  line-height: 1;
+}
+
+.pocket-card-source {
+  flex: 0 0 auto;
+  color: #9A8A74;
+  font-family: var(--mono-font);
+  font-size: 8px;
+  font-weight: 500;
+  letter-spacing: 0.08em;
+  line-height: 1;
+  white-space: nowrap;
+  transition: opacity 140ms ease;
+}
+
+.pocket-top-card:hover .pocket-card-source,
+.pocket-top-card:focus-within .pocket-card-source,
+.pocket-top-card.is-tray-open .pocket-card-source {
+  display: none;
+}
+
+.pocket-card-title {
+  display: -webkit-box;
+  margin: 0;
+  overflow: hidden;
+  color: #2F271F;
+  font-family: var(--studio-font);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.38;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.pocket-card-detail {
+  display: -webkit-box;
+  margin: 0;
+  overflow: hidden;
+  color: #7B6D5C;
+  font-family: var(--studio-font);
+  font-size: 9px;
+  line-height: 1.32;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 1;
+}
+
+.pocket-card-bar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 18px;
+  margin-top: 2px;
+  min-width: 0;
+}
+
+.pocket-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  margin-left: auto;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 150ms ease;
+}
+
+.pocket-top-card:hover .pocket-card-actions,
+.pocket-top-card:focus-within .pocket-card-actions,
+.pocket-top-card.is-tray-open .pocket-card-actions {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.pocket-card-action,
+.pocket-card-remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 18px;
+  padding: 0 5px;
+  border: 1px solid rgba(122, 94, 62, 0.22);
+  border-radius: 2.5px;
+  background: rgba(255, 252, 245, 0.7);
+  color: #6B5840;
+  font-family: var(--humanist-font);
+  font-size: 8.5px;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    color 150ms ease,
+    border-color 150ms ease,
+    background-color 150ms ease;
+}
+
+.pocket-card-action:hover {
+  border-color: rgba(75, 120, 87, 0.36);
+  background: rgba(224, 235, 218, 0.76);
+  color: #4B7857;
+}
+
+.pocket-card-action--stamp,
+.pocket-card-action--pocket {
+  padding: 0 4px;
+}
+
+.pocket-card-remove {
+  width: 18px;
+  margin-left: auto;
+  padding: 0;
+}
+
+.pocket-card-remove:hover {
+  border-color: rgba(184, 92, 71, 0.3);
+  background: rgba(247, 231, 224, 0.82);
+  color: #A75B49;
+}
+
+/* Kraft pocket lip cuff --------------------------------------------------- */
+
+.pocket-lip-cuff {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin: -1px 2px 0;
+  padding: 2px 7px 2px;
+  border: 1px solid rgba(142, 114, 80, 0.28);
+  border-top: 1px dashed rgba(132, 102, 68, 0.38);
+  border-radius: 0 0 2.5px 2.5px;
+  background: linear-gradient(180deg, #E3D7C2 0%, #DACAAD 100%);
+  font-family: var(--mono-font);
+  text-align: left;
+}
+
+button.pocket-lip-cuff {
+  cursor: pointer;
+}
+
+button.pocket-lip-cuff:hover {
+  border-color: rgba(150, 112, 66, 0.46);
+  background: linear-gradient(180deg, #E9DECB 0%, #DFCFB4 100%);
+}
+
+.pocket-lip-cuff--slim {
+  height: 5px;
+  padding: 0;
+}
+
+.pocket-lip-cuff--slim::before {
+  content: "";
+  width: 18px;
+  height: 3px;
+  margin: 0 auto;
+  border-radius: 0 0 9px 9px;
+  background: rgba(252, 248, 239, 0.72);
+}
+
+.pocket-lip-tag {
+  flex: 0 0 auto;
+  color: #8A765C;
+  font-size: 8px;
+  letter-spacing: 0.04em;
+  line-height: 1;
+}
+
+.pocket-lip-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: #635443;
+  font-size: 9.5px;
+  line-height: 1.2;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pocket-lip-depth {
+  flex: 0 0 auto;
+  color: #7E694E;
+  font-size: 8.5px;
+  font-weight: 600;
+  line-height: 1;
+}
+
+/* Quiet add controls ------------------------------------------------------ */
+
+.pocket-rail-add {
+  flex: 0 0 auto;
+  height: 25px;
+  border: 1px dashed rgba(132, 104, 72, 0.34);
+  border-radius: 3px;
+  background: rgba(255, 251, 243, 0.28);
+  color: #745B3E;
+  font-family: var(--humanist-font);
+  font-size: 9.5px;
+  line-height: 1;
+  cursor: pointer;
+  transition:
+    border-color 160ms ease,
+    background-color 160ms ease,
+    color 160ms ease;
+}
+
+.pocket-rail-add:hover {
+  border-color: rgba(132, 104, 72, 0.56);
+  background: rgba(255, 252, 246, 0.64);
+  color: #5B442B;
+}
+
+.pocket-step-add {
+  flex: 0 0 auto;
+  height: 20px;
+  border: 1px dashed rgba(132, 104, 72, 0.24);
+  border-radius: 2.5px;
+  background: transparent;
+  color: #826A4C;
+  font-family: var(--humanist-font);
+  font-size: 8.5px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.pocket-step-add:hover {
+  border-color: rgba(132, 104, 72, 0.46);
+  background: rgba(255, 252, 246, 0.5);
+}
+
+.pocket-empty-hint {
+  margin: 0;
+  color: #8B7A64;
+  font-family: var(--studio-font);
+  font-size: 9px;
+  line-height: 1.4;
+}
+
+.bay-form--pocket {
+  margin: 2px 0 0;
+  padding-bottom: 2px;
+  border-bottom-color: rgba(126, 102, 74, 0.26);
+}
+
+.pocket-fanned-list {
+  max-height: 232px;
+}
+
+/* Resonance seal ---------------------------------------------------------- */
+
+.resonance-seal {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 3px;
+  font-family: var(--mono-font);
+  font-size: 8.5px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    transform 160ms ease,
+    box-shadow 180ms ease;
+}
+
+.resonance-seal[data-role="feeds"] {
+  border: 1px solid rgba(182, 92, 62, 0.46);
+  background: linear-gradient(135deg, #FDF1E7 0%, #F5DFCE 100%);
+  color: #9E472D;
+}
+
+.resonance-seal[data-role="awaits"][data-status="waiting"] {
+  border: 1px dashed rgba(132, 112, 86, 0.5);
+  background: rgba(246, 240, 229, 0.78);
+  color: #7D6B55;
+}
+
+.resonance-seal[data-role="awaits"][data-status="unlocked"] {
+  border: 1px solid rgba(196, 138, 44, 0.68);
+  background: linear-gradient(135deg, #FFF9E6 0%, #F6E2AE 100%);
+  color: #7A5010;
+  box-shadow: 0 0 8px rgba(214, 158, 58, 0.28);
+}
+
+.resonance-seal:hover {
+  transform: translateY(-0.5px);
+  box-shadow:
+    0 0 0 1px rgba(212, 148, 54, 0.36),
+    0 2px 8px -2px rgba(188, 122, 32, 0.3);
+}
+
+.note-resonance-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin-top: 5px;
+}
+
+.note-resonance-row[hidden] {
+  display: none !important;
+}
+
+/* Stamp tray & pocket move tray ------------------------------------------ */
+
+.stamp-tray,
+.pocket-move-tray {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-top: 6px;
+  padding: 6px;
+  border-top: 1px dashed rgba(142, 114, 80, 0.32);
+  border-radius: 2.5px;
+  background: rgba(244, 237, 224, 0.68);
+}
+
+.stamp-tray-label {
+  color: #8A765C;
+  font-family: var(--mono-font);
+  font-size: 8px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  line-height: 1;
+}
+
+.stamp-tray-roles,
+.stamp-tray-tokens,
+.pocket-move-options {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.stamp-role-chip,
+.stamp-token,
+.pocket-move-option {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 18px;
+  padding: 0 6px;
+  border: 1px solid rgba(146, 116, 80, 0.3);
+  border-radius: 3px;
+  background: rgba(255, 252, 245, 0.74);
+  color: #6F5A40;
+  font-family: var(--humanist-font);
+  font-size: 8.5px;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    border-color 150ms ease,
+    background-color 150ms ease,
+    color 150ms ease;
+}
+
+.stamp-role-chip:hover,
+.stamp-token:hover,
+.pocket-move-option:hover {
+  border-color: rgba(170, 122, 62, 0.52);
+  background: rgba(255, 250, 239, 0.96);
+  color: #57401F;
+}
+
+.stamp-role-chip.is-active {
+  border-color: rgba(182, 92, 62, 0.5);
+  background: linear-gradient(135deg, #FDF1E7 0%, #F5DFCE 100%);
+  color: #9E472D;
+  font-weight: 600;
+}
+
+.stamp-role-chip[data-stamp-role="awaits"].is-active {
+  border-style: dashed;
+  border-color: rgba(132, 112, 86, 0.56);
+  background: rgba(246, 240, 229, 0.9);
+  color: #6F5E48;
+}
+
+.stamp-token {
+  width: 22px;
+  padding: 0;
+  font-family: var(--studio-font);
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.stamp-token .stamp-used-dot {
+  position: absolute;
+  top: 1.5px;
+  right: 1.5px;
+  width: 3px;
+  height: 3px;
+  border-radius: 50%;
+  background: #C88A2E;
+  box-shadow: 0 0 3px rgba(200, 138, 46, 0.7);
+}
+
+.stamp-token.is-active {
+  border-color: rgba(182, 92, 62, 0.48);
+  background: linear-gradient(135deg, #FDF1E7 0%, #F5DFCE 100%);
+  color: #9E472D;
+}
+
+.stamp-tray-custom {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.stamp-tray-input {
+  flex: 1;
+  min-width: 0;
+  height: 18px;
+  padding: 0 5px;
+  border: 1px solid rgba(146, 116, 80, 0.28);
+  border-radius: 3px;
+  background: rgba(255, 253, 246, 0.84);
+  color: #3E3225;
+  font-family: var(--studio-font);
+  font-size: 9px;
+  line-height: 1;
+  outline: none;
+  user-select: text;
+}
+
+.stamp-tray-input::placeholder {
+  color: rgba(126, 102, 74, 0.5);
+}
+
+.stamp-tray-apply,
+.stamp-tray-clear {
+  flex: 0 0 auto;
+  height: 18px;
+  padding: 0 6px;
+  border: 1px solid rgba(146, 116, 80, 0.3);
+  border-radius: 3px;
+  background: rgba(255, 252, 245, 0.8);
+  color: #6F5A40;
+  font-family: var(--humanist-font);
+  font-size: 8.5px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.stamp-tray-apply:hover {
+  border-color: rgba(196, 138, 44, 0.56);
+  background: #FFF9E6;
+  color: #7A5010;
+}
+
+.stamp-tray-clear {
+  align-self: flex-start;
+  border-color: transparent;
+  background: transparent;
+  color: #97846C;
+}
+
+.stamp-tray-clear:hover {
+  border-color: rgba(184, 92, 71, 0.26);
+  background: rgba(247, 231, 224, 0.6);
+  color: #A75B49;
+}
+
+.pocket-move-option {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pocket-move-option.is-active {
+  border-color: rgba(196, 138, 44, 0.5);
+  background: rgba(255, 244, 216, 0.86);
+  color: #7A5010;
+  font-weight: 600;
+}
+
+.pocket-move-option[data-move-pocket=""] {
+  font-family: var(--mono-font);
+  font-size: 8px;
+}
+
+/* Spatial hover resonance (zero lines) ----------------------------------- */
+
+#app.is-resonating-stage #deck-bays .deck-top-card:not(.is-resonating),
+#app.is-resonating-stage #deck-bays .pocket-top-card:not(.is-resonating),
+#app.is-resonating-stage #deck-bays .bay-fanned-item:not(.is-resonating) {
+  opacity: 0.74;
+}
+
+.deck-top-card,
+.pocket-top-card,
+.bay-fanned-item {
+  transition:
+    opacity 210ms ease,
+    border-color 180ms ease,
+    box-shadow 180ms ease;
+}
+
+.is-resonating {
+  opacity: 1 !important;
+  border-color: rgba(204, 140, 48, 0.88) !important;
+  box-shadow:
+    0 0 0 1.5px rgba(212, 148, 54, 0.82),
+    0 6px 16px -4px rgba(188, 122, 32, 0.36),
+    0 0 20px -2px rgba(238, 186, 96, 0.48) !important;
+}
+
+.bay-on-rope,
+.pocket-on-rope {
+  transition:
+    border-color 160ms ease,
+    background-color 160ms ease,
+    box-shadow 180ms ease,
+    color 160ms ease;
+}
+
+.has-hidden-resonance {
+  border-color: rgba(204, 140, 48, 0.78) !important;
+  background: rgba(255, 244, 216, 0.92) !important;
+  color: #7A5010 !important;
+  box-shadow: 0 0 12px rgba(224, 166, 68, 0.42) !important;
+}
+
+/* Composer pocket + resonance strips ------------------------------------- */
+
+.composer-pockets {
+  display: none;
+  margin-top: 5px;
+}
+
+.composer-pockets.is-visible {
+  display: block;
+}
+
+.composer-pocket-chips,
+.composer-resonance {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  overflow-x: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(146, 116, 80, 0.3) transparent;
+}
+
+.composer-pocket-chips::-webkit-scrollbar,
+.composer-resonance::-webkit-scrollbar {
+  height: 3px;
+}
+
+.composer-pocket-chips::-webkit-scrollbar-thumb,
+.composer-resonance::-webkit-scrollbar-thumb {
+  border-radius: 999px;
+  background: rgba(146, 116, 80, 0.26);
+}
+
+.composer-pocket-chip,
+.composer-resonance-chip {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 17px;
+  padding: 0 5px;
+  border: 1px solid rgba(146, 116, 80, 0.24);
+  border-radius: 999px;
+  background: rgba(255, 252, 245, 0.6);
+  color: #7A6750;
+  font-family: var(--humanist-font);
+  font-size: 8.5px;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.composer-pocket-chip:hover,
+.composer-resonance-chip:hover {
+  border-color: rgba(146, 112, 72, 0.5);
+  background: rgba(255, 253, 246, 0.92);
+  color: #5B442B;
+}
+
+.composer-pocket-chip.is-active,
+.composer-resonance-chip.is-active {
+  border-color: rgba(182, 92, 62, 0.44);
+  background: linear-gradient(135deg, #FDF1E7 0%, #F5DFCE 100%);
+  color: #9E472D;
+  font-weight: 600;
+}
+
+.composer-resonance {
+  margin-top: 6px;
+  padding: 5px 6px;
+  border-top: 1px dashed rgba(142, 114, 80, 0.28);
+  border-radius: 2.5px;
+  background: rgba(244, 237, 224, 0.56);
+}
+
+.composer-resonance-label {
+  flex: 0 0 auto;
+  color: #8A765C;
+  font-family: var(--mono-font);
+  font-size: 8px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  line-height: 1;
+}
+
+.composer-resonance-sep {
+  flex: 0 0 auto;
+  width: 1px;
+  height: 12px;
+  background: rgba(142, 114, 80, 0.28);
+}
+
+.composer-resonance-input {
+  flex: 0 0 auto;
+  width: 54px;
+  height: 17px;
+  padding: 0 4px;
+  border: 1px solid rgba(146, 116, 80, 0.26);
+  border-radius: 999px;
+  background: rgba(255, 253, 246, 0.82);
+  color: #3E3225;
+  font-family: var(--studio-font);
+  font-size: 8.5px;
+  line-height: 1;
+  outline: none;
+  user-select: text;
+}
+
+.composer-resonance-input::placeholder {
+  color: rgba(126, 102, 74, 0.48);
+}
+
+/* Gold-leaf completion reminder ------------------------------------------ */
+
+.reminder-pill--gold {
+  border-color: rgba(196, 138, 44, 0.52) !important;
+  background: linear-gradient(168deg, #FFF9E6 0%, #F6E2AE 100%) !important;
+  box-shadow:
+    0 0 0 1px rgba(196, 138, 44, 0.24),
+    0 12px 26px -14px rgba(122, 80, 16, 0.5) !important;
+}
+
+.reminder-pill--gold .reminder-accent {
+  background: linear-gradient(180deg, #E8C06A 0%, #B9862C 100%) !important;
+  box-shadow: 0 0 10px rgba(214, 158, 58, 0.6) !important;
+}
+
+.reminder-pill--gold .reminder-main {
+  color: #7A5010 !important;
+}
+
+.reminder-pill--gold .reminder-sub {
+  color: #8A6A34 !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .card-pocket,
+  .pocket-top-card,
+  .pocket-lip-cuff,
+  .resonance-seal,
+  .bay-add-pocket-btn,
+  .pocket-rail-add,
+  .deck-top-card,
+  .bay-fanned-item {
+    transition-duration: 80ms !important;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {

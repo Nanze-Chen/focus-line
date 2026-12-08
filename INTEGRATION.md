@@ -536,6 +536,9 @@ node .\bin\focus-line.mjs daily remove daily_1a2b3c4d
 | `GET` | `/api/projects` | 列出活跃主线隔板；`?includeArchived=1` 时含归档项。每条带 `drawerCount`、`activeNoteCount`、`activeSlots`、`needsNextStep`；整体带 `activeCount`、`maxProjectBays`、`remainingBays`、`isBaysFull`、`canAddProject` |
 | `POST` | `/api/projects` | 新建隔板 `{ title, color? }`；同名活跃主线幂等复用。已有 4 条 active 时新建第 5 条返回 `409 PROJECT_BAYS_FULL` |
 | `POST` | `/api/projects/slice` | Agent 陪拆：创建/复用主线并放入 1–12 个微步骤 `{ projectTitle, steps, color?, hangFirst?, source? }`；需要新建第 5 条 active 主线时返回 `409 PROJECT_BAYS_FULL` |
+| `POST` | `/api/projects/:id/pockets` | 在一条主线内新增并行牌袋 `{ title }`；同名（不区分大小写）幂等复用，每条主线最多 12 个，超出返回 `409 PROJECT_POCKETS_FULL` |
+| `PATCH` | `/api/projects/:id/pockets/:pocketId` | 重命名并行牌袋 `{ title }`；同项目内不允许重名 |
+| `DELETE` | `/api/projects/:id/pockets/:pocketId` | 删除牌袋；原属于它的便签/纸匣条目保留在主线里并解除 `pocketId` 归属 |
 | `PATCH` | `/api/projects/:id` | 更新 `{ title?, color?, status? }`；改色会同步该主线的便签与纸匣条目 |
 | `POST` | `/api/projects/:id/archive` | 结项归档；从主线木匣格位与空匣续弦提醒中移除，保留来源，并释放一个 WIP 格位 |
 | `DELETE` | `/api/projects/:id` | 删除隔板，引用它的便签/纸匣条目回归为「散笺」 |
@@ -554,6 +557,19 @@ node .\bin\focus-line.mjs daily remove daily_1a2b3c4d
       "status": "active",
       "createdAt": "2025-01-01T09:00:00.000Z",
       "archivedAt": null,
+      "pockets": [
+        {
+          "id": "pock_1a2b3c4d",
+          "title": "改简历·找公司",
+          "createdAt": "2025-01-01T09:00:00.000Z",
+          "drawerCount": 1,
+          "activeNoteCount": 1,
+          "activeSlots": [2],
+          "needsNextStep": false
+        }
+      ],
+      "pocketCount": 1,
+      "unassignedDrawerCount": 1,
       "drawerCount": 2,
       "activeNoteCount": 1,
       "activeSlots": [2],
@@ -676,6 +692,11 @@ node .\bin\focus-line.mjs project slice "奥德赛计划" "列出三个版本的
 node .\bin\focus-line.mjs project slice "奥德赛计划" "先写下三个版本的名字" --no-hang
 node .\bin\focus-line.mjs project archive proj_1a2b3c4d
 node .\bin\focus-line.mjs project remove proj_1a2b3c4d
+node .\bin\focus-line.mjs project pocket add proj_1a2b3c4d "改简历·找公司"
+node .\bin\focus-line.mjs project pocket rename proj_1a2b3c4d pock_1a2b3c4d "改简历·找公司"
+node .\bin\focus-line.mjs project pocket remove proj_1a2b3c4d pock_1a2b3c4d
+node .\bin\focus-line.mjs add "改一版两页简历" --project "奥德赛计划" --pocket "改简历·找公司"
+node .\bin\focus-line.mjs slice 2 "先写下三个版本的名字" "为版本 A 找一位参考人物" --project "奥德赛计划" --pocket "改简历·找公司" --color sage
 node .\bin\focus-line.mjs slice 2 "先写下三个版本的名字" "为版本 A 找一位参考人物" --project "奥德赛计划" --color sage
 ```
 
@@ -689,6 +710,7 @@ node .\bin\focus-line.mjs slice 2 "先写下三个版本的名字" "为版本 A 
 | `focus_project_slice` | Agent 陪拆：创建/复用主线并批量放入 1–12 个 15–45 分钟微步骤 |
 | `focus_note_slice` | 把绳上过粗的便签拆成一条主线 + 微步骤（第一步原地保留） |
 | `focus_project_archive` | 归档完成或暂停的主线隔板，保留来源 |
+| `focus_project_pocket` | 管理主线下的并行牌袋：`action=add / rename / remove`，每条主线最多 12 个 |
 
 `focus_project_slice` 参数：
 
@@ -706,6 +728,19 @@ node .\bin\focus-line.mjs slice 2 "先写下三个版本的名字" "为版本 A 
 ```
 
 `focus_note_slice` 参数：`target`（便签 id 或 slot 1/2/3）、`steps`（1–12 条）、可选 `projectTitle` / `color`。
+
+`focus_project_pocket` 参数：
+
+```json
+{
+  "projectId": "proj_1a2b3c4d",
+  "action": "add",
+  "title": "改简历·找公司",
+  "pocketId": "pock_1a2b3c4d"
+}
+```
+
+`action=add` 时 `title` 必填；`action=rename` 时 `pocketId` 与 `title` 必填；`action=remove` 时只填 `pocketId`。同名牌袋会幂等复用。`focus_add_note` / `focus_project_slice` / `focus_note_slice` 均支持 `pocketId` 或 `pocketTitle` 归入牌袋。
 
 ### 4.4 从模糊项目到具体微步骤的陪拆话术
 
@@ -731,6 +766,36 @@ node .\bin\focus-line.mjs slice 2 "先写下三个版本的名字" "为版本 A 
 - 结项/归档会立刻腾出一个主线格；4 格占满时不再显示任何 `+ 开辟主线` 入口。
 - 在任意格输入到一半时把鼠标移出木匣、木匣自动缩回，再移回顶部边缘，输入内容与光标位置必须原样保留并重新聚焦。
 
+### 4.7 并行牌袋（Sub-Branch Card Pockets）与成对信物（Paired Resonance Tokens）
+
+**并行牌袋**是主线格里的「日式阶梯插袋」：一条主线可以在同一条主脉下并排放 1–12 个支线牌袋，每个牌袋只把最前一张「首步卡」露在牛皮纸袋口外，更深步骤收在 `叠 N` 里，点击才在袋内展开。没有牌袋的主线保持原来的单牌堆视图；1–3 个牌袋可同屏并排，4 个以上只在 `.bay-pockets-rail` 内顺滑滚动，主线标题保持钉住。
+
+REST 数据契约：
+
+- 牌袋对象挂在 `GET /api/projects` 的每个 `project.pockets[]` 上，字段为 `id`、`title`、`createdAt`、`drawerCount`、`activeNoteCount`、`activeSlots`、`needsNextStep`；同时返回 `pocketCount`、`unassignedDrawerCount`。
+- 便签与纸匣条目都可带 `pocketId`（`pock_xxxxxxxx` 或 `null`）与只读的 `pocketTitle`。`POST /api/notes`、`PATCH /api/notes/:id`、`POST /api/drawer`、`PATCH /api/drawer/:id`、`POST /api/projects/slice`、`POST /api/notes/:idOrSlot/slice` 均接受 `pocketId` 或 `pocketTitle`；传 `pocketTitle` 时不存在会自动创建（受 12 个上限约束），传 `pocketId: null` 则回到「主脉 · 未入袋」。
+- 新建 / 重命名 / 删除牌袋分别用 `POST /api/projects/:id/pockets`、`PATCH /api/projects/:id/pockets/:pocketId`、`DELETE /api/projects/:id/pockets/:pocketId`。删除牌袋不会删除任务，只会把其中的便签与纸匣条目解除归属。
+
+```bash
+curl -sS -X POST http://127.0.0.1:17373/api/projects/proj_1a2b3c4d/pockets \
+  -H "Content-Type: application/json" \
+  -d '{"title":"改简历·找公司"}'
+```
+
+**成对信物**用 1–8 个字符的短印把「产出」与「等待」两步扣在一起，不画任何依赖连线：
+
+```json
+{
+  "resonance": { "token": "甲", "role": "feeds" }
+}
+```
+
+- `role: "feeds"`（`产出 ▸ 甲`）表示这一步会把信物交出去；`role: "awaits"`（`待〔甲〕`）表示这一步在等同一枚信物。
+- 服务端会回填只读的 `resonanceStatus` 与 `resonanceKey`。`awaits` 的伙伴仍在绳上或纸匣时状态是 `waiting`（雾气羊皮纸虚线圈）；伙伴被完成后变成 `unlocked`（`✦〔甲〕已备` 金缮印章）；`feeds` 的伙伴还在时是 `feeding`，否则 `ready`。
+- 单字短印（`甲/乙/丙/丁` 等）按 `projectId` 作用域成对；自定义多字短印走 `global:` 作用域。完成一张带 `feeds` 的便签时，响应会带 `unlockedItems: DrawerItem[]`，其中的 `awaits` 条目已解锁；UI 用金缮色提醒并高亮这一步。
+- 落印 / 改印 / 抹去都用 `PATCH /api/drawer/:id` 或 `PATCH /api/notes/:id`：`{ "resonance": { "token": "甲", "role": "awaits" } }` 或 `{ "resonance": null }`。
+- 桌面端悬停任意带 `data-resonance-key` 的便签、纸匣卡或信物印时，只切换 CSS 类（`.is-resonating-stage` / `.is-resonating` / `.has-hidden-resonance`），不会在 `pointerover` / `pointerout` 时重建 DOM，因此按钮点击不会被吞掉；匹配的绳上 `绳上 02` 徽章与被折在 `叠 N` 里的深层步骤也会透出暖金呼吸光。
+
 ---
 
 ## 5. 联调检查表
@@ -748,6 +813,11 @@ node .\bin\focus-line.mjs slice 2 "先写下三个版本的名字" "为版本 A 
 - [ ] 4 条 active 主线占满后，第 5 条返回 `409 PROJECT_BAYS_FULL`，状态不变，SSE 收到 `project_limit_rejected`。
 - [ ] 5 格牌堆盘始终同时显示 4 个主线格 + 1 个散笺格；归档一条主线后空格重新出现 `+ 开辟主线`。
 - [ ] 在格内输入到一半时木匣缩回再展开，文字与光标位置保持不变。
+- [ ] `POST /api/projects/:id/pockets` 可在同一条主线内新增并行牌袋，同名幂等复用；第 13 个返回 `409 PROJECT_POCKETS_FULL`。
+- [ ] 带 `pocketTitle` / `pocketId` 的便签与纸匣条目能在 `GET /api/projects` 的 `project.pockets[].drawerCount` / `activeNoteCount` / `activeSlots` 中对上；`pocketId: null` 回到 `主脉 · 未入袋`。
+- [ ] `POST /api/projects/slice` 的 steps 可用 `{ title, detail, pocketTitle, resonance }` 一次铺开多条并行牌袋，并保留 `hungNote` / `queuedItems`。
+- [ ] 成对信物：`feeds` 显示 `产出 ▸ 甲`，未配对的 `awaits` 显示 `待〔甲〕`（`waiting`），伙伴完成后变成 `✦〔甲〕已备`（`unlocked`），且完成响应带 `unlockedItems`。
+- [ ] 悬停带同一 `resonanceKey` 的便签 / 纸匣卡 / 信物印时，只有 CSS 类变化并高亮所有匹配项，点击落印、挂上、移袋按钮不会被重渲染吞掉。
 - [ ] 如果端口被已有 Focus-Line 占用，Electron 仍能连接旧服务，且托盘数量会更新。
 
 ---

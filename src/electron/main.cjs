@@ -29,10 +29,10 @@ const {
 } = require("electron");
 
 const DEFAULT_PORT = 17373;
-const WINDOW_HEIGHT = 448;
+const WINDOW_HEIGHT = 556;
 const CURSOR_POLL_MS = 40;
 const EDGE_DWELL_MS = 95;
-const DROP_ZONE_HEIGHT = 422;
+const DROP_ZONE_HEIGHT = 530;
 const EDGE_INSET = 48;
 const RETRACT_GRACE_MS = 420;
 const HIDE_AFTER_RETRACT_MS = 520;

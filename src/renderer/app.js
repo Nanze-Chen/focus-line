@@ -140,6 +140,13 @@
   let expandedBayKey = null;
   let creatingBaySlot = null;
   let creatingBayColor = "sage";
+  const expandedPocketKeys = new Set();
+  const bayScrollPositions = new Map();
+  let creatingPocketProjectId = null;
+  let openPocketInputKey = null;
+  let activeStampTarget = null;
+  let activeMoveDrawerId = null;
+  let activeResonanceKey = "";
   const bayDrafts = new Map();
   let focusedBayDraft = null;
   let isDailyOpen = false;
@@ -577,6 +584,35 @@
     `;
   }
 
+  function formatResonanceLabel(resonance, status) {
+    if (!resonance || !resonance.token) return "";
+    if (resonance.role === "feeds") return `产出 ▸ ${resonance.token}`;
+    if (status === "unlocked") return `✦〔${resonance.token}〕已备`;
+    return `待〔${resonance.token}〕`;
+  }
+
+  function createResonanceSeal(entry, { interactive = true } = {}) {
+    const resonance = entry?.resonance || null;
+    if (!resonance) return null;
+    const canInteract = Boolean(interactive && entry.id);
+    const seal = document.createElement(canInteract ? "button" : "span");
+    if (canInteract) seal.type = "button";
+    seal.className = "resonance-seal";
+    seal.dataset.role = resonance.role === "awaits" ? "awaits" : "feeds";
+    seal.dataset.status =
+      entry.resonanceStatus ||
+      (resonance.role === "awaits" ? "waiting" : "ready");
+    if (entry.resonanceKey) seal.dataset.resonanceKey = entry.resonanceKey;
+    const label = formatResonanceLabel(resonance, seal.dataset.status);
+    seal.textContent = label;
+    seal.title = label;
+    if (canInteract) {
+      seal.dataset.toggleStamp = entry.id;
+      seal.setAttribute("aria-label", `${label} · 点开合符印盘`);
+    }
+    return seal;
+  }
+
   function createNoteElement(note) {
     const source = sourceMeta(note.source);
     const element = document.createElement("article");
@@ -600,6 +636,7 @@
       <h2 class="note-title"></h2>
       <p class="note-detail"></p>
       <time class="note-time"></time>
+      <div class="note-resonance-row" hidden></div>
       <div class="note-actions">
         <button class="note-action note-action--complete" type="button" data-action="complete" aria-label="完成这张便签">
           <svg viewBox="0 0 12 12" width="11" height="11" fill="none" aria-hidden="true" focusable="false"><path d="M2.4 6.3l2.4 2.4 4.8-5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
@@ -651,9 +688,33 @@
     if (projectCrumb) {
       const projectTitle =
         typeof note.projectTitle === "string" ? note.projectTitle.trim() : "";
-      projectCrumb.textContent = projectTitle ? `· ${projectTitle}` : "";
-      projectCrumb.title = projectTitle;
+      const pocketTitle =
+        typeof note.pocketTitle === "string" ? note.pocketTitle.trim() : "";
+      projectCrumb.textContent = projectTitle
+        ? `· ${projectTitle}${pocketTitle ? " / " + pocketTitle : ""}`
+        : "";
+      projectCrumb.title = pocketTitle
+        ? `${projectTitle} / ${pocketTitle}`
+        : projectTitle;
       projectCrumb.hidden = !projectTitle;
+    }
+    if (note.resonanceKey) {
+      element.dataset.resonanceKey = note.resonanceKey;
+    } else {
+      delete element.dataset.resonanceKey;
+    }
+    const resonanceRow = element.querySelector(".note-resonance-row");
+    if (resonanceRow) {
+      const seal = note.resonance
+        ? createResonanceSeal(note, { interactive: false })
+        : null;
+      if (seal) {
+        resonanceRow.replaceChildren(seal);
+        resonanceRow.hidden = false;
+      } else {
+        resonanceRow.replaceChildren();
+        resonanceRow.hidden = true;
+      }
     }
     if (title) {
       title.textContent = note.title || "未命名专注便签";
@@ -798,11 +859,116 @@
     if (newInput) newInput.hidden = !isNew || baysFull;
   }
 
+  function resonanceTokensInBay(projectId = "", excludeId = "") {
+    const tokens = new Set();
+    const entries = [...(drawerModel.items || []), ...(model.notes || [])];
+    for (const entry of entries) {
+      if (!entry || !entry.resonance || !entry.resonance.token) continue;
+      if (excludeId && entry.id === excludeId) continue;
+      if ((entry.projectId || "") !== (projectId || "")) continue;
+      tokens.add(entry.resonance.token);
+    }
+    return tokens;
+  }
+
+  function selectedComposerProject(form, existingNote = null) {
+    const selected = form.dataset.projectId || "";
+    if (!selected || selected === "__new__") return null;
+    const known = projectsModel.projects.find(
+      (project) => project.id === selected && project.status === "active",
+    );
+    if (known) return known;
+    if (existingNote && existingNote.projectId === selected) {
+      return {
+        id: selected,
+        title: existingNote.projectTitle || "原主线",
+        color: existingNote.projectColor || existingNote.color,
+        pockets: [],
+      };
+    }
+    return null;
+  }
+
+  function syncComposerPocketChips(form, existingNote = null) {
+    if (!form) return;
+    const wrap = form.querySelector(".composer-pockets");
+    const strip = form.querySelector(".composer-pocket-chips");
+    if (!wrap || !strip) return;
+    const project = selectedComposerProject(form, existingNote);
+    const pockets = project?.pockets || [];
+    if (!project || pockets.length === 0) {
+      wrap.classList.remove("is-visible");
+      strip.replaceChildren();
+      form.dataset.pocketId = "";
+      return;
+    }
+
+    const current = form.dataset.pocketId || "";
+    const knownPocket = pockets.some((pocket) => pocket.id === current);
+    form.dataset.pocketId = knownPocket ? current : "";
+    wrap.classList.add("is-visible");
+
+    const chips = [
+      `<button type="button" class="composer-pocket-chip${form.dataset.pocketId === "" ? " is-active" : ""}" data-select-pocket="" aria-pressed="${form.dataset.pocketId === "" ? "true" : "false"}">未入袋</button>`,
+    ];
+    for (const pocket of pockets) {
+      const active = form.dataset.pocketId === pocket.id;
+      chips.push(
+        `<button type="button" class="composer-pocket-chip${active ? " is-active" : ""}" data-select-pocket="${escapeHtml(pocket.id)}" aria-pressed="${active ? "true" : "false"}" title="${escapeHtml(pocket.title)}">${escapeHtml(pocket.title)}</button>`,
+      );
+    }
+    strip.innerHTML = chips.join("");
+  }
+
+  function syncComposerResonance(form) {
+    if (!form) return;
+    const bar = form.querySelector(".composer-resonance");
+    if (!bar) return;
+
+    const role = form.dataset.resonanceRole === "awaits"
+      ? "awaits"
+      : form.dataset.resonanceRole === "feeds"
+        ? "feeds"
+        : "";
+    const token = (form.dataset.resonanceToken || "").slice(0, 8);
+    const projectId = form.dataset.projectId || "";
+    const used = resonanceTokensInBay(projectId, form.dataset.noteId || "");
+
+    const roleChips = [
+      ["", "无"],
+      ["feeds", "产出 ▸"],
+      ["awaits", "待 ◂"],
+    ]
+      .map(
+        ([value, label]) =>
+          `<button type="button" class="composer-resonance-chip${role === value ? " is-active" : ""}" data-resonance-role="${value}" aria-pressed="${role === value ? "true" : "false"}">${label}</button>`,
+      )
+      .join("");
+
+    const tokenChips = ["甲", "乙", "丙", "丁"]
+      .map((value) => {
+        const active = token === value;
+        const isUsed = used.has(value);
+        return `<button type="button" class="composer-resonance-chip composer-resonance-token${active ? " is-active" : ""}${isUsed ? " is-used" : ""}" data-resonance-token="${value}" aria-pressed="${active ? "true" : "false"}" title="${isUsed ? "木匣里已存在这枚信物" : "落这枚信物印"}">${value}${isUsed ? '<i class="stamp-used-dot"></i>' : ""}</button>`;
+      })
+      .join("");
+
+    bar.innerHTML = `
+      <span class="composer-resonance-label">信物印</span>
+      ${roleChips}
+      <span class="composer-resonance-sep" aria-hidden="true"></span>
+      ${tokenChips}
+      <input class="composer-resonance-input" type="text" maxlength="8" autocomplete="off" spellcheck="false" placeholder="自定义" aria-label="自定义信物短印" value="${escapeHtml(token)}" />
+    `;
+  }
+
   function syncOpenComposerProjects() {
     for (const record of slotRecords.values()) {
       if (!record.composerEl) continue;
       if (record.composerEl.dataset.mode === "slice") continue;
       syncComposerProjectChips(record.composerEl);
+      syncComposerPocketChips(record.composerEl);
+      syncComposerResonance(record.composerEl);
     }
   }
 
@@ -819,6 +985,11 @@
         : "cream"
       : SLOT_CONFIG[slot - 1]?.color || "cream";
     if (isEdit) form.dataset.noteId = existingNote.id;
+    form.dataset.pocketId = isEdit ? existingNote.pocketId || "" : "";
+    form.dataset.resonanceRole =
+      isEdit && existingNote.resonance ? existingNote.resonance.role : "";
+    form.dataset.resonanceToken =
+      isEdit && existingNote.resonance ? existingNote.resonance.token : "";
     form.setAttribute("novalidate", "novalidate");
 
     const swatchMarkup = isEdit
@@ -868,6 +1039,11 @@
         <div class="composer-project-chips" role="group" aria-label="归入主线"></div>
         <input class="composer-input composer-new-project-input" name="newProjectTitle" type="text" maxlength="60" autocomplete="off" spellcheck="false" placeholder="输入新主线名（如：奥德赛计划）…" hidden />
       </div>
+      <div class="composer-pockets">
+        <span class="composer-projects-label">归入牌袋</span>
+        <div class="composer-pocket-chips" role="group" aria-label="归入并行牌袋"></div>
+      </div>
+      <div class="composer-resonance" role="group" aria-label="成对合符信物印"></div>
       <div class="composer-foot">
         <span class="composer-hint">${isEdit ? "Enter 保存 · Esc 取消" : "Enter 挂上 · Esc 收起"}</span>
         <button class="composer-submit" type="submit">${isEdit ? "保存" : "夹上"}</button>
@@ -883,6 +1059,8 @@
     }
 
     syncComposerProjectChips(form, existingNote);
+    syncComposerPocketChips(form, existingNote);
+    syncComposerResonance(form);
 
     return form;
   }
@@ -1403,6 +1581,18 @@
   // Model
   // ---------------------------------------------------------------------------
 
+  function normalizeResonance(raw) {
+    if (!raw || typeof raw !== "object" || typeof raw.token !== "string") {
+      return null;
+    }
+    const token = raw.token.trim().slice(0, 8);
+    if (!token) return null;
+    return {
+      token,
+      role: raw.role === "awaits" ? "awaits" : "feeds",
+    };
+  }
+
   function normalizeNotes(rawNotes) {
     if (!Array.isArray(rawNotes)) return [];
     const seenSlots = new Set();
@@ -1430,6 +1620,13 @@
           : VALID_COLORS.has(raw.color)
             ? raw.color
             : "",
+        pocketId: typeof raw.pocketId === "string" ? raw.pocketId : "",
+        pocketTitle: typeof raw.pocketTitle === "string" ? raw.pocketTitle : "",
+        resonance: normalizeResonance(raw.resonance),
+        resonanceStatus:
+          typeof raw.resonanceStatus === "string" ? raw.resonanceStatus : "",
+        resonanceKey:
+          typeof raw.resonanceKey === "string" ? raw.resonanceKey : "",
         createdAt:
           typeof raw.createdAt === "string"
             ? raw.createdAt
@@ -1601,6 +1798,13 @@
         projectColor: VALID_COLORS.has(raw.projectColor)
           ? raw.projectColor
           : "",
+        pocketId: typeof raw.pocketId === "string" ? raw.pocketId : "",
+        pocketTitle: typeof raw.pocketTitle === "string" ? raw.pocketTitle : "",
+        resonance: normalizeResonance(raw.resonance),
+        resonanceStatus:
+          typeof raw.resonanceStatus === "string" ? raw.resonanceStatus : "",
+        resonanceKey:
+          typeof raw.resonanceKey === "string" ? raw.resonanceKey : "",
       });
     }
     return items;
@@ -1702,6 +1906,42 @@
   // Project dividers (长期主线隔板)
   // ---------------------------------------------------------------------------
 
+  function normalizePockets(rawPockets) {
+    if (!Array.isArray(rawPockets)) return [];
+    const pockets = [];
+    for (const [index, raw] of rawPockets.entries()) {
+      if (!raw || typeof raw !== "object") continue;
+      const activeSlots = Array.isArray(raw.activeSlots)
+        ? raw.activeSlots
+            .map((slot) => Number(slot))
+            .filter((slot) => Number.isInteger(slot) && slot >= 1 && slot <= MAX_SLOTS)
+            .sort((a, b) => a - b)
+        : [];
+      const drawerCount = Number.isInteger(raw.drawerCount)
+        ? Math.max(0, raw.drawerCount)
+        : 0;
+      const activeNoteCount = Number.isInteger(raw.activeNoteCount)
+        ? Math.max(0, raw.activeNoteCount)
+        : 0;
+      pockets.push({
+        id: String(raw.id || `pocket-${index}`),
+        title:
+          typeof raw.title === "string" && raw.title.trim()
+            ? raw.title.trim()
+            : "未命名牌袋",
+        drawerCount,
+        activeNoteCount,
+        activeSlots,
+        needsNextStep:
+          typeof raw.needsNextStep === "boolean"
+            ? raw.needsNextStep
+            : drawerCount === 0 && activeNoteCount === 0,
+      });
+      if (pockets.length >= 12) break;
+    }
+    return pockets;
+  }
+
   function normalizeProjects(rawProjects) {
     if (!Array.isArray(rawProjects)) return [];
     const projects = [];
@@ -1719,6 +1959,7 @@
             .filter((slot) => Number.isInteger(slot) && slot >= 1 && slot <= MAX_SLOTS)
             .sort((a, b) => a - b)
         : [];
+      const pockets = normalizePockets(raw.pockets);
       projects.push({
         id: String(raw.id || `project-${index}`),
         title:
@@ -1730,6 +1971,13 @@
         drawerCount,
         activeNoteCount,
         activeSlots,
+        pockets,
+        pocketCount: Number.isInteger(raw.pocketCount)
+          ? Math.max(0, raw.pocketCount)
+          : pockets.length,
+        unassignedDrawerCount: Number.isInteger(raw.unassignedDrawerCount)
+          ? Math.max(0, raw.unassignedDrawerCount)
+          : 0,
         needsNextStep:
           typeof raw.needsNextStep === "boolean"
             ? raw.needsNextStep
@@ -1813,6 +2061,12 @@
         };
       }
     }
+    for (const el of deckBays.querySelectorAll("[data-scroll-key]")) {
+      const key = el.dataset.scrollKey;
+      if (!key) continue;
+      if (el.scrollTop > 0) bayScrollPositions.set(key, el.scrollTop);
+      else bayScrollPositions.delete(key);
+    }
   }
 
   function findBayDraftInput(key) {
@@ -1830,6 +2084,12 @@
       if (!key || !bayDrafts.has(key)) continue;
       const value = bayDrafts.get(key);
       if (input.value !== value) input.value = value;
+    }
+    for (const el of deckBays.querySelectorAll("[data-scroll-key]")) {
+      const key = el.dataset.scrollKey;
+      if (key && bayScrollPositions.has(key)) {
+        el.scrollTop = bayScrollPositions.get(key);
+      }
     }
     if (!focusedBayDraft) return;
     const saved = focusedBayDraft;
@@ -1885,7 +2145,37 @@
       badge.title = `绳上 ${project.activeNoteCount} 张 · 夹位 ${project.activeSlots
         .map((value) => pad(value))
         .join(" / ")}`;
+      const resonanceKeys = [
+        ...new Set(
+          model.notes
+            .filter(
+              (note) => note.projectId === project.id && note.resonanceKey,
+            )
+            .map((note) => note.resonanceKey),
+        ),
+      ];
+      if (resonanceKeys.length > 0) {
+        badge.dataset.resonanceKeys = resonanceKeys.join("|");
+      }
       head.append(badge);
+    }
+
+    if (project && project.status !== "archived") {
+      const addPocket = document.createElement("button");
+      addPocket.type = "button";
+      addPocket.className = "bay-add-pocket-btn";
+      addPocket.dataset.openPocketCreate = project.id;
+      addPocket.textContent = "+ 牌袋";
+      addPocket.title = "在这一格内添一个并行牌袋";
+      addPocket.setAttribute(
+        "aria-label",
+        `在「${project.title}」里添一个并行牌袋`,
+      );
+      if (project.pockets.length >= 12) {
+        addPocket.disabled = true;
+        addPocket.title = "每条主线最多 12 个并行牌袋";
+      }
+      head.append(addPocket);
     }
 
     if (project) {
@@ -1902,13 +2192,16 @@
     return head;
   }
 
-  function createBayForm(key, project) {
+  function createBayForm(key, project, options = {}) {
     const form = document.createElement("form");
     form.className = "bay-form";
     form.autocomplete = "off";
     form.dataset.bayForm = "1";
     form.dataset.bayKey = key;
     if (project) form.dataset.projectId = project.id;
+    if (options.pocketId) form.dataset.pocketId = options.pocketId;
+    if (options.pocketKey) form.dataset.pocketKey = options.pocketKey;
+    if (options.compact) form.classList.add("bay-form--pocket");
 
     const input = document.createElement("input");
     input.className = "bay-input";
@@ -1917,14 +2210,15 @@
     input.maxLength = 80;
     input.autocomplete = "off";
     input.spellcheck = false;
-    input.dataset.draftKey = key;
-    input.value = bayDrafts.get(key) || "";
-    input.placeholder = project
-      ? "＋ 下一步 · 回车收入…"
-      : "＋ 散笺 · 回车收入…";
+    input.dataset.draftKey = options.draftKey || key;
+    input.value = bayDrafts.get(input.dataset.draftKey) || "";
+    input.placeholder =
+      options.placeholder ||
+      (project ? "＋ 下一步 · 回车收入…" : "＋ 散笺 · 回车收入…");
     input.setAttribute(
       "aria-label",
-      project ? `往「${project.title}」记下一步` : "往散笺格记一张散笺",
+      options.ariaLabel ||
+        (project ? `往「${project.title}」记下一步` : "往散笺格记一张散笺"),
     );
 
     const submit = document.createElement("button");
@@ -2053,6 +2347,27 @@
     return form;
   }
 
+  function appendResonanceTrays(container, item, project) {
+    if (!container || !item) return;
+    if (activeStampTarget && activeStampTarget.id === item.id) {
+      container.append(createStampTray(item, project));
+    }
+    if (activeMoveDrawerId === item.id && project) {
+      container.append(createPocketMoveTray(item, project));
+    }
+  }
+
+  function createMicroAction(label, datasetKey, datasetValue, title, extraClass = "") {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = `deck-card-action${extraClass ? " " + extraClass : ""}`;
+    button.dataset[datasetKey] = datasetValue;
+    button.textContent = label;
+    button.title = title;
+    button.setAttribute("aria-label", title);
+    return button;
+  }
+
   function createDeckTopCard(item, project) {
     const article = document.createElement("article");
     article.className = "deck-top-card";
@@ -2061,6 +2376,7 @@
       : VALID_COLORS.has(project?.color)
         ? project.color
         : "cream";
+    if (item.resonanceKey) article.dataset.resonanceKey = item.resonanceKey;
 
     const topline = document.createElement("div");
     topline.className = "deck-card-topline";
@@ -2074,7 +2390,10 @@
     source.dataset.source = sourceMeta(item.source).key;
     source.textContent = deckSourceLabel(item.source);
 
-    topline.append(index, source);
+    topline.append(index);
+    const seal = item.resonance ? createResonanceSeal(item) : null;
+    if (seal) topline.append(seal);
+    topline.append(source);
 
     const title = document.createElement("h3");
     title.className = "deck-card-title";
@@ -2102,6 +2421,16 @@
     pull.title = "挂到晾衣绳上";
     pull.setAttribute("aria-label", `挂上「${item.title}」`);
 
+    foot.append(pull);
+    foot.append(
+      createMicroAction("印", "toggleStamp", item.id, `为「${item.title}」落信物印`),
+    );
+    if (project) {
+      foot.append(
+        createMicroAction("袋", "toggleMove", item.id, `把「${item.title}」移入并行牌袋`),
+      );
+    }
+
     const remove = document.createElement("button");
     remove.type = "button";
     remove.className = "deck-card-remove";
@@ -2110,14 +2439,16 @@
     remove.title = "从木匣移除这一步";
     remove.setAttribute("aria-label", `从木匣移除「${item.title}」`);
 
-    foot.append(pull, remove);
+    foot.append(remove);
     article.append(foot);
+    appendResonanceTrays(article, item, project);
     return article;
   }
 
   function createDeckPeekCard(item) {
     const peek = document.createElement("div");
     peek.className = "deck-peek-card";
+    if (item.resonanceKey) peek.dataset.resonanceKey = item.resonanceKey;
 
     const tag = document.createElement("span");
     tag.className = "deck-peek-tag";
@@ -2150,7 +2481,7 @@
     return edges;
   }
 
-  function createFanButton(key, count, expanded) {
+  function createFanButton(key, count, expanded, hiddenItems = []) {
     const button = document.createElement("button");
     button.type = "button";
     button.className = "deck-fan-btn";
@@ -2160,19 +2491,30 @@
       ? "↑ 收拢牌堆"
       : `底叠 ${Math.max(1, count - 2)} 张 · 翻看`;
     button.title = expanded ? "收回牌堆，只露最前两步" : "翻开这一格的整叠纸牌";
+    const hiddenKeys = [
+      ...new Set(hiddenItems.map((item) => item.resonanceKey).filter(Boolean)),
+    ];
+    if (!expanded && hiddenKeys.length > 0) {
+      button.dataset.hiddenResonanceKeys = hiddenKeys.join("|");
+    }
     return button;
   }
 
-  function createFannedList(items) {
+  function createFannedList(items, project = null, scrollKey = "") {
     const list = document.createElement("div");
     list.className = "bay-fanned-list";
     list.setAttribute("role", "list");
+    if (scrollKey) list.dataset.scrollKey = `fanned:${scrollKey}`;
 
     for (const [index, item] of items.entries()) {
       const row = document.createElement("div");
       row.className = "bay-fanned-item";
       row.dataset.color = VALID_COLORS.has(item.color) ? item.color : "cream";
       row.setAttribute("role", "listitem");
+      if (item.resonanceKey) row.dataset.resonanceKey = item.resonanceKey;
+
+      const top = document.createElement("div");
+      top.className = "bay-fanned-top";
 
       const number = document.createElement("span");
       number.className = "bay-fanned-index";
@@ -2194,6 +2536,12 @@
         copy.append(detail);
       }
 
+      top.append(number, copy);
+
+      const foot = document.createElement("div");
+      foot.className = "bay-fanned-foot";
+      if (item.resonance) foot.append(createResonanceSeal(item));
+
       const actions = document.createElement("div");
       actions.className = "bay-fanned-actions";
 
@@ -2205,6 +2553,26 @@
       pull.title = "挂到晾衣绳上";
       pull.setAttribute("aria-label", `挂上「${item.title}」`);
 
+      actions.append(pull);
+      const stamp = document.createElement("button");
+      stamp.type = "button";
+      stamp.className = "bay-fanned-action";
+      stamp.dataset.toggleStamp = item.id;
+      stamp.textContent = "印";
+      stamp.title = "落信物印";
+      stamp.setAttribute("aria-label", `为「${item.title}」落信物印`);
+      actions.append(stamp);
+      if (project) {
+        const move = document.createElement("button");
+        move.type = "button";
+        move.className = "bay-fanned-action";
+        move.dataset.toggleMove = item.id;
+        move.textContent = "袋";
+        move.title = "移入并行牌袋";
+        move.setAttribute("aria-label", `把「${item.title}」移入并行牌袋`);
+        actions.append(move);
+      }
+
       const remove = document.createElement("button");
       remove.type = "button";
       remove.className = "bay-fanned-action bay-fanned-action--remove";
@@ -2213,9 +2581,20 @@
       remove.title = "从木匣移除这一步";
       remove.setAttribute("aria-label", `从木匣移除「${item.title}」`);
 
-      actions.append(pull, remove);
-      row.append(number, copy, actions);
+      actions.append(remove);
+      foot.append(actions);
+      row.append(top, foot);
       list.append(row);
+
+      if (
+        (activeStampTarget && activeStampTarget.id === item.id) ||
+        activeMoveDrawerId === item.id
+      ) {
+        const trayWrap = document.createElement("div");
+        trayWrap.className = "bay-fanned-tray";
+        appendResonanceTrays(trayWrap, item, project);
+        list.append(trayWrap);
+      }
     }
 
     return list;
@@ -2322,7 +2701,10 @@
     const expanded = expandedBayKey === key;
 
     if (expanded && items.length > 0) {
-      stack.append(createFannedList(items), createFanButton(key, items.length, true));
+      stack.append(
+        createFannedList(items, project, key),
+        createFanButton(key, items.length, true),
+      );
       return stack;
     }
 
@@ -2331,7 +2713,7 @@
       if (items.length >= 2) stack.append(createDeckPeekCard(items[1]));
       if (items.length >= 3) {
         stack.append(createDeckEdges(items.length));
-        stack.append(createFanButton(key, items.length, false));
+        stack.append(createFanButton(key, items.length, false, items.slice(2)));
       }
       return stack;
     }
@@ -2340,6 +2722,571 @@
       project ? createBayStatusCard(project, slot) : createLooseEmptyCard(),
     );
     return stack;
+  }
+
+  function createStampTray(item, project) {
+    const tray = document.createElement("div");
+    tray.className = "stamp-tray";
+    tray.dataset.stampTray = item.id;
+    const role =
+      activeStampTarget &&
+      activeStampTarget.id === item.id &&
+      activeStampTarget.role === "awaits"
+        ? "awaits"
+        : item.resonance?.role === "awaits"
+          ? "awaits"
+          : "feeds";
+    tray.dataset.role = role;
+    const projectId = project?.id || item.projectId || "";
+    const used = resonanceTokensInBay(projectId, item.id);
+    const draftKey = `stamp-custom:${item.id}`;
+    const draft = bayDrafts.get(draftKey) || "";
+
+    const roleButtons = [
+      ["feeds", "产出 ▸"],
+      ["awaits", "待 ◂"],
+    ]
+      .map(
+        ([value, label]) =>
+          `<button type="button" class="stamp-role-chip${role === value ? " is-active" : ""}" data-stamp-role="${value}" aria-pressed="${role === value ? "true" : "false"}">${label}</button>`,
+      )
+      .join("");
+
+    const tokenButtons = ["甲", "乙", "丙", "丁"]
+      .map((value) => {
+        const isUsed = used.has(value);
+        const active = item.resonance?.token === value;
+        return `<button type="button" class="stamp-token${active ? " is-active" : ""}" data-stamp-token="${value}" aria-label="落印 ${value}" title="${isUsed ? "木匣里已有这枚信物" : `落印 ${value}`}">${value}${isUsed ? '<i class="stamp-used-dot"></i>' : ""}</button>`;
+      })
+      .join("");
+
+    tray.innerHTML = `
+      <span class="stamp-tray-label">合符印</span>
+      <div class="stamp-tray-roles" role="group" aria-label="信物角色">${roleButtons}</div>
+      <div class="stamp-tray-tokens" role="group" aria-label="信物短印">${tokenButtons}</div>
+      <form class="stamp-tray-custom" data-stamp-form="${item.id}">
+        <input class="stamp-tray-input" type="text" name="token" maxlength="8" autocomplete="off" spellcheck="false" data-draft-key="${escapeHtml(draftKey)}" placeholder="自定义短印" value="${escapeHtml(draft)}" aria-label="自定义信物短印" />
+        <button type="submit" class="stamp-tray-apply">落印</button>
+      </form>
+      ${item.resonance ? `<button type="button" class="stamp-tray-clear" data-stamp-clear="${item.id}">抹去</button>` : ""}
+    `;
+    return tray;
+  }
+
+  function createPocketMoveTray(item, project) {
+    const tray = document.createElement("div");
+    tray.className = "pocket-move-tray";
+    tray.dataset.moveTray = item.id;
+    const options = [
+      `<button type="button" class="pocket-move-option${!item.pocketId ? " is-active" : ""}" data-move-pocket="" title="留在这条主线的未入袋主脉">主脉 · 未入袋</button>`,
+    ];
+    for (const pocket of project?.pockets || []) {
+      const active = item.pocketId === pocket.id;
+      options.push(
+        `<button type="button" class="pocket-move-option${active ? " is-active" : ""}" data-move-pocket="${escapeHtml(pocket.id)}" title="${escapeHtml(pocket.title)}">${escapeHtml(pocket.title)}</button>`,
+      );
+    }
+    tray.innerHTML = `
+      <span class="stamp-tray-label">移入牌袋</span>
+      <div class="pocket-move-options" role="group" aria-label="移入并行牌袋">${options.join("")}</div>
+    `;
+    return tray;
+  }
+
+  function createPocketTopCard(item, project) {
+    const card = document.createElement("article");
+    card.className = "pocket-top-card";
+    card.dataset.color = VALID_COLORS.has(item.color)
+      ? item.color
+      : VALID_COLORS.has(project?.color)
+        ? project.color
+        : "cream";
+    if (item.resonanceKey) card.dataset.resonanceKey = item.resonanceKey;
+
+    const title = document.createElement("h3");
+    title.className = "pocket-card-title";
+    title.textContent = item.title || "未命名下一步";
+    title.title = item.title || "";
+    card.append(title);
+
+    const bar = document.createElement("div");
+    bar.className = "pocket-card-bar";
+
+    if (item.resonance) bar.append(createResonanceSeal(item));
+
+    const source = document.createElement("span");
+    source.className = "pocket-card-source";
+    source.dataset.source = sourceMeta(item.source).key;
+    source.textContent = deckSourceLabel(item.source);
+    bar.append(source);
+
+    const actions = document.createElement("div");
+    actions.className = "pocket-card-actions";
+
+    const pull = document.createElement("button");
+    pull.type = "button";
+    pull.className = "pocket-card-action";
+    pull.dataset.drawerPull = item.id;
+    pull.textContent = "挂上";
+    pull.title = "挂到晾衣绳上";
+    pull.setAttribute("aria-label", `挂上「${item.title}」`);
+
+    const stamp = document.createElement("button");
+    stamp.type = "button";
+    stamp.className = "pocket-card-action pocket-card-action--stamp";
+    stamp.dataset.toggleStamp = item.id;
+    stamp.textContent = "印";
+    stamp.title = "落信物印";
+    stamp.setAttribute("aria-label", `为「${item.title}」落信物印`);
+
+    const move = document.createElement("button");
+    move.type = "button";
+    move.className = "pocket-card-action pocket-card-action--pocket";
+    move.dataset.toggleMove = item.id;
+    move.textContent = "袋";
+    move.title = "移入并行牌袋";
+    move.setAttribute("aria-label", `把「${item.title}」移入并行牌袋`);
+
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "pocket-card-remove";
+    remove.dataset.drawerRemove = item.id;
+    remove.innerHTML = `<svg viewBox="0 0 10 10" width="8" height="8" fill="none" aria-hidden="true" focusable="false"><path d="M2.2 2.2l5.6 5.6M7.8 2.2L2.2 7.8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>`;
+    remove.title = "从木匣移除这一步";
+    remove.setAttribute("aria-label", `从木匣移除「${item.title}」`);
+
+    actions.append(pull, stamp, move, remove);
+    bar.append(actions);
+    card.append(bar);
+    if (
+      (activeStampTarget && activeStampTarget.id === item.id) ||
+      activeMoveDrawerId === item.id
+    ) {
+      card.classList.add("is-tray-open");
+    }
+    appendResonanceTrays(card, item, project);
+    return card;
+  }
+
+  function createCardPocketElement({
+    project,
+    pocket,
+    pocketKey,
+    pocketItems,
+    unassigned = false,
+  }) {
+    const card = document.createElement("article");
+    card.className = "card-pocket";
+    if (unassigned) card.classList.add("card-pocket--unassigned");
+    if (pocketItems.length === 0) card.classList.add("card-pocket--empty");
+    card.dataset.pocketKey = pocketKey;
+    if (pocket.id) card.dataset.pocketId = pocket.id;
+
+    const expanded = expandedPocketKeys.has(pocketKey);
+    const hiddenItems = expanded ? [] : pocketItems.slice(1);
+    const hiddenKeys = [
+      ...new Set(hiddenItems.map((item) => item.resonanceKey).filter(Boolean)),
+    ];
+    if (hiddenKeys.length > 0) {
+      card.dataset.hiddenResonanceKeys = hiddenKeys.join("|");
+    }
+
+    const head = document.createElement("div");
+    head.className = "pocket-head";
+
+    const stud = document.createElement("span");
+    stud.className = "pocket-stud";
+    stud.setAttribute("aria-hidden", "true");
+
+    const title = document.createElement("span");
+    title.className = "pocket-title";
+    title.textContent = pocket.title;
+    title.title = pocket.title;
+
+    head.append(stud, title);
+
+    const ropeNotes = model.notes.filter(
+      (note) =>
+        note.projectId === project.id &&
+        (note.pocketId || "") === (pocket.id || ""),
+    );
+    if (ropeNotes.length > 0) {
+      const badge = document.createElement("span");
+      badge.className = "pocket-on-rope";
+      badge.textContent = `绳 ${pad(ropeNotes[0].slot)}`;
+      const keys = [
+        ...new Set(ropeNotes.map((note) => note.resonanceKey).filter(Boolean)),
+      ];
+      if (keys.length > 0) badge.dataset.resonanceKeys = keys.join("|");
+      badge.title = `这一袋有 ${ropeNotes.length} 张挂上绳`;
+      head.append(badge);
+    }
+
+    if (pocketItems.length > 1) {
+      const depth = document.createElement("button");
+      depth.type = "button";
+      depth.className = "pocket-depth-btn";
+      depth.dataset.pocketDepth = pocketKey;
+      depth.setAttribute("aria-expanded", expanded ? "true" : "false");
+      depth.textContent = expanded
+        ? "↑ 收拢"
+        : `叠 ${pocketItems.length - 1}`;
+      depth.title = expanded
+        ? "收回袋口，只露首步"
+        : `翻开这一袋里的整叠纸牌`;
+      if (hiddenKeys.length > 0) {
+        depth.dataset.hiddenResonanceKeys = hiddenKeys.join("|");
+      }
+      head.append(depth);
+    }
+
+    const addStep = document.createElement("button");
+    addStep.type = "button";
+    addStep.className = "pocket-icon-btn";
+    addStep.dataset.openPocketStep = pocketKey;
+    addStep.textContent = "＋";
+    addStep.title = "往这一袋里添一步";
+    addStep.setAttribute("aria-label", `往「${pocket.title}」添一步`);
+    head.append(addStep);
+
+    if (!unassigned && pocket.id) {
+      const removePocketBtn = document.createElement("button");
+      removePocketBtn.type = "button";
+      removePocketBtn.className = "pocket-icon-btn pocket-remove-btn";
+      removePocketBtn.dataset.pocketRemove = pocket.id;
+      removePocketBtn.dataset.projectId = project.id;
+      removePocketBtn.innerHTML =
+        '<svg viewBox="0 0 10 10" width="8" height="8" fill="none" aria-hidden="true"><path d="M2.2 2.2l5.6 5.6M7.8 2.2L2.2 7.8" stroke="currentColor" stroke-width="1.45" stroke-linecap="round"/></svg>';
+      removePocketBtn.title = "拆去此牌袋（袋内便签归回主脉）";
+      removePocketBtn.setAttribute(
+        "aria-label",
+        `拆去牌袋「${pocket.title}」`,
+      );
+      head.append(removePocketBtn);
+    }
+
+    card.append(head);
+
+    if (expanded && pocketItems.length > 0) {
+      const fanned = createFannedList(pocketItems, project, pocketKey);
+      fanned.classList.add("pocket-fanned-list");
+      card.append(fanned);
+      const collapse = document.createElement("button");
+      collapse.type = "button";
+      collapse.className = "pocket-step-add";
+      collapse.dataset.pocketDepth = pocketKey;
+      collapse.textContent = "↑ 收拢袋口";
+      card.append(collapse);
+    } else if (pocketItems.length > 0) {
+      card.append(createPocketTopCard(pocketItems[0], project));
+      if (pocketItems.length === 1) {
+        const lip = document.createElement("div");
+        lip.className = "pocket-lip-cuff pocket-lip-cuff--slim";
+        lip.setAttribute("aria-hidden", "true");
+        card.append(lip);
+      } else {
+        const lip = document.createElement("button");
+        lip.type = "button";
+        lip.className = "pocket-lip-cuff";
+        lip.dataset.pocketFan = pocketKey;
+        lip.title = "翻开这一袋的深层纸牌";
+        const tag = document.createElement("span");
+        tag.className = "pocket-lip-tag";
+        tag.textContent = "02 ·";
+        const lipTitle = document.createElement("span");
+        lipTitle.className = "pocket-lip-title";
+        lipTitle.textContent = pocketItems[1].title;
+        lipTitle.title = pocketItems[1].title;
+        if (pocketItems[1].resonanceKey) {
+          lip.dataset.resonanceKey = pocketItems[1].resonanceKey;
+        }
+        lip.append(tag, lipTitle);
+        card.append(lip);
+      }
+    } else {
+      const hint = document.createElement("p");
+      hint.className = "pocket-empty-hint";
+      hint.textContent = "空袋 · 先写下这一支能动手的第一步";
+      card.append(hint);
+      const add = document.createElement("button");
+      add.type = "button";
+      add.className = "pocket-step-add";
+      add.dataset.openPocketStep = pocketKey;
+      add.textContent = "＋ 添一步";
+      card.append(add);
+    }
+
+    if (openPocketInputKey === pocketKey) {
+      card.append(
+        createBayForm(pocketKey, project, {
+          pocketId: pocket.id || "",
+          pocketKey,
+          draftKey: `pocket-step:${pocketKey}`,
+          compact: true,
+          placeholder: "＋ 这一步 · 回车收入…",
+          ariaLabel: `往「${pocket.title}」记下一步`,
+        }),
+      );
+    }
+
+    return card;
+  }
+
+  function createPocketCreateForm(project) {
+    const form = document.createElement("form");
+    form.className = "pocket-create-form";
+    form.autocomplete = "off";
+    form.dataset.pocketCreateForm = project.id;
+
+    const input = document.createElement("input");
+    input.className = "pocket-create-input";
+    input.type = "text";
+    input.name = "title";
+    input.maxLength = 36;
+    input.autocomplete = "off";
+    input.spellcheck = false;
+    input.dataset.draftKey = `pocket-create:${project.id}`;
+    input.value = bayDrafts.get(input.dataset.draftKey) || "";
+    input.placeholder = "新牌袋名（如：改简历·找公司）…";
+    input.setAttribute("aria-label", "新并行牌袋名称");
+
+    const submit = document.createElement("button");
+    submit.type = "submit";
+    submit.className = "pocket-create-submit";
+    submit.textContent = "＋";
+    submit.title = "添入牌袋";
+
+    const cancel = document.createElement("button");
+    cancel.type = "button";
+    cancel.className = "pocket-create-cancel";
+    cancel.dataset.cancelPocketCreate = "1";
+    cancel.textContent = "×";
+    cancel.title = "取消";
+
+    const error = document.createElement("p");
+    error.className = "pocket-create-error";
+    error.setAttribute("role", "alert");
+
+    form.append(input, submit, cancel, error);
+    return form;
+  }
+
+  function renderProjectPocketsBay(bay, project, slot, items) {
+    bay.append(createBayHead(project));
+    if (creatingPocketProjectId === project.id) {
+      bay.append(createPocketCreateForm(project));
+    }
+
+    const rail = document.createElement("div");
+    rail.className = "bay-pockets-rail";
+    rail.dataset.scrollKey = `rail:${project.id}`;
+
+    const pocketIds = new Set(project.pockets.map((pocket) => pocket.id));
+    const unassigned = items.filter(
+      (item) => !item.pocketId || !pocketIds.has(item.pocketId),
+    );
+    if (unassigned.length > 0) {
+      rail.append(
+        createCardPocketElement({
+          project,
+          pocket: { id: "", title: "主脉 · 未入袋" },
+          pocketKey: `${project.id}:unassigned`,
+          pocketItems: unassigned,
+          unassigned: true,
+        }),
+      );
+    }
+
+    for (const pocket of project.pockets) {
+      const pocketItems = items.filter(
+        (item) => (item.pocketId || "") === pocket.id,
+      );
+      rail.append(
+        createCardPocketElement({
+          project,
+          pocket,
+          pocketKey: `${project.id}:${pocket.id}`,
+          pocketItems,
+        }),
+      );
+    }
+
+    const add = document.createElement("button");
+    add.type = "button";
+    add.className = "pocket-rail-add";
+    add.dataset.openPocketCreate = project.id;
+    add.textContent = "+ 添一个并行牌袋";
+    if (project.pockets.length >= 12) {
+      add.disabled = true;
+      add.textContent = "已达到 12 个牌袋上限";
+    }
+    rail.append(add);
+
+    bay.append(rail);
+    return bay;
+  }
+
+  function submitStampTrayForm(form) {
+    if (!form) return;
+    const itemId = form.dataset.stampForm || "";
+    const item = drawerModel.items.find((candidate) => candidate.id === itemId);
+    if (!item) return;
+    const input = form.querySelector('input[name="token"]');
+    const token = (input?.value || "").trim().slice(0, 8);
+    if (!token) {
+      input?.focus({ preventScroll: true });
+      return;
+    }
+    const tray = form.closest(".stamp-tray");
+    void stampDrawerItem(item, token, tray?.dataset.role || "feeds");
+  }
+
+  async function stampDrawerItem(item, token, role) {    if (!item) return;
+    const cleanToken = String(token || "").trim().slice(0, 8);
+    if (!cleanToken) return;
+    const cleanRole = role === "awaits" ? "awaits" : "feeds";
+    try {
+      const result = await apiRequest(
+        `/api/drawer/${encodeURIComponent(item.id)}`,
+        {
+          method: "PATCH",
+          body: { resonance: { token: cleanToken, role: cleanRole } },
+        },
+      );
+      if (!result.response.ok || !result.data.ok) {
+        throw new Error(result.data.error || `落印失败（HTTP ${result.status}）`);
+      }
+      bayDrafts.delete(`stamp-custom:${item.id}`);
+      activeStampTarget = null;
+      await Promise.all([refreshDrawer(), refreshNotes(), refreshProjects()]);
+      announce(
+        `已为「${item.title}」落下${
+          cleanRole === "awaits" ? "待〔" : "产出 ▸ "
+        }${cleanToken}${cleanRole === "awaits" ? "〕" : ""}。`,
+      );
+    } catch (error) {
+      announce(`落信物印失败：${error.message}`);
+      await refreshDrawer();
+    }
+  }
+
+  async function clearDrawerResonance(item) {
+    if (!item) return;
+    try {
+      const result = await apiRequest(
+        `/api/drawer/${encodeURIComponent(item.id)}`,
+        { method: "PATCH", body: { resonance: null } },
+      );
+      if (!result.response.ok || !result.data.ok) {
+        throw new Error(result.data.error || `抹去失败（HTTP ${result.status}）`);
+      }
+      activeStampTarget = null;
+      await Promise.all([refreshDrawer(), refreshNotes(), refreshProjects()]);
+      announce(`已抹去「${item.title}」的信物印。`);
+    } catch (error) {
+      announce(`抹去信物印失败：${error.message}`);
+      await refreshDrawer();
+    }
+  }
+
+  async function moveDrawerItemPocket(item, targetPocketId) {
+    if (!item) return;
+    try {
+      const result = await apiRequest(
+        `/api/drawer/${encodeURIComponent(item.id)}`,
+        {
+          method: "PATCH",
+          body: { pocketId: targetPocketId || null },
+        },
+      );
+      if (!result.response.ok || !result.data.ok) {
+        throw new Error(result.data.error || `移入牌袋失败（HTTP ${result.status}）`);
+      }
+      activeMoveDrawerId = null;
+      await Promise.all([refreshDrawer(), refreshProjects()]);
+      announce(`已将「${item.title}」移入并行牌袋。`);
+    } catch (error) {
+      announce(`移入牌袋失败：${error.message}`);
+      await refreshDrawer();
+    }
+  }
+
+  async function submitPocketCreateForm(form) {
+    if (!form) return;
+    const projectId = form.dataset.pocketCreateForm || "";
+    const input = form.querySelector(".pocket-create-input");
+    const submit = form.querySelector(".pocket-create-submit");
+    const title = (input?.value || "").trim();
+    const error = form.querySelector(".pocket-create-error");
+    if (error) error.textContent = "";
+    if (!projectId) return;
+    if (!title) {
+      if (error) error.textContent = "先给这个牌袋起个名字。";
+      input?.focus({ preventScroll: true });
+      return;
+    }
+    if (submit) submit.disabled = true;
+    try {
+      const result = await apiRequest(
+        `/api/projects/${encodeURIComponent(projectId)}/pockets`,
+        { method: "POST", body: { title } },
+      );
+      if (!result.response.ok || !result.data.ok) {
+        if (error) {
+          error.textContent =
+            result.data.error || `添入牌袋失败（HTTP ${result.status}）`;
+        }
+        return;
+      }
+      bayDrafts.delete(`pocket-create:${projectId}`);
+      creatingPocketProjectId = null;
+      await Promise.all([refreshProjects(), refreshDrawer()]);
+      showCalmReminder(
+        `已添入并行牌袋「${result.data.pocket?.title || title}」`,
+        "同一格里的几条支线现在可以并排推进",
+        3600,
+      );
+      announce(`已添入并行牌袋「${result.data.pocket?.title || title}」。`);
+    } catch (err) {
+      if (error) error.textContent = `无法连接本地服务：${err.message}`;
+    } finally {
+      if (!destroyed && submit && submit.isConnected) {
+        submit.disabled = false;
+      }
+    }
+  }
+
+  async function removeProjectPocket(projectId, pocketId, button) {
+    if (!projectId || !pocketId) return;
+    if (button && button.dataset.busy === "1") return;
+    if (button) {
+      button.dataset.busy = "1";
+      button.disabled = true;
+    }
+    try {
+      const result = await apiRequest(
+        `/api/projects/${encodeURIComponent(projectId)}/pockets/${encodeURIComponent(pocketId)}`,
+        { method: "DELETE" },
+      );
+      if (!result.response.ok || !result.data.ok) {
+        throw new Error(
+          result.data.error || `拆去牌袋失败（HTTP ${result.status}）`,
+        );
+      }
+      expandedPocketKeys.delete(`${projectId}:${pocketId}`);
+      if (openPocketInputKey === `${projectId}:${pocketId}`) {
+        openPocketInputKey = null;
+      }
+      await Promise.all([refreshProjects(), refreshDrawer()]);
+      showCalmReminder("已拆去牌袋", "原袋内便签仍安全保留在该主线中", 3200);
+    } catch (error) {
+      announce(`拆去牌袋失败：${error.message}`);
+    } finally {
+      if (!destroyed && button && button.isConnected) {
+        delete button.dataset.busy;
+        button.disabled = false;
+      }
+    }
   }
 
   function createDeckBay({ slot, project = null, loose = false }) {
@@ -2371,6 +3318,9 @@
 
     bay.dataset.bayKey = project.id;
     const items = bayItemsForProject(project.id);
+    if (project.pockets.length > 0) {
+      return renderProjectPocketsBay(bay, project, slot, items);
+    }
     bay.append(
       createBayHead(project),
       createBayForm(project.id, project),
@@ -2400,6 +3350,38 @@
       creatingBaySlot = null;
     }
 
+    const pocketKeys = new Set();
+    for (const project of projects) {
+      pocketKeys.add(`${project.id}:unassigned`);
+      for (const pocket of project.pockets) {
+        pocketKeys.add(`${project.id}:${pocket.id}`);
+      }
+    }
+    for (const key of [...expandedPocketKeys]) {
+      if (!pocketKeys.has(key)) expandedPocketKeys.delete(key);
+    }
+    if (
+      creatingPocketProjectId &&
+      !projects.some((project) => project.id === creatingPocketProjectId)
+    ) {
+      creatingPocketProjectId = null;
+    }
+    if (openPocketInputKey && !pocketKeys.has(openPocketInputKey)) {
+      openPocketInputKey = null;
+    }
+    if (
+      activeStampTarget &&
+      !drawerModel.items.some((item) => item.id === activeStampTarget.id)
+    ) {
+      activeStampTarget = null;
+    }
+    if (
+      activeMoveDrawerId &&
+      !drawerModel.items.some((item) => item.id === activeMoveDrawerId)
+    ) {
+      activeMoveDrawerId = null;
+    }
+
     const bays = [];
     for (let slot = 0; slot < 4; slot += 1) {
       bays.push(createDeckBay({ slot, project: projects[slot] || null }));
@@ -2408,6 +3390,7 @@
 
     deckBays.replaceChildren(...bays);
     restoreBayDrafts();
+    applyActiveResonance();
 
     if (drawerMeta) {
       drawerMeta.textContent = `主线 ${projects.length}/4 格 · 候补 ${pad(
@@ -2564,6 +3547,58 @@
     }
   }
 
+  function openPocketCreate(projectId) {
+    if (!projectId) return;
+    creatingPocketProjectId = projectId;
+    renderDeckBays();
+    const draftKey = `pocket-create:${projectId}`;
+    window.requestAnimationFrame(() => {
+      if (destroyed || !deckBays) return;
+      const input = findBayDraftInput(draftKey);
+      if (!input) return;
+      if (bridge) {
+        setInteractive(true, true);
+        bridge.focusWindow();
+      }
+      input.focus({ preventScroll: true });
+    });
+  }
+
+  function cancelPocketCreate() {
+    const projectId = creatingPocketProjectId;
+    creatingPocketProjectId = null;
+    renderDeckBays();
+    if (projectId) bayDrafts.delete(`pocket-create:${projectId}`);
+  }
+
+  function togglePocketStepForm(pocketKey) {
+    if (!pocketKey) return;
+    openPocketInputKey = openPocketInputKey === pocketKey ? null : pocketKey;
+    renderDeckBays();
+    if (!openPocketInputKey) return;
+    const draftKey = `pocket-step:${pocketKey}`;
+    window.requestAnimationFrame(() => {
+      if (destroyed || !deckBays) return;
+      const input = findBayDraftInput(draftKey);
+      if (!input) return;
+      if (bridge) {
+        setInteractive(true, true);
+        bridge.focusWindow();
+      }
+      input.focus({ preventScroll: true });
+    });
+  }
+
+  function togglePocketExpansion(pocketKey) {
+    if (!pocketKey) return;
+    if (expandedPocketKeys.has(pocketKey)) {
+      expandedPocketKeys.delete(pocketKey);
+    } else {
+      expandedPocketKeys.add(pocketKey);
+    }
+    renderDeckBays();
+  }
+
   function setBayCreateColor(chosen, button) {
     if (!VALID_COLORS.has(chosen)) return;
     creatingBayColor = chosen;
@@ -2586,6 +3621,7 @@
     const key = form.dataset.bayKey || "";
     const input = form.querySelector(".bay-input");
     const submit = form.querySelector(".bay-form-submit");
+    const draftKey = input?.dataset.draftKey || key;
     const title = (input?.value || "").trim();
     if (!title) {
       input?.focus({ preventScroll: true });
@@ -2598,23 +3634,30 @@
         typeof form.dataset.projectId === "string" && form.dataset.projectId
           ? form.dataset.projectId
           : null;
+      const pocketId =
+        typeof form.dataset.pocketId === "string" && form.dataset.pocketId
+          ? form.dataset.pocketId
+          : null;
       const result = await apiRequest("/api/drawer", {
         method: "POST",
-        body: { title, projectId, source: "manual" },
+        body: { title, projectId, pocketId, source: "manual" },
       });
       if (!result.response.ok || !result.data.ok) {
         throw new Error(result.data.error || `放入失败（HTTP ${result.status}）`);
       }
 
       if (input) input.value = "";
-      bayDrafts.delete(key);
+      bayDrafts.delete(draftKey);
       await Promise.all([refreshDrawer(), refreshProjects()]);
       // A background drawer_updated frame can race the POST response and
       // re-capture the submitted text. Clear it once more on the settled DOM.
-      bayDrafts.delete(key);
-      const settledInput = findBayDraftInput(key);
+      bayDrafts.delete(draftKey);
+      const settledInput = findBayDraftInput(draftKey);
       if (settledInput) settledInput.value = "";
-      window.requestAnimationFrame(() => focusBayInput(key));
+      window.requestAnimationFrame(() => {
+        const nextInput = findBayDraftInput(draftKey);
+        if (nextInput) nextInput.focus({ preventScroll: true });
+      });
       announce(
         projectId
           ? `已把「${title}」放进对应主线格里。`
@@ -3358,6 +4401,9 @@
       const drawerCount = Number.isInteger(result.data.drawerCount)
         ? result.data.drawerCount
         : null;
+      const unlockedItems = Array.isArray(result.data.unlockedItems)
+        ? result.data.unlockedItems
+        : [];
 
       await Promise.all([
         refreshNotes(),
@@ -3365,7 +4411,26 @@
         refreshProjects(),
       ]);
 
-      if (autoPulledNote) {
+      if (unlockedItems.length > 0) {
+        const unlocked = unlockedItems[0] || {};
+        const unlockedToken =
+          unlocked.resonance && typeof unlocked.resonance.token === "string"
+            ? unlocked.resonance.token
+            : "";
+        const unlockedTitle =
+          typeof unlocked.title === "string" ? unlocked.title : "这一步";
+        showCalmReminder(
+          unlockedToken
+            ? `✦〔${unlockedToken}〕已备 · 合符信物亮了`
+            : "✦ 合符信物已备",
+          `「${unlockedTitle}」正等着这一步 · 可移入并行牌袋或直接挂上晾衣绳`,
+          5600,
+        );
+        pill?.classList.add("reminder-pill--gold");
+        announce(
+          `信物已备：「${unlockedTitle}」的合符印解锁了，下一步可以接上了。`,
+        );
+      } else if (autoPulledNote) {
         showCalmReminder(
           `已完成「${note.title}」· 已从暂存抽屉拉出「${autoPulledNote.title}」补位`,
           exhaustedProject
@@ -3507,6 +4572,21 @@
     composerPosting = true;
     setComposerBusy(form, true);
 
+    const selectedPocketId = form.dataset.pocketId || "";
+    const resonanceRole =
+      form.dataset.resonanceRole === "awaits"
+        ? "awaits"
+        : form.dataset.resonanceRole === "feeds"
+          ? "feeds"
+          : "";
+    const resonanceToken = String(form.dataset.resonanceToken || "")
+      .trim()
+      .slice(0, 8);
+    const resonance =
+      resonanceRole && resonanceToken
+        ? { token: resonanceToken, role: resonanceRole }
+        : null;
+
     try {
       if (isEdit && noteId) {
         const result = await apiRequest(
@@ -3517,6 +4597,8 @@
               title,
               detail,
               color: form.dataset.color,
+              pocketId: selectedPocketId || null,
+              resonance,
               ...(selectedProj === "__new__"
                 ? { projectTitle: newProjTitle }
                 : { projectId: selectedProj || null }),
@@ -3595,6 +4677,10 @@
         color,
         slot: Number.isInteger(slot) ? slot : undefined,
         projectId,
+        ...(projectId && selectedPocketId
+          ? { pocketId: selectedPocketId }
+          : {}),
+        ...(resonance ? { resonance } : {}),
       });
 
       if (result.response.ok && result.data.ok) {
@@ -3738,6 +4824,7 @@
   function showCalmReminder(mainText, subText = "", durationMs = 4200) {
     if (!pill) return;
     pill.classList.remove("reminder-pill--above-case");
+    pill.classList.remove("reminder-pill--gold");
     pill.classList.add("reminder-pill--calm");
     if (pillMain) pillMain.textContent = mainText;
     if (pillSub) {
@@ -3766,6 +4853,7 @@
     pill.classList.remove("is-visible");
     pill.classList.remove("reminder-pill--calm");
     pill.classList.remove("reminder-pill--above-case");
+    pill.classList.remove("reminder-pill--gold");
     pill.setAttribute("aria-hidden", "true");
     if (reminderTimer) {
       window.clearTimeout(reminderTimer);
@@ -3825,6 +4913,7 @@
     if (!isElectron) manualPreviewClosed = false;
     pill.classList.remove("reminder-pill--calm");
     pill.classList.remove("reminder-pill--above-case");
+    pill.classList.remove("reminder-pill--gold");
 
     if (pillMain) {
       pillMain.textContent =
@@ -3872,6 +4961,7 @@
     setOpenState(true);
     if (!isElectron) manualPreviewClosed = false;
     pill?.classList.remove("reminder-pill--calm");
+    pill?.classList.remove("reminder-pill--gold");
     pill?.classList.add("reminder-pill--above-case");
 
     if (pillMain) pillMain.textContent = mainText;
@@ -4186,9 +5276,23 @@
           projectTitle: "奥德赛计划",
           color: "sage",
           steps: [
-            "列出未来三年三个版本的身份关键词",
-            "给版本 A 找两位现实参考人物",
-            "写下本周能验证的一个 30 分钟微实验",
+            {
+              title: "改简历·找公司",
+              detail: "先挑三家真正想去的公司，改一版两页简历",
+              pocketTitle: "改简历·找公司",
+              resonance: { token: "甲", role: "awaits" },
+            },
+            {
+              title: "室内多智能体",
+              detail: "把室内场景拆成一个能跑通的小实验",
+              pocketTitle: "室内多智能体",
+              resonance: { token: "甲", role: "feeds" },
+            },
+            {
+              title: "周末 Vibe 作品",
+              detail: "只做一个周末能收尾的小作品",
+              pocketTitle: "周末 Vibe 作品",
+            },
           ],
           source: "antigravity",
         },
@@ -4217,11 +5321,11 @@
       openDrawer();
 
       showCalmReminder(
-        `已拆出主线「${project?.title || "奥德赛计划"}」`,
+        `已拆出主线「${project?.title || "奥德赛计划"}」· 3 条并行牌袋已铺开`,
         result.data.hungNote
-          ? `第 1 步已挂上绳，其余 ${queuedCount} 步在木格候补`
-          : `晾衣绳满了，${queuedCount} 步都安全收进木格`,
-        4400,
+          ? `第 1 步已挂上绳，其余 ${queuedCount} 步在各自袋中 · 悬停任一信物看共鸣`
+          : `晾衣绳满了，${queuedCount} 步都安全收进并行牌袋`,
+        5200,
       );
       announce(`已模拟主线拆步并拉下五格主线木匣。`);
     } catch (error) {
@@ -4264,6 +5368,63 @@
     );
   }
 
+  function applyActiveResonance() {
+    if (!stage) return;
+    const key = activeResonanceKey;
+    const active = Boolean(key);
+    app?.classList.toggle("is-resonating-stage", active);
+
+    for (const element of stage.querySelectorAll("[data-resonance-key]")) {
+      element.classList.toggle(
+        "is-resonating",
+        active && (element.dataset.resonanceKey || "") === key,
+      );
+    }
+    for (const element of stage.querySelectorAll("[data-resonance-keys]")) {
+      const keys = (element.dataset.resonanceKeys || "")
+        .split("|")
+        .filter(Boolean);
+      element.classList.toggle("is-resonating", active && keys.includes(key));
+    }
+    for (const element of stage.querySelectorAll("[data-hidden-resonance-keys]")) {
+      const keys = (element.dataset.hiddenResonanceKeys || "")
+        .split("|")
+        .filter(Boolean);
+      element.classList.toggle(
+        "has-hidden-resonance",
+        active && keys.includes(key),
+      );
+    }
+  }
+
+  function setActiveResonance(key) {
+    const next = key || "";
+    if (next === activeResonanceKey) return;
+    activeResonanceKey = next;
+    applyActiveResonance();
+  }
+
+  function resonanceKeyFromTarget(target) {
+    if (!(target instanceof Element)) return "";
+    const direct = target.closest("[data-resonance-key]");
+    if (direct && direct.dataset.resonanceKey) {
+      return direct.dataset.resonanceKey;
+    }
+    const multi = target.closest("[data-resonance-keys]");
+    if (multi) {
+      const keys = (multi.dataset.resonanceKeys || "").split("|").filter(Boolean);
+      if (keys.length > 0) return keys[0];
+    }
+    const hidden = target.closest("[data-hidden-resonance-keys]");
+    if (hidden) {
+      const keys = (hidden.dataset.hiddenResonanceKeys || "")
+        .split("|")
+        .filter(Boolean);
+      if (keys.length > 0) return keys[0];
+    }
+    return "";
+  }
+
   function handlePointerMove(event) {
     if (isElectron) {
       const hovered = interactiveTargetFor(event.target);
@@ -4304,7 +5465,7 @@
         ),
     );
     const insideDropZone =
-      event.clientY <= 422 &&
+      event.clientY <= 530 &&
       event.clientX >= stageRect.left &&
       event.clientX <= stageRect.right;
 
@@ -4565,6 +5726,144 @@
         return;
       }
 
+      const openPocketCreateBtn = target.closest("[data-open-pocket-create]");
+      if (openPocketCreateBtn) {
+        openPocketCreate(openPocketCreateBtn.dataset.openPocketCreate || "");
+        return;
+      }
+
+      const cancelPocketCreateBtn = target.closest("[data-cancel-pocket-create]");
+      if (cancelPocketCreateBtn) {
+        cancelPocketCreate();
+        return;
+      }
+
+      const openPocketStepBtn = target.closest("[data-open-pocket-step]");
+      if (openPocketStepBtn) {
+        togglePocketStepForm(openPocketStepBtn.dataset.openPocketStep || "");
+        return;
+      }
+
+      const pocketDepthBtn = target.closest("[data-pocket-depth]");
+      if (pocketDepthBtn) {
+        togglePocketExpansion(pocketDepthBtn.dataset.pocketDepth || "");
+        return;
+      }
+
+      const pocketFanBtn = target.closest("[data-pocket-fan]");
+      if (pocketFanBtn) {
+        togglePocketExpansion(pocketFanBtn.dataset.pocketFan || "");
+        return;
+      }
+
+      const removePocketBtn = target.closest("[data-pocket-remove]");
+      if (removePocketBtn) {
+        void removeProjectPocket(
+          removePocketBtn.dataset.projectId || "",
+          removePocketBtn.dataset.pocketRemove || "",
+          removePocketBtn,
+        );
+        return;
+      }
+
+      const stampRoleBtn = target.closest("[data-stamp-role]");
+      if (stampRoleBtn) {
+        const tray = stampRoleBtn.closest(".stamp-tray");
+        const nextRole =
+          stampRoleBtn.dataset.stampRole === "awaits" ? "awaits" : "feeds";
+        if (tray) {
+          tray.dataset.role = nextRole;
+          for (const chip of tray.querySelectorAll("[data-stamp-role]")) {
+            const active = chip.dataset.stampRole === nextRole;
+            chip.classList.toggle("is-active", active);
+            chip.setAttribute("aria-pressed", active ? "true" : "false");
+          }
+          if (
+            activeStampTarget &&
+            activeStampTarget.id === tray.dataset.stampTray
+          ) {
+            activeStampTarget.role = nextRole;
+          }
+        }
+        return;
+      }
+
+      const stampTokenBtn = target.closest("[data-stamp-token]");
+      if (stampTokenBtn) {
+        const tray = stampTokenBtn.closest(".stamp-tray");
+        const itemId = tray?.dataset.stampTray || "";
+        const item = drawerModel.items.find(
+          (candidate) => candidate.id === itemId,
+        );
+        if (item) {
+          void stampDrawerItem(
+            item,
+            stampTokenBtn.dataset.stampToken,
+            tray?.dataset.role || "feeds",
+          );
+        }
+        return;
+      }
+
+      const stampToggleBtn = target.closest("[data-toggle-stamp]");
+      if (stampToggleBtn) {
+        const item = drawerModel.items.find(
+          (candidate) => candidate.id === stampToggleBtn.dataset.toggleStamp,
+        );
+        if (item) {
+          const same =
+            activeStampTarget && activeStampTarget.id === item.id;
+          activeStampTarget = same
+            ? null
+            : {
+                kind: "drawer",
+                id: item.id,
+                role: item.resonance?.role === "awaits" ? "awaits" : "feeds",
+              };
+          activeMoveDrawerId = null;
+          renderDeckBays();
+        }
+        return;
+      }
+
+      const stampClearBtn = target.closest("[data-stamp-clear]");
+      if (stampClearBtn) {
+        const item = drawerModel.items.find(
+          (candidate) => candidate.id === stampClearBtn.dataset.stampClear,
+        );
+        if (item) void clearDrawerResonance(item);
+        return;
+      }
+
+      const moveToggleBtn = target.closest("[data-toggle-move]");
+      if (moveToggleBtn) {
+        const item = drawerModel.items.find(
+          (candidate) => candidate.id === moveToggleBtn.dataset.toggleMove,
+        );
+        if (item) {
+          activeMoveDrawerId =
+            activeMoveDrawerId === item.id ? null : item.id;
+          activeStampTarget = null;
+          renderDeckBays();
+        }
+        return;
+      }
+
+      const moveOptionBtn = target.closest("[data-move-pocket]");
+      if (moveOptionBtn) {
+        const tray = moveOptionBtn.closest(".pocket-move-tray");
+        const item = drawerModel.items.find(
+          (candidate) => candidate.id === tray?.dataset.moveTray,
+        );
+        if (item) {
+          void moveDrawerItemPocket(
+            item,
+            moveOptionBtn.dataset.movePocket || "",
+          );
+        }
+        return;
+      }
+
       const fanButton = target.closest("[data-bay-fan]");
       if (fanButton) {
         const key = fanButton.dataset.bayFan || "";
@@ -4624,7 +5923,26 @@
       if (form.classList.contains("bay-create-form")) {
         event.preventDefault();
         void submitBayCreateForm(form);
+        return;
       }
+      if (form.classList.contains("pocket-create-form")) {
+        event.preventDefault();
+        void submitPocketCreateForm(form);
+        return;
+      }
+      if (form.classList.contains("stamp-tray-custom")) {
+        event.preventDefault();
+        submitStampTrayForm(form);
+      }
+    });
+
+    deckBays?.addEventListener("input", (event) => {
+      const input = event.target;
+      if (!(input instanceof HTMLInputElement)) return;
+      const key = input.dataset.draftKey;
+      if (!key) return;
+      if (input.value) bayDrafts.set(key, input.value);
+      else bayDrafts.delete(key);
     });
 
     deckBays?.addEventListener("focusin", (event) => {
@@ -4763,6 +6081,45 @@
             swatch.setAttribute("aria-pressed", active ? "true" : "false");
           }
         }
+        syncComposerPocketChips(form);
+        syncComposerResonance(form);
+        return;
+      }
+
+      const pocketChip = target.closest("[data-select-pocket]");
+      if (pocketChip) {
+        const form = pocketChip.closest(".composer");
+        if (!form) return;
+        form.dataset.pocketId = pocketChip.dataset.selectPocket || "";
+        for (const chip of form.querySelectorAll("[data-select-pocket]")) {
+          const active = chip === pocketChip;
+          chip.classList.toggle("is-active", active);
+          chip.setAttribute("aria-pressed", active ? "true" : "false");
+        }
+        return;
+      }
+
+      const resonanceRoleChip = target.closest("[data-resonance-role]");
+      if (resonanceRoleChip) {
+        const form = resonanceRoleChip.closest(".composer");
+        if (!form) return;
+        const choice = resonanceRoleChip.dataset.resonanceRole || "";
+        form.dataset.resonanceRole = choice;
+        if (!choice) form.dataset.resonanceToken = "";
+        syncComposerResonance(form);
+        return;
+      }
+
+      const resonanceTokenChip = target.closest("[data-resonance-token]");
+      if (resonanceTokenChip) {
+        const form = resonanceTokenChip.closest(".composer");
+        if (!form) return;
+        if (!form.dataset.resonanceRole) {
+          form.dataset.resonanceRole = "feeds";
+        }
+        form.dataset.resonanceToken =
+          resonanceTokenChip.dataset.resonanceToken || "";
+        syncComposerResonance(form);
         return;
       }
 
@@ -4845,11 +6202,60 @@
       }
     });
 
+    slotsRoot.addEventListener("input", (event) => {
+      const target = event.target;
+      if (!(target instanceof HTMLInputElement)) return;
+      if (!target.classList.contains("composer-resonance-input")) return;
+      const form = target.closest(".composer");
+      if (!form) return;
+      const token = target.value.trim().slice(0, 8);
+      form.dataset.resonanceToken = token;
+      if (token && !form.dataset.resonanceRole) {
+        form.dataset.resonanceRole = "feeds";
+      }
+      for (const chip of form.querySelectorAll("[data-resonance-token]")) {
+        const active = chip.dataset.resonanceToken === token;
+        chip.classList.toggle("is-active", active);
+        chip.setAttribute("aria-pressed", active ? "true" : "false");
+      }
+      for (const chip of form.querySelectorAll("[data-resonance-role]")) {
+        const active =
+          (chip.dataset.resonanceRole || "") ===
+          (form.dataset.resonanceRole || "");
+        chip.classList.toggle("is-active", active);
+        chip.setAttribute("aria-pressed", active ? "true" : "false");
+      }
+    });
+
     document.addEventListener("keydown", (event) => {
       if (event.key !== "Escape") return;
       if (composerSlot !== null) {
         event.preventDefault();
         closeComposer();
+        return;
+      }
+      if (activeStampTarget || activeMoveDrawerId) {
+        event.preventDefault();
+        activeStampTarget = null;
+        activeMoveDrawerId = null;
+        renderDeckBays();
+        return;
+      }
+      if (creatingPocketProjectId) {
+        event.preventDefault();
+        cancelPocketCreate();
+        return;
+      }
+      if (openPocketInputKey) {
+        event.preventDefault();
+        openPocketInputKey = null;
+        renderDeckBays();
+        return;
+      }
+      if (expandedPocketKeys.size > 0) {
+        event.preventDefault();
+        expandedPocketKeys.clear();
+        renderDeckBays();
         return;
       }
       if (creatingBaySlot !== null) {
@@ -4878,6 +6284,17 @@
       passive: true,
     });
     document.addEventListener("pointerleave", handlePointerLeave);
+
+    stage.addEventListener(
+      "pointerover",
+      (event) => {
+        setActiveResonance(resonanceKeyFromTarget(event.target));
+      },
+      { passive: true },
+    );
+    stage.addEventListener("pointerleave", () => {
+      setActiveResonance("");
+    });
 
     window.addEventListener("resize", () => {
       measureScene();
