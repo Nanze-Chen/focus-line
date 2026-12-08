@@ -20,6 +20,22 @@ function cleanTask(value) {
   return typeof value === "string" ? value.trim() : "";
 }
 
+function buildResonanceUnlockText(unlockedItems) {
+  if (!Array.isArray(unlockedItems) || unlockedItems.length === 0) return "";
+  const first = unlockedItems[0] || {};
+  const token =
+    first.resonance && typeof first.resonance.token === "string"
+      ? first.resonance.token.trim()
+      : "";
+  const title =
+    typeof first.title === "string" && first.title.trim().length > 0
+      ? first.title.trim()
+      : "抽屉里的一件";
+  return token
+    ? `信物「${token}」已就绪，联动步骤「${title}」已点亮解锁。`
+    : `联动步骤「${title}」已点亮解锁。`;
+}
+
 function agentNoteList(notes) {
   if (notes.length === 0) return "当前没有可列出的便签";
   return notes
@@ -173,6 +189,7 @@ export function buildCompletedWithAutoPullMessage({
   maxSlots = DEFAULT_MAX_SLOTS,
   remainingSlots = Math.max(0, maxSlots - count),
   exhaustedProject = null,
+  unlockedItems = [],
 } = {}) {
   const completedTitle =
     completedNote && completedNote.title ? completedNote.title : "这件任务";
@@ -196,6 +213,7 @@ export function buildCompletedWithAutoPullMessage({
   const exhaustedSpoken = exhaustedProject
     ? `还有，「${exhaustedProject.title}」这条主线也暂时走完了，下一步想先做哪件小事？`
     : "";
+  const unlockText = buildResonanceUnlockText(unlockedItems);
 
   const agentMessage =
     `第 ${completedSlot} 号位的「${completedTitle}」已经完成，并从晾衣绳上取下。` +
@@ -203,13 +221,15 @@ export function buildCompletedWithAutoPullMessage({
     `当前 ${count}/${maxSlots}，还剩 ${safeRemaining} 个空位，抽屉里还有 ${safeDrawerCount} 件事。` +
     "请先肯定用户完成了这件事，再温和地提醒：现在只需专注补上来的这一件，不必因为抽屉里还有事情就一次全部取出；" +
     "晾衣绳保持三件以内，节奏才不会乱。" +
-    exhaustedAgent;
+    exhaustedAgent +
+    unlockText;
 
   const spokenText =
     `第${completedSlot}号位的${completedTitle}完成了，真棒。` +
     `暂存抽屉最前面的${pulledTitle}已经自动挂到第${pulledSlot}号位。` +
     "先别急着把抽屉里的事都拿出来，现在只要专心做眼前这一件就好，一件一件来。" +
-    exhaustedSpoken;
+    exhaustedSpoken +
+    unlockText;
 
   return { agentMessage, spokenText };
 }
@@ -226,6 +246,7 @@ export function buildCompletedMessage({
   maxSlots = DEFAULT_MAX_SLOTS,
   remainingSlots = Math.max(0, maxSlots - count),
   exhaustedProject = null,
+  unlockedItems = [],
 } = {}) {
   const title = note && note.title ? note.title : "这件任务";
   const slot = note && note.slot != null ? note.slot : "?";
@@ -238,20 +259,22 @@ export function buildCompletedMessage({
   const exhaustedSpoken = exhaustedProject
     ? `还有，「${exhaustedProject.title}」这条主线也暂时走完了，下一步想先做哪件小事？`
     : "";
+  const unlockText = buildResonanceUnlockText(unlockedItems);
 
   const agentMessage =
     `第 ${slot} 号位的「${title}」已经完成，并从晾衣绳上取下。当前 ${count}/${maxSlots}，还剩 ${safeRemaining} 个空位。` +
     (safeRemaining === maxSlots
       ? "晾衣绳现在空了，可以挂下一件真正重要的事，但不必为了填满而添加。"
       : "如果确实还有必须做的事，可以再挂一件；不要一次把空位全部填满。") +
-    exhaustedAgent;
+    exhaustedAgent +
+    unlockText;
 
   const spokenBase =
     safeRemaining === maxSlots
       ? `第${slot}号位的${title}完成了，真棒。晾衣绳现在空了，先歇一口气，只把下一件真正重要的事挂上去就好。`
       : `第${slot}号位的${title}完成了，真棒。现在还剩${safeRemaining}个空位，如果确实还有必须做的事，再挂一件就好，不用急着填满。`;
 
-  const spokenText = spokenBase + exhaustedSpoken;
+  const spokenText = spokenBase + exhaustedSpoken + unlockText;
 
   return { agentMessage, spokenText };
 }

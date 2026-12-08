@@ -32,8 +32,14 @@ import {
 
 export const MAX_SLOTS = 3;
 export const MAX_PROJECT_BAYS = 4;
+export const MAX_PROJECT_POCKETS = 12;
+export const POCKET_TITLE_MAX = 36;
+export const RESONANCE_TOKEN_MAX = 16;
+export const VALID_RESONANCE_ROLES = ["feeds", "awaits"];
 export const VALID_COLORS = ["cream", "sage", "apricot"];
 export const DEFAULT_SLOT_COLORS = { 1: "cream", 2: "sage", 3: "apricot" };
+
+export const SINGLE_CHAR_PRESETS = new Set(["甲", "乙", "丙", "丁"]);
 
 export const DAILY_ROLLOVER_HOUR = 4;
 export const DAILY_DATE_LIMIT = 60;
@@ -70,6 +76,104 @@ function normalizeProjectId(value) {
   return trimmed.length > 0 ? trimmed : null;
 }
 
+export function normalizePocketId(value) {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+export function cleanResonanceToken(raw) {
+  if (typeof raw !== "string") return "";
+  return raw
+    .trim()
+    .replace(/^[#〔\[\]〕\s]+/u, "")
+    .replace(/[#〔\[\]〕\s]+$/u, "")
+    .trim();
+}
+
+export function parseResonanceInput(raw) {
+  if (raw === undefined) {
+    return { provided: false, valid: true, value: undefined };
+  }
+  if (raw === null || raw === "") {
+    return { provided: true, valid: true, value: null };
+  }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return {
+      provided: true,
+      valid: false,
+      error: "resonance 必须是 { token, role } 对象或 null",
+    };
+  }
+  if (raw.token === null || raw.token === "") {
+    return { provided: true, valid: true, value: null };
+  }
+  if (typeof raw.token !== "string") {
+    return {
+      provided: true,
+      valid: false,
+      error: "resonance 必须是 { token, role } 对象或 null",
+    };
+  }
+  const token = cleanResonanceToken(raw.token);
+  if (token.length < 1 || token.length > RESONANCE_TOKEN_MAX) {
+    return {
+      provided: true,
+      valid: false,
+      error: `resonance.token 必须是 1..${RESONANCE_TOKEN_MAX} 个字符`,
+    };
+  }
+  const role = raw.role === undefined ? "feeds" : raw.role;
+  if (!VALID_RESONANCE_ROLES.includes(role)) {
+    return {
+      provided: true,
+      valid: false,
+      error: `resonance.role 必须是以下之一：${VALID_RESONANCE_ROLES.join(", ")}`,
+    };
+  }
+  return { provided: true, valid: true, value: { token, role } };
+}
+
+function normalizeLoadedResonance(raw) {
+  const parsed = parseResonanceInput(raw);
+  if (!parsed.valid || !parsed.value) return null;
+  return { token: parsed.value.token, role: parsed.value.role };
+}
+
+function normalizePockets(rawPockets) {
+  if (!Array.isArray(rawPockets)) return [];
+  const pockets = [];
+  const seenIds = new Set();
+  for (const raw of rawPockets) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+    const id = normalizePocketId(raw.id);
+    if (!id || seenIds.has(id)) continue;
+    if (typeof raw.title !== "string") continue;
+    const title = raw.title.trim().slice(0, POCKET_TITLE_MAX);
+    if (title.length === 0) continue;
+    seenIds.add(id);
+    pockets.push({
+      id,
+      title,
+      createdAt:
+        typeof raw.createdAt === "string"
+          ? raw.createdAt
+          : new Date().toISOString(),
+    });
+    if (pockets.length >= MAX_PROJECT_POCKETS) break;
+  }
+  return pockets;
+}
+
+function cloneProject(project) {
+  return {
+    ...project,
+    pockets: Array.isArray(project.pockets)
+      ? project.pockets.map((pocket) => ({ ...pocket }))
+      : [],
+  };
+}
+
 /**
  * Normalize the flexible step list accepted by sliceNote / sliceProject.
  * Elements may be plain strings or `{ title, detail }` objects. Empty
@@ -85,6 +189,9 @@ function normalizeSliceSteps(rawSteps) {
   for (const raw of rawSteps) {
     let title = "";
     let detail = "";
+    let pocketId;
+    let pocketTitle;
+    let resonance;
 
     if (typeof raw === "string") {
       title = raw.trim();
@@ -95,6 +202,28 @@ function normalizeSliceSteps(rawSteps) {
         if (typeof raw.detail !== "string") return null;
         detail = raw.detail.trim();
       }
+
+      if (raw.pocketId !== undefined && raw.pocketId !== null) {
+        if (typeof raw.pocketId !== "string") return null;
+        const cleanPocketId = raw.pocketId.trim();
+        pocketId = cleanPocketId.length > 0 ? cleanPocketId : null;
+      } else if (raw.pocketId === null) {
+        pocketId = null;
+      }
+
+      if (raw.pocketTitle !== undefined && raw.pocketTitle !== null) {
+        if (typeof raw.pocketTitle !== "string") return null;
+        const cleanPocketTitle = raw.pocketTitle.trim();
+        if (cleanPocketTitle.length > POCKET_TITLE_MAX) return null;
+        pocketTitle =
+          cleanPocketTitle.length > 0 ? cleanPocketTitle : undefined;
+      }
+
+      if (raw.resonance !== undefined) {
+        const parsedResonance = parseResonanceInput(raw.resonance);
+        if (!parsedResonance.valid) return null;
+        resonance = parsedResonance.value;
+      }
     } else {
       return null;
     }
@@ -103,7 +232,7 @@ function normalizeSliceSteps(rawSteps) {
     if (title.length > PROJECT_STEP_MAX) return null;
     if (detail.length > DETAIL_MAX) return null;
 
-    steps.push({ title, detail });
+    steps.push({ title, detail, pocketId, pocketTitle, resonance });
   }
 
   if (steps.length === 0 || steps.length > MAX_PROJECT_STEPS) return null;
@@ -126,7 +255,10 @@ function normalizeSlot(value) {
 }
 
 function cloneNote(note) {
-  return { ...note };
+  return {
+    ...note,
+    resonance: note.resonance ? { ...note.resonance } : null,
+  };
 }
 
 function toTimestamp(value) {
@@ -318,6 +450,7 @@ export class FocusStore extends EventEmitter {
         status: "active",
         createdAt: new Date().toISOString(),
         archivedAt: null,
+        pockets: [],
       };
 
       this.projects.push(project);
@@ -497,8 +630,14 @@ export class FocusStore extends EventEmitter {
         (item) => item.projectId === removed.id,
       );
 
-      for (const note of touchedNotes) note.projectId = null;
-      for (const item of touchedDrawer) item.projectId = null;
+      for (const note of touchedNotes) {
+        note.projectId = null;
+        note.pocketId = null;
+      }
+      for (const item of touchedDrawer) {
+        item.projectId = null;
+        item.pocketId = null;
+      }
 
       try {
         await this._persistProjects();
@@ -527,6 +666,227 @@ export class FocusStore extends EventEmitter {
         status: 200,
         code: "PROJECT_REMOVED",
         project: { ...removed },
+        projects: this._projectListState(false),
+      };
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Sub-branch card pockets (并行牌袋)
+  // ---------------------------------------------------------------------------
+
+  async addPocket(projectId, input = {}) {
+    return this._withLock(async () => {
+      await this._ensureLoaded();
+
+      const index = this._findProjectIndex(projectId);
+      if (index === -1) {
+        return this._projectNotFound(projectId);
+      }
+      const project = this.projects[index];
+      if (!Array.isArray(project.pockets)) project.pockets = [];
+
+      const source =
+        input && typeof input === "object" && !Array.isArray(input) ? input : {};
+      if (typeof source.title !== "string") {
+        return invalidInput("title 必须是非空字符串");
+      }
+      const cleanTitle = source.title.trim();
+      if (cleanTitle.length === 0) {
+        return invalidInput("title 不能为空");
+      }
+      if (cleanTitle.length > POCKET_TITLE_MAX) {
+        return invalidInput(`title 最多 ${POCKET_TITLE_MAX} 个字符`);
+      }
+
+      const existing = project.pockets.find(
+        (pocket) => pocket.title.toLowerCase() === cleanTitle.toLowerCase(),
+      );
+      if (existing) {
+        return {
+          ok: true,
+          status: 200,
+          code: "POCKET_EXISTS",
+          pocket: this._enrichPocket(project, existing),
+          project: this._enrichProject(project),
+          projects: this._projectListState(false),
+        };
+      }
+
+      if (project.pockets.length >= MAX_PROJECT_POCKETS) {
+        return {
+          ok: false,
+          status: 409,
+          code: "PROJECT_POCKETS_FULL",
+          error: `单个主线木格最多容纳 ${MAX_PROJECT_POCKETS} 个并行牌袋，请先合并或拆去不再使用的牌袋。`,
+        };
+      }
+
+      const pocket = {
+        id: this._newPocketId(),
+        title: cleanTitle,
+        createdAt: new Date().toISOString(),
+      };
+      project.pockets.push(pocket);
+
+      try {
+        await this._persistProjects();
+      } catch (error) {
+        project.pockets = project.pockets.filter(
+          (candidate) => candidate.id !== pocket.id,
+        );
+        throw error;
+      }
+
+      this.emit("projects_updated", this._projectListState(false));
+
+      return {
+        ok: true,
+        status: 201,
+        code: "POCKET_ADDED",
+        pocket: this._enrichPocket(project, pocket),
+        project: this._enrichProject(project),
+        projects: this._projectListState(false),
+      };
+    });
+  }
+
+  async updatePocket(projectId, pocketId, input = {}) {
+    return this._withLock(async () => {
+      await this._ensureLoaded();
+
+      const index = this._findProjectIndex(projectId);
+      if (index === -1) {
+        return this._projectNotFound(projectId);
+      }
+      const project = this.projects[index];
+      if (!Array.isArray(project.pockets)) project.pockets = [];
+
+      const pocketIndex = project.pockets.findIndex(
+        (pocket) => pocket.id === normalizePocketId(pocketId),
+      );
+      if (pocketIndex === -1) {
+        return this._pocketNotFound(pocketId);
+      }
+
+      const current = project.pockets[pocketIndex];
+      const source =
+        input && typeof input === "object" && !Array.isArray(input) ? input : {};
+      if (typeof source.title !== "string") {
+        return invalidInput("title 必须是非空字符串");
+      }
+      const cleanTitle = source.title.trim();
+      if (cleanTitle.length === 0) {
+        return invalidInput("title 不能为空");
+      }
+      if (cleanTitle.length > POCKET_TITLE_MAX) {
+        return invalidInput(`title 最多 ${POCKET_TITLE_MAX} 个字符`);
+      }
+
+      const duplicate = project.pockets.find(
+        (pocket) =>
+          pocket.id !== current.id &&
+          pocket.title.toLowerCase() === cleanTitle.toLowerCase(),
+      );
+      if (duplicate) {
+        return invalidInput(`牌袋「${cleanTitle}」已经存在`);
+      }
+
+      const nextPocket = { ...current, title: cleanTitle };
+      project.pockets[pocketIndex] = nextPocket;
+
+      const touchedDrawer = this.drawer.filter(
+        (item) => item.pocketId === current.id,
+      );
+      const touchedNotes = this.notes.filter(
+        (note) => note.pocketId === current.id,
+      );
+
+      try {
+        await this._persistProjects();
+      } catch (error) {
+        project.pockets[pocketIndex] = current;
+        throw error;
+      }
+
+      this.emit("projects_updated", this._projectListState(false));
+      if (touchedDrawer.length > 0) {
+        this.emit("drawer_updated", this._drawerState());
+      }
+      for (const note of touchedNotes) {
+        this.emit("note_updated", {
+          note: this._enrichNote(note),
+          state: this._state(),
+        });
+      }
+
+      return {
+        ok: true,
+        status: 200,
+        code: "POCKET_UPDATED",
+        pocket: this._enrichPocket(project, nextPocket),
+        project: this._enrichProject(project),
+        projects: this._projectListState(false),
+      };
+    });
+  }
+
+  async removePocket(projectId, pocketId) {
+    return this._withLock(async () => {
+      await this._ensureLoaded();
+
+      const index = this._findProjectIndex(projectId);
+      if (index === -1) {
+        return this._projectNotFound(projectId);
+      }
+      const project = this.projects[index];
+      if (!Array.isArray(project.pockets)) project.pockets = [];
+
+      const pocketIndex = project.pockets.findIndex(
+        (pocket) => pocket.id === normalizePocketId(pocketId),
+      );
+      if (pocketIndex === -1) {
+        return this._pocketNotFound(pocketId);
+      }
+
+      const [removed] = project.pockets.splice(pocketIndex, 1);
+      const touchedNotes = this.notes.filter(
+        (note) => note.pocketId === removed.id,
+      );
+      const touchedDrawer = this.drawer.filter(
+        (item) => item.pocketId === removed.id,
+      );
+      for (const note of touchedNotes) note.pocketId = null;
+      for (const item of touchedDrawer) item.pocketId = null;
+
+      try {
+        await this._persistProjects();
+        if (touchedNotes.length > 0) await this._persistNotes();
+        if (touchedDrawer.length > 0) await this._persistDrawer();
+      } catch (error) {
+        project.pockets.splice(pocketIndex, 0, removed);
+        for (const note of touchedNotes) note.pocketId = removed.id;
+        for (const item of touchedDrawer) item.pocketId = removed.id;
+        throw error;
+      }
+
+      this.emit("projects_updated", this._projectListState(false));
+      if (touchedDrawer.length > 0) {
+        this.emit("drawer_updated", this._drawerState());
+      }
+      for (const note of touchedNotes) {
+        this.emit("note_updated", {
+          note: this._enrichNote(note),
+          state: this._state(),
+        });
+      }
+
+      return {
+        ok: true,
+        status: 200,
+        code: "POCKET_REMOVED",
+        pocket: { ...removed },
+        project: this._enrichProject(project),
         projects: this._projectListState(false),
       };
     });
@@ -562,7 +922,7 @@ export class FocusStore extends EventEmitter {
         ? source.color
         : null;
 
-      const previousProjects = this.projects.map((project) => ({ ...project }));
+      const previousProjects = this.projects.map(cloneProject);
       const previousNotes = this.notes.map(cloneNote);
       const previousDrawer = this.drawer.map(cloneNote);
 
@@ -611,6 +971,7 @@ export class FocusStore extends EventEmitter {
             status: "active",
             createdAt: new Date().toISOString(),
             archivedAt: null,
+            pockets: [],
           };
           this.projects.push(project);
         } else if (requestedColor && project.color !== requestedColor) {
@@ -618,27 +979,42 @@ export class FocusStore extends EventEmitter {
         }
       }
 
+      const stepPockets = this._resolveSliceStepPockets(project, steps, source);
+      if (!stepPockets.ok) {
+        this.projects = previousProjects;
+        return stepPockets;
+      }
+      const resolvedSteps = stepPockets.steps;
+
       const nowIso = new Date().toISOString();
-      const firstStep = steps[0];
+      const firstStep = resolvedSteps[0];
       const activeNote = {
         ...targetNote,
         title: firstStep.title,
         detail: firstStep.detail,
         color: project.color,
         projectId: project.id,
+        pocketId: firstStep.pocketId || null,
+        resonance: firstStep.resonance
+          ? { ...firstStep.resonance }
+          : targetNote.resonance
+            ? { ...targetNote.resonance }
+            : null,
         dailyId: null,
         createdAt: nowIso,
       };
       this.notes[index] = activeNote;
 
       const queuedItems = [];
-      for (const step of steps.slice(1)) {
+      for (const step of resolvedSteps.slice(1)) {
         const item = {
           id: this._newDrawerId(),
           title: step.title,
           detail: step.detail,
           color: project.color,
           projectId: project.id,
+          pocketId: step.pocketId || null,
+          resonance: step.resonance ? { ...step.resonance } : null,
           source: targetNote.source || "manual",
           parkedAt: nowIso,
           reason: "",
@@ -719,7 +1095,7 @@ export class FocusStore extends EventEmitter {
           ? source.source.trim()
           : "manual";
 
-      const previousProjects = this.projects.map((project) => ({ ...project }));
+      const previousProjects = this.projects.map(cloneProject);
       const previousNotes = this.notes.map(cloneNote);
       const previousDrawer = this.drawer.map(cloneNote);
 
@@ -761,12 +1137,20 @@ export class FocusStore extends EventEmitter {
             status: "active",
             createdAt: new Date().toISOString(),
             archivedAt: null,
+            pockets: [],
           };
           this.projects.push(project);
         } else if (requestedColor && project.color !== requestedColor) {
           project.color = requestedColor;
         }
       }
+
+      const stepPockets = this._resolveSliceStepPockets(project, steps, source);
+      if (!stepPockets.ok) {
+        this.projects = previousProjects;
+        return stepPockets;
+      }
+      const resolvedSteps = stepPockets.steps;
 
       const hangFirst = source.hangFirst !== false;
       const nowIso = new Date().toISOString();
@@ -777,6 +1161,8 @@ export class FocusStore extends EventEmitter {
         detail: step.detail,
         color: project.color,
         projectId: project.id,
+        pocketId: step.pocketId || null,
+        resonance: step.resonance ? { ...step.resonance } : null,
         source: sourceName,
         parkedAt: nowIso,
         reason: "",
@@ -796,24 +1182,28 @@ export class FocusStore extends EventEmitter {
         hungNote = {
           id: this._newNoteId(),
           slot: chosenSlot,
-          title: steps[0].title,
-          detail: steps[0].detail,
+          title: resolvedSteps[0].title,
+          detail: resolvedSteps[0].detail,
           color: project.color,
           source: sourceName,
           dailyId: null,
           projectId: project.id,
+          pocketId: resolvedSteps[0].pocketId || null,
+          resonance: resolvedSteps[0].resonance
+            ? { ...resolvedSteps[0].resonance }
+            : null,
           createdAt: nowIso,
         };
         this.notes.push(hungNote);
         this._sortNotes();
 
-        for (const step of steps.slice(1)) {
+        for (const step of resolvedSteps.slice(1)) {
           const item = makeDrawerItem(step);
           this.drawer.push(item);
           queuedItems.push(item);
         }
       } else {
-        for (const step of steps) {
+        for (const step of resolvedSteps) {
           const item = makeDrawerItem(step);
           this.drawer.push(item);
           queuedItems.push(item);
@@ -1171,6 +1561,10 @@ export class FocusStore extends EventEmitter {
                 source: nextItem.source,
                 dailyId: null,
                 projectId: nextItem.projectId || null,
+                pocketId: nextItem.pocketId || null,
+                resonance: nextItem.resonance
+                  ? { ...nextItem.resonance }
+                  : null,
                 createdAt: new Date().toISOString(),
               };
               this.notes.push(autoPulledNote);
@@ -1376,8 +1770,19 @@ export class FocusStore extends EventEmitter {
     return this._withLock(async () => {
       await this._ensureLoaded();
 
-      const { title, detail = "", color, source = "manual", reason = "", projectId } =
-        input && typeof input === "object" && !Array.isArray(input) ? input : {};
+      const {
+        title,
+        detail = "",
+        color,
+        source = "manual",
+        reason = "",
+        projectId,
+        pocketId,
+        pocketTitle,
+        resonance,
+      } = input && typeof input === "object" && !Array.isArray(input)
+        ? input
+        : {};
 
       if (typeof title !== "string") {
         return invalidInput("title 必须是非空字符串");
@@ -1416,6 +1821,30 @@ export class FocusStore extends EventEmitter {
             (candidate) => candidate.id === requestedProjectId,
           ) || null
         : null;
+
+      const pocketRequested =
+        pocketId !== undefined ||
+        (typeof pocketTitle === "string" && pocketTitle.trim().length > 0);
+      if (!project && pocketRequested) {
+        return requestedProjectId
+          ? this._projectNotFound(projectId)
+          : invalidInput("指定牌袋时必须先归属一条主线项目");
+      }
+
+      const parsedResonance = parseResonanceInput(resonance);
+      if (!parsedResonance.valid) {
+        return invalidInput(parsedResonance.error);
+      }
+
+      let pocketResolution = { ok: true, pocketId: null, pocketCreated: false };
+      if (project) {
+        pocketResolution = this._resolvePocketInLock(project, {
+          pocketId,
+          pocketTitle,
+        });
+        if (!pocketResolution.ok) return pocketResolution;
+      }
+
       const cleanProjectId = project ? project.id : null;
       const cleanColor = VALID_COLORS.includes(color)
         ? color
@@ -1429,6 +1858,8 @@ export class FocusStore extends EventEmitter {
         detail: cleanDetail,
         color: cleanColor,
         projectId: cleanProjectId,
+        pocketId: pocketResolution.pocketId || null,
+        resonance: parsedResonance.value ?? null,
         source: cleanSource,
         parkedAt: new Date().toISOString(),
         reason: cleanReason,
@@ -1437,15 +1868,23 @@ export class FocusStore extends EventEmitter {
       this.drawer.push(item);
 
       try {
+        if (pocketResolution.pocketCreated) {
+          await this._persistProjects();
+        }
         await this._persistDrawer();
       } catch (error) {
         this.drawer = this.drawer.filter((candidate) => candidate.id !== item.id);
+        if (pocketResolution.pocketCreated && project) {
+          project.pockets = project.pockets.filter(
+            (pocket) => pocket.id !== pocketResolution.pocketId,
+          );
+        }
         throw error;
       }
 
       const drawer = this._drawerState();
       this.emit("drawer_updated", drawer);
-      if (cleanProjectId) {
+      if (cleanProjectId || pocketResolution.pocketCreated) {
         this.emit("projects_updated", this._projectListState(false));
       }
 
@@ -1483,6 +1922,14 @@ export class FocusStore extends EventEmitter {
       const current = this.drawer[index];
       const next = cloneNote(current);
       const { title, detail, color, projectId } = input;
+
+      if (input.resonance !== undefined) {
+        const parsedResonance = parseResonanceInput(input.resonance);
+        if (!parsedResonance.valid) {
+          return invalidInput(parsedResonance.error);
+        }
+        next.resonance = parsedResonance.value ?? null;
+      }
 
       if (title !== undefined) {
         if (typeof title !== "string") {
@@ -1542,17 +1989,47 @@ export class FocusStore extends EventEmitter {
       const projectChanged =
         (next.projectId ?? null) !== (current.projectId ?? null);
 
+      if (projectChanged) {
+        next.pocketId = null;
+      }
+
+      let pocketCreated = false;
+      let projectForPocket = null;
+      if (input.pocketId !== undefined || input.pocketTitle !== undefined) {
+        projectForPocket = next.projectId
+          ? this.projects.find(
+              (candidate) => candidate.id === next.projectId,
+            ) || null
+          : null;
+        const pocketResolution = this._resolvePocketInLock(projectForPocket, {
+          pocketId: input.pocketId,
+          pocketTitle: input.pocketTitle,
+        });
+        if (!pocketResolution.ok) return pocketResolution;
+        next.pocketId = pocketResolution.pocketId || null;
+        pocketCreated = pocketResolution.pocketCreated;
+      }
+
+      const pocketChanged =
+        (next.pocketId ?? null) !== (current.pocketId ?? null);
+
       this.drawer[index] = next;
 
       try {
+        if (pocketCreated) await this._persistProjects();
         await this._persistDrawer();
       } catch (error) {
         this.drawer[index] = current;
+        if (pocketCreated && projectForPocket) {
+          projectForPocket.pockets = projectForPocket.pockets.filter(
+            (pocket) => pocket.id !== next.pocketId,
+          );
+        }
         throw error;
       }
 
       this.emit("drawer_updated", this._drawerState());
-      if (projectChanged) {
+      if (projectChanged || pocketChanged || pocketCreated) {
         this.emit("projects_updated", this._projectListState(false));
       }
 
@@ -1627,8 +2104,20 @@ export class FocusStore extends EventEmitter {
     return this._withLock(async () => {
       await this._ensureLoaded();
 
-      const { title, detail = "", source = "manual", color, slot, dailyId, projectId } =
-        input && typeof input === "object" && !Array.isArray(input) ? input : {};
+      const {
+        title,
+        detail = "",
+        source = "manual",
+        color,
+        slot,
+        dailyId,
+        projectId,
+        pocketId,
+        pocketTitle,
+        resonance,
+      } = input && typeof input === "object" && !Array.isArray(input)
+        ? input
+        : {};
 
       if (typeof title !== "string") {
         return invalidInput("title 必须是非空字符串");
@@ -1703,6 +2192,29 @@ export class FocusStore extends EventEmitter {
           ) || null
         : null;
 
+      const pocketRequested =
+        pocketId !== undefined ||
+        (typeof pocketTitle === "string" && pocketTitle.trim().length > 0);
+      if (!project && pocketRequested) {
+        return requestedProjectId
+          ? this._projectNotFound(projectId)
+          : invalidInput("指定牌袋时必须先归属一条主线项目");
+      }
+
+      const parsedResonance = parseResonanceInput(resonance);
+      if (!parsedResonance.valid) {
+        return invalidInput(parsedResonance.error);
+      }
+
+      let pocketResolution = { ok: true, pocketId: null, pocketCreated: false };
+      if (project) {
+        pocketResolution = this._resolvePocketInLock(project, {
+          pocketId,
+          pocketTitle,
+        });
+        if (!pocketResolution.ok) return pocketResolution;
+      }
+
       const chosenColor = VALID_COLORS.includes(color)
         ? color
         : project && VALID_COLORS.includes(project.color)
@@ -1726,6 +2238,8 @@ export class FocusStore extends EventEmitter {
             ? dailyId.trim()
             : null,
         projectId: project ? project.id : null,
+        pocketId: pocketResolution.pocketId || null,
+        resonance: parsedResonance.value ?? null,
         createdAt: new Date().toISOString(),
       };
 
@@ -1733,14 +2247,22 @@ export class FocusStore extends EventEmitter {
       this._sortNotes();
 
       try {
+        if (pocketResolution.pocketCreated) {
+          await this._persistProjects();
+        }
         await this._persistNotes();
       } catch (error) {
         this.notes = this.notes.filter((candidate) => candidate.id !== note.id);
+        if (pocketResolution.pocketCreated && project) {
+          project.pockets = project.pockets.filter(
+            (pocket) => pocket.id !== pocketResolution.pocketId,
+          );
+        }
         throw error;
       }
 
       const state = this._state();
-      if (note.projectId) {
+      if (note.projectId || pocketResolution.pocketCreated) {
         this.emit("projects_updated", this._projectListState(false));
       }
       const enrichedNote = this._enrichNote(note);
@@ -1786,7 +2308,7 @@ export class FocusStore extends EventEmitter {
       }
 
       const previousNotes = this.notes.map(cloneNote);
-      const previousHistory = this.history.map((entry) => ({ ...entry }));
+      const previousHistory = this.history.map(cloneNote);
       const previousDrawer = this.drawer.map(cloneNote);
       const previousDaily = this.daily.map((item) => ({
         ...item,
@@ -1794,9 +2316,19 @@ export class FocusStore extends EventEmitter {
         skippedDates: [...item.skippedDates],
       }));
 
+      const waitingBeforeIds = new Set(
+        this.drawer
+          .filter(
+            (item) =>
+              item.resonance?.role === "awaits" &&
+              this._computeResonanceMeta(item)?.status === "waiting",
+          )
+          .map((item) => item.id),
+      );
+
       const [note] = this.notes.splice(index, 1);
       const completedAt = new Date().toISOString();
-      this.history.push({ ...note, completedAt });
+      this.history.push({ ...cloneNote(note), completedAt });
       if (this.history.length > HISTORY_LIMIT) {
         this.history = this.history.slice(-HISTORY_LIMIT);
       }
@@ -1814,14 +2346,67 @@ export class FocusStore extends EventEmitter {
         linkedDaily.skippedDates = normalizeDateList([...skippedDates]);
       }
 
+      const unlockedDrawerItems = this.drawer.filter(
+        (item) =>
+          waitingBeforeIds.has(item.id) &&
+          this._computeResonanceMeta(item)?.status === "unlocked",
+      );
+
+      const isWaiting = (item) =>
+        item.resonance?.role === "awaits" &&
+        this._computeResonanceMeta(item)?.status === "waiting";
+
       let autoPulledNote = null;
       if (autoPull !== false && this.drawer.length > 0) {
-        let nextIndex = 0;
+        let nextIndex = -1;
+
         if (note.projectId) {
-          const sameProjectIndex = this.drawer.findIndex(
-            (candidate) => candidate.projectId === note.projectId,
-          );
-          if (sameProjectIndex !== -1) nextIndex = sameProjectIndex;
+          if (note.pocketId) {
+            nextIndex = this.drawer.findIndex(
+              (candidate) =>
+                candidate.projectId === note.projectId &&
+                candidate.pocketId === note.pocketId &&
+                !isWaiting(candidate),
+            );
+          }
+          if (nextIndex === -1 && unlockedDrawerItems.length > 0) {
+            const unlockedIds = new Set(
+              unlockedDrawerItems.map((item) => item.id),
+            );
+            nextIndex = this.drawer.findIndex(
+              (candidate) =>
+                candidate.projectId === note.projectId &&
+                unlockedIds.has(candidate.id),
+            );
+          }
+          if (nextIndex === -1) {
+            nextIndex = this.drawer.findIndex(
+              (candidate) =>
+                candidate.projectId === note.projectId && !isWaiting(candidate),
+            );
+          }
+          if (nextIndex === -1) {
+            nextIndex = this.drawer.findIndex(
+              (candidate) => candidate.projectId === note.projectId,
+            );
+          }
+        }
+
+        if (nextIndex === -1) {
+          if (unlockedDrawerItems.length > 0) {
+            const unlockedIds = new Set(
+              unlockedDrawerItems.map((item) => item.id),
+            );
+            nextIndex = this.drawer.findIndex((candidate) =>
+              unlockedIds.has(candidate.id),
+            );
+          }
+          if (nextIndex === -1) {
+            nextIndex = this.drawer.findIndex(
+              (candidate) => !isWaiting(candidate),
+            );
+          }
+          if (nextIndex === -1) nextIndex = 0;
         }
 
         const [nextItem] = this.drawer.splice(nextIndex, 1);
@@ -1843,11 +2428,17 @@ export class FocusStore extends EventEmitter {
           source: nextItem.source,
           dailyId: null,
           projectId: nextItem.projectId || null,
+          pocketId: nextItem.pocketId || null,
+          resonance: nextItem.resonance ? { ...nextItem.resonance } : null,
           createdAt: new Date().toISOString(),
         };
         this.notes.push(autoPulledNote);
         this._sortNotes();
       }
+
+      const unlockedItems = unlockedDrawerItems.map((item) =>
+        this._enrichDrawerItem(item),
+      );
 
       let exhaustedProject = null;
       const completedProject = note.projectId
@@ -1908,11 +2499,13 @@ export class FocusStore extends EventEmitter {
           maxSlots: MAX_SLOTS,
           remainingSlots: state.remainingSlots,
           exhaustedProject,
+          unlockedItems,
         });
 
         this.emit("note_completed", {
           note: { ...this._enrichNote(note), completedAt },
           autoPulledNote: enrichedAutoPulledNote,
+          unlockedItems,
           exhaustedProject,
           state: this._state(),
         });
@@ -1929,6 +2522,7 @@ export class FocusStore extends EventEmitter {
           code: "NOTE_COMPLETED",
           note: this._enrichNote(note),
           autoPulledNote: enrichedAutoPulledNote,
+          unlockedItems,
           exhaustedProject,
           drawerCount,
           count: state.count,
@@ -1941,16 +2535,22 @@ export class FocusStore extends EventEmitter {
         };
       }
 
+      if (unlockedDrawerItems.length > 0) {
+        this.emit("drawer_updated", this._drawerState());
+      }
+
       const { agentMessage, spokenText } = buildCompletedMessage({
         note: this._enrichNote(note),
         count: state.count,
         maxSlots: MAX_SLOTS,
         remainingSlots: state.remainingSlots,
         exhaustedProject,
+        unlockedItems,
       });
 
       this.emit("note_completed", {
         note: { ...this._enrichNote(note), completedAt },
+        unlockedItems,
         exhaustedProject,
         state: this._state(),
       });
@@ -1961,6 +2561,7 @@ export class FocusStore extends EventEmitter {
         code: "NOTE_COMPLETED",
         note: this._enrichNote(note),
         autoPulledNote: null,
+        unlockedItems,
         exhaustedProject,
         drawerCount,
         count: state.count,
@@ -2000,6 +2601,8 @@ export class FocusStore extends EventEmitter {
         detail: note.detail,
         color: VALID_COLORS.includes(note.color) ? note.color : null,
         projectId: note.projectId || null,
+        pocketId: note.pocketId || null,
+        resonance: note.resonance ? { ...note.resonance } : null,
         source: note.source,
         parkedAt: new Date().toISOString(),
         reason: cleanReason,
@@ -2142,6 +2745,8 @@ export class FocusStore extends EventEmitter {
         source: item.source,
         dailyId: null,
         projectId: item.projectId || null,
+        pocketId: item.pocketId || null,
+        resonance: item.resonance ? { ...item.resonance } : null,
         createdAt: new Date().toISOString(),
       };
 
@@ -2286,6 +2891,14 @@ export class FocusStore extends EventEmitter {
         next.color = color;
       }
 
+      if (input.resonance !== undefined) {
+        const parsedResonance = parseResonanceInput(input.resonance);
+        if (!parsedResonance.valid) {
+          return invalidInput(parsedResonance.error);
+        }
+        next.resonance = parsedResonance.value ?? null;
+      }
+
       let resolvedProject = null;
       let projectCreated = false;
 
@@ -2314,6 +2927,7 @@ export class FocusStore extends EventEmitter {
             status: "active",
             createdAt: new Date().toISOString(),
             archivedAt: null,
+            pockets: [],
           };
           this.projects.push(resolvedProject);
           projectCreated = true;
@@ -2345,12 +2959,47 @@ export class FocusStore extends EventEmitter {
         }
       }
 
+      const projectChanged =
+        projectCreated ||
+        (next.projectId ?? null) !== (current.projectId ?? null);
+
+      if (projectChanged) {
+        next.pocketId = null;
+      }
+
+      let pocketCreated = false;
+      let projectForPocket = null;
+      if (input.pocketId !== undefined || input.pocketTitle !== undefined) {
+        projectForPocket = next.projectId
+          ? this.projects.find(
+              (candidate) => candidate.id === next.projectId,
+            ) || null
+          : null;
+        const pocketResolution = this._resolvePocketInLock(projectForPocket, {
+          pocketId: input.pocketId,
+          pocketTitle: input.pocketTitle,
+        });
+        if (!pocketResolution.ok) {
+          if (projectCreated && resolvedProject) {
+            this.projects = this.projects.filter(
+              (candidate) => candidate.id !== resolvedProject.id,
+            );
+          }
+          return pocketResolution;
+        }
+        next.pocketId = pocketResolution.pocketId || null;
+        pocketCreated = pocketResolution.pocketCreated;
+      }
+
+      const pocketChanged =
+        (next.pocketId ?? null) !== (current.pocketId ?? null);
+
       this.notes[index] = next;
       this._sortNotes();
 
       try {
         await this._persistNotes();
-        if (projectCreated) await this._persistProjects();
+        if (projectCreated || pocketCreated) await this._persistProjects();
       } catch (error) {
         this.notes[index] = current;
         this._sortNotes();
@@ -2359,16 +3008,18 @@ export class FocusStore extends EventEmitter {
             (candidate) => candidate.id !== resolvedProject.id,
           );
         }
+        if (pocketCreated && projectForPocket) {
+          projectForPocket.pockets = projectForPocket.pockets.filter(
+            (pocket) => pocket.id !== next.pocketId,
+          );
+        }
         throw error;
       }
 
       const enrichedNext = this._enrichNote(next);
       this.emit("note_updated", { note: enrichedNext, state: this._state() });
 
-      const projectChanged =
-        projectCreated ||
-        (next.projectId ?? null) !== (current.projectId ?? null);
-      if (projectChanged) {
+      if (projectChanged || pocketChanged || pocketCreated) {
         this.emit("projects_updated", this._projectListState(false));
       }
 
@@ -2486,6 +3137,18 @@ export class FocusStore extends EventEmitter {
     return id;
   }
 
+  _newPocketId() {
+    let id;
+    do {
+      id = `pock_${randomBytes(4).toString("hex")}`;
+    } while (
+      this.projects.some((project) =>
+        (project.pockets || []).some((pocket) => pocket.id === id),
+      )
+    );
+    return id;
+  }
+
   _findProjectIndex(id) {
     if (id === undefined || id === null) return -1;
     const text = String(id).trim();
@@ -2516,6 +3179,135 @@ export class FocusStore extends EventEmitter {
     };
   }
 
+  _pocketNotFound(id) {
+    return {
+      ok: false,
+      status: 404,
+      code: "POCKET_NOT_FOUND",
+      error: `找不到牌袋：${String(id)}`,
+    };
+  }
+
+  _resolvePocketInLock(project, { pocketId, pocketTitle } = {}) {
+    if (!project) {
+      const hasPocketId =
+        typeof pocketId === "string" && pocketId.trim().length > 0;
+      const hasPocketTitle =
+        typeof pocketTitle === "string" && pocketTitle.trim().length > 0;
+      if (hasPocketId || hasPocketTitle) {
+        return invalidInput("指定牌袋时必须先归属一条主线项目");
+      }
+      return { ok: true, pocketId: null, pocketCreated: false };
+    }
+
+    if (!Array.isArray(project.pockets)) project.pockets = [];
+
+    if (typeof pocketTitle === "string" && pocketTitle.trim().length > 0) {
+      const clean = pocketTitle.trim();
+      if (clean.length > POCKET_TITLE_MAX) {
+        return invalidInput(`pocketTitle 最多 ${POCKET_TITLE_MAX} 个字符`);
+      }
+      const existing = project.pockets.find(
+        (pocket) => pocket.title.toLowerCase() === clean.toLowerCase(),
+      );
+      if (existing) {
+        return { ok: true, pocketId: existing.id, pocketCreated: false };
+      }
+      if (project.pockets.length >= MAX_PROJECT_POCKETS) {
+        return {
+          ok: false,
+          status: 409,
+          code: "PROJECT_POCKETS_FULL",
+          error: `单个主线木格最多容纳 ${MAX_PROJECT_POCKETS} 个并行牌袋，请先合并或拆去不再使用的牌袋。`,
+        };
+      }
+      const pocket = {
+        id: this._newPocketId(),
+        title: clean,
+        createdAt: new Date().toISOString(),
+      };
+      project.pockets.push(pocket);
+      return { ok: true, pocketId: pocket.id, pocketCreated: true };
+    }
+
+    if (pocketId !== undefined) {
+      if (pocketId === null) {
+        return { ok: true, pocketId: null, pocketCreated: false };
+      }
+      if (typeof pocketId !== "string") {
+        return invalidInput("pocketId 必须是字符串或 null");
+      }
+      const cleanPocketId = pocketId.trim();
+      if (cleanPocketId.length === 0) {
+        return { ok: true, pocketId: null, pocketCreated: false };
+      }
+      const found = project.pockets.find(
+        (pocket) => pocket.id === cleanPocketId,
+      );
+      if (!found) {
+        return this._pocketNotFound(pocketId);
+      }
+      return { ok: true, pocketId: found.id, pocketCreated: false };
+    }
+
+    return { ok: true, pocketId: undefined, pocketCreated: false };
+  }
+
+  _resolveSliceStepPockets(project, steps, source = {}) {
+    const defaultPocketId = source.pocketId;
+    const defaultPocketTitle = source.pocketTitle;
+    const resolvedSteps = [];
+
+    for (const step of steps) {
+      const hasStepPocketId = step.pocketId !== undefined;
+      const hasStepPocketTitle = step.pocketTitle !== undefined;
+      let pocketId = defaultPocketId;
+      let pocketTitle = defaultPocketTitle;
+      if (hasStepPocketId || hasStepPocketTitle) {
+        pocketId = hasStepPocketId ? step.pocketId : undefined;
+        pocketTitle = hasStepPocketTitle ? step.pocketTitle : undefined;
+      }
+
+      const resolution = this._resolvePocketInLock(project, {
+        pocketId,
+        pocketTitle,
+      });
+      if (!resolution.ok) return resolution;
+
+      resolvedSteps.push({
+        ...step,
+        pocketId: resolution.pocketId || null,
+        pocketCreated: resolution.pocketCreated,
+      });
+    }
+
+    return { ok: true, steps: resolvedSteps };
+  }
+
+  _enrichPocket(project, pocket) {
+    const pocketNotes = this.notes.filter(
+      (note) => note.projectId === project.id && note.pocketId === pocket.id,
+    );
+    const drawerCount = this.drawer.filter(
+      (item) => item.projectId === project.id && item.pocketId === pocket.id,
+    ).length;
+    const activeNoteCount = pocketNotes.length;
+    const activeSlots = pocketNotes
+      .map((note) => note.slot)
+      .sort((a, b) => Number(a) - Number(b));
+
+    return {
+      ...pocket,
+      drawerCount,
+      activeNoteCount,
+      activeSlots,
+      needsNextStep:
+        project.status === "active" &&
+        drawerCount === 0 &&
+        activeNoteCount === 0,
+    };
+  }
+
   _enrichProject(project) {
     if (!project) return null;
     const projectNotes = this.notes.filter(
@@ -2528,9 +3320,23 @@ export class FocusStore extends EventEmitter {
     const activeSlots = projectNotes
       .map((note) => note.slot)
       .sort((a, b) => Number(a) - Number(b));
+    const pockets = (project.pockets || []).map((pocket) =>
+      this._enrichPocket(project, pocket),
+    );
+    const unassignedDrawerCount = this.drawer.filter(
+      (item) =>
+        item.projectId === project.id &&
+        (!item.pocketId ||
+          !(project.pockets || []).some(
+            (pocket) => pocket.id === item.pocketId,
+          )),
+    ).length;
 
     return {
       ...project,
+      pockets,
+      pocketCount: pockets.length,
+      unassignedDrawerCount,
       drawerCount,
       activeNoteCount,
       activeSlots,
@@ -2612,32 +3418,114 @@ export class FocusStore extends EventEmitter {
     return payload;
   }
 
-  _enrichNote(note) {
-    const enriched = cloneNote(note);
-    const project = note.projectId
+  _computeResonanceMeta(entry) {
+    if (!entry || !entry.resonance || !entry.resonance.token) return null;
+
+    const { token, role } = entry.resonance;
+    const norm = String(token).toLowerCase();
+    const projId = entry.projectId || null;
+    const useProjectScope = projId !== null && SINGLE_CHAR_PRESETS.has(norm);
+    const resonanceKey = useProjectScope
+      ? `${projId}:${norm}`
+      : `global:${norm}`;
+
+    const keyFor = (candidate) => {
+      const candidateProj = candidate.projectId || null;
+      const candidateNorm = String(candidate.resonance.token).toLowerCase();
+      return candidateProj !== null && SINGLE_CHAR_PRESETS.has(candidateNorm)
+        ? `${candidateProj}:${candidateNorm}`
+        : `global:${candidateNorm}`;
+    };
+    const matches = (candidate) =>
+      candidate &&
+      candidate.id !== entry.id &&
+      candidate.resonance &&
+      candidate.resonance.token &&
+      keyFor(candidate) === resonanceKey;
+
+    const partnersInNotesAndDrawer = [...this.notes, ...this.drawer].filter(
+      matches,
+    );
+    const partnersInHistory = this.history.filter(matches);
+
+    let status;
+    if (role === "awaits") {
+      if (
+        partnersInNotesAndDrawer.some(
+          (candidate) => candidate.resonance?.role === "feeds",
+        )
+      ) {
+        status = "waiting";
+      } else if (
+        partnersInHistory.some(
+          (candidate) => candidate.resonance?.role === "feeds",
+        )
+      ) {
+        status = "unlocked";
+      } else {
+        status = "waiting";
+      }
+    } else {
+      status = partnersInNotesAndDrawer.some(
+        (candidate) => candidate.resonance?.role === "awaits",
+      )
+        ? "feeding"
+        : "ready";
+    }
+
+    return {
+      token,
+      role,
+      resonanceKey,
+      status,
+      partnerCount:
+        partnersInNotesAndDrawer.length + partnersInHistory.length,
+    };
+  }
+
+  _enrichEntry(entry) {
+    const enriched = cloneNote(entry);
+    const project = entry.projectId
       ? this.projects.find(
-          (candidate) => candidate.id === note.projectId,
+          (candidate) => candidate.id === entry.projectId,
         ) || null
       : null;
     if (project) {
       enriched.projectTitle = project.title;
       enriched.projectColor = project.color;
     }
+
+    let pocket = null;
+    if (project && enriched.pocketId) {
+      pocket =
+        (project.pockets || []).find(
+          (candidate) => candidate.id === enriched.pocketId,
+        ) || null;
+    }
+    if (!pocket) {
+      enriched.pocketId = null;
+      delete enriched.pocketTitle;
+    } else {
+      enriched.pocketTitle = pocket.title;
+    }
+
+    if (enriched.resonance) {
+      const meta = this._computeResonanceMeta(enriched);
+      if (meta) {
+        enriched.resonanceStatus = meta.status;
+        enriched.resonanceKey = meta.resonanceKey;
+      }
+    }
+
     return enriched;
   }
 
+  _enrichNote(note) {
+    return this._enrichEntry(note);
+  }
+
   _enrichDrawerItem(item) {
-    const enriched = cloneNote(item);
-    const project = item.projectId
-      ? this.projects.find(
-          (candidate) => candidate.id === item.projectId,
-        ) || null
-      : null;
-    if (project) {
-      enriched.projectTitle = project.title;
-      enriched.projectColor = project.color;
-    }
-    return enriched;
+    return this._enrichEntry(item);
   }
 
   _dailySnapshot(dateKey) {
@@ -2854,6 +3742,8 @@ export class FocusStore extends EventEmitter {
       drawer.push(item);
     }
     this.drawer = drawer;
+    this._sanitizePocketRefs(this.notes);
+    this._sanitizePocketRefs(this.drawer);
 
     const seenDailyIds = new Set();
     const daily = [];
@@ -2912,11 +3802,32 @@ export class FocusStore extends EventEmitter {
       dailyId:
         typeof raw.dailyId === "string" && raw.dailyId ? raw.dailyId : null,
       projectId: normalizeProjectId(raw.projectId),
+      pocketId: normalizePocketId(raw.pocketId),
+      resonance: normalizeLoadedResonance(raw.resonance),
       createdAt:
         typeof raw.createdAt === "string"
           ? raw.createdAt
           : new Date().toISOString(),
     };
+  }
+
+  _sanitizePocketRefs(entries) {
+    for (const entry of entries) {
+      if (!entry.pocketId) continue;
+      const project = entry.projectId
+        ? this.projects.find(
+            (candidate) => candidate.id === entry.projectId,
+          ) || null
+        : null;
+      if (
+        !project ||
+        !(project.pockets || []).some(
+          (pocket) => pocket.id === entry.pocketId,
+        )
+      ) {
+        entry.pocketId = null;
+      }
+    }
   }
 
   _normalizeProject(raw) {
@@ -2944,6 +3855,7 @@ export class FocusStore extends EventEmitter {
             ? raw.archivedAt
             : new Date().toISOString()
           : null,
+      pockets: normalizePockets(raw.pockets),
     };
   }
 
@@ -2992,6 +3904,8 @@ export class FocusStore extends EventEmitter {
         typeof raw.detail === "string" ? raw.detail.trim().slice(0, DETAIL_MAX) : "",
       color: VALID_COLORS.includes(raw.color) ? raw.color : null,
       projectId: normalizeProjectId(raw.projectId),
+      pocketId: normalizePocketId(raw.pocketId),
+      resonance: normalizeLoadedResonance(raw.resonance),
       source:
         typeof raw.source === "string" && raw.source.length > 0
           ? raw.source

@@ -110,6 +110,29 @@ const TOOLS = [
           description:
             "可选：归入某条长期主线隔板的 id（proj_xxxxxxxx），颜色会自动继承该主线。Optional project divider id to attach provenance.",
         },
+        pocketId: {
+          type: "string",
+          minLength: 1,
+          description:
+            "可选：归入某条主线下的并行牌袋 id（pock_xxxxxxxx）。Optional pocket id inside the project divider.",
+        },
+        pocketTitle: {
+          type: "string",
+          maxLength: 36,
+          description:
+            "可选：按标题归入/自动创建并行牌袋（同一主线内不区分大小写复用）。Optional pocket title; auto-created inside the project.",
+        },
+        resonance: {
+          type: "object",
+          properties: {
+            token: { type: "string", minLength: 1, maxLength: 16 },
+            role: { type: "string", enum: ["feeds", "awaits"] },
+          },
+          required: ["token"],
+          additionalProperties: false,
+          description:
+            "可选：悬停共鸣信物。feeds 完成时解锁同 token 的 awaits 联动步骤。Optional paired resonance token.",
+        },
       },
       required: ["title"],
       additionalProperties: false,
@@ -210,6 +233,29 @@ const TOOLS = [
           minLength: 1,
           description:
             "可选：归入某条长期主线隔板的 id（proj_xxxxxxxx），颜色会自动继承该主线。Optional project divider id.",
+        },
+        pocketId: {
+          type: "string",
+          minLength: 1,
+          description:
+            "可选：归入某条主线下的并行牌袋 id（pock_xxxxxxxx）。Optional pocket id inside the project divider.",
+        },
+        pocketTitle: {
+          type: "string",
+          maxLength: 36,
+          description:
+            "可选：按标题归入/自动创建并行牌袋（同一主线内不区分大小写复用）。Optional pocket title.",
+        },
+        resonance: {
+          type: "object",
+          properties: {
+            token: { type: "string", minLength: 1, maxLength: 16 },
+            role: { type: "string", enum: ["feeds", "awaits"] },
+          },
+          required: ["token"],
+          additionalProperties: false,
+          description:
+            "可选：悬停共鸣信物。feeds 完成时解锁同 token 的 awaits 联动步骤。Optional paired resonance token.",
         },
       },
       required: ["title"],
@@ -425,6 +471,12 @@ const TOOLS = [
           description:
             "默认 true：有空位时把第一步挂上晾衣绳；false 时所有步骤都进纸匣。Whether to hang the first step when a slot is free.",
         },
+        pocketTitle: {
+          type: "string",
+          maxLength: 36,
+          description:
+            "可选：把所有步骤归入同一个并行牌袋（不存在时自动创建）。Optional pocket title applied to every step.",
+        },
       },
       required: ["projectTitle", "steps"],
       additionalProperties: false,
@@ -460,6 +512,12 @@ const TOOLS = [
           enum: ["cream", "sage", "apricot"],
           description: "可选：主线纸色。Optional paper color.",
         },
+        pocketTitle: {
+          type: "string",
+          maxLength: 36,
+          description:
+            "可选：把所有拆出的步骤归入同一个并行牌袋（不存在时自动创建）。Optional pocket title applied to every step.",
+        },
       },
       required: ["target", "steps"],
       additionalProperties: false,
@@ -479,6 +537,41 @@ const TOOLS = [
         },
       },
       required: ["id"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "focus_project_pocket",
+    description:
+      "在一条长期主线隔板下管理并行牌袋（sub-branch card pockets）：action=add 新增、rename 重命名、remove 删除。每条主线最多 12 个牌袋；同名（不区分大小写）会幂等复用。Manage parallel pocket branches inside a project divider; max 12 pockets per project.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: {
+          type: "string",
+          enum: ["add", "rename", "remove"],
+          description: "add | rename | remove。Pocket operation.",
+        },
+        projectId: {
+          type: "string",
+          minLength: 1,
+          description:
+            "项目隔板 id（如 proj_ab12cd34）。Project divider id.",
+        },
+        pocketId: {
+          type: "string",
+          minLength: 1,
+          description:
+            "牌袋 id（如 pock_ab12cd34）；rename / remove 时必填。Pocket id; required for rename/remove.",
+        },
+        title: {
+          type: "string",
+          maxLength: 36,
+          description:
+            "牌袋标题（最多 36 字）；add / rename 时必填。Pocket title; required for add/rename.",
+        },
+      },
+      required: ["action", "projectId"],
       additionalProperties: false,
     },
   },
@@ -557,6 +650,9 @@ async function executeTool(name, args) {
         color: args.color,
         slot: args.slot,
         projectId: args.projectId,
+        pocketId: args.pocketId,
+        pocketTitle: args.pocketTitle,
+        resonance: args.resonance,
       };
       return withFallback(
         () =>
@@ -626,6 +722,9 @@ async function executeTool(name, args) {
         color: args.color,
         reason: args.reason,
         projectId: args.projectId,
+        pocketId: args.pocketId,
+        pocketTitle: args.pocketTitle,
+        resonance: args.resonance,
       };
       return withFallback(
         () => requestApi("/api/drawer", { method: "POST", body: payload }),
@@ -775,6 +874,7 @@ async function executeTool(name, args) {
         projectTitle: args.projectTitle,
         steps: args.steps,
         color: args.color,
+        pocketTitle: args.pocketTitle,
         hangFirst: args.hangFirst === undefined ? true : args.hangFirst,
       };
       return withFallback(
@@ -812,6 +912,7 @@ async function executeTool(name, args) {
         steps: args.steps,
         projectTitle: args.projectTitle,
         color: args.color,
+        pocketTitle: args.pocketTitle,
       };
       return withFallback(
         () =>
@@ -839,6 +940,89 @@ async function executeTool(name, args) {
             { method: "POST" },
           ),
         () => getStore().archiveProject(args.id),
+      );
+    }
+
+    case "focus_project_pocket": {
+      const action = args.action;
+      if (!["add", "rename", "remove"].includes(action)) {
+        return {
+          ok: false,
+          status: 400,
+          code: "INVALID_INPUT",
+          error: "action 必填：add / rename / remove",
+        };
+      }
+      if (
+        args.projectId === undefined ||
+        args.projectId === null ||
+        args.projectId === ""
+      ) {
+        return {
+          ok: false,
+          status: 400,
+          code: "INVALID_INPUT",
+          error: "projectId 必填：项目隔板 id",
+        };
+      }
+      const projectId = String(args.projectId);
+      const pocketId =
+        args.pocketId === undefined ||
+        args.pocketId === null ||
+        String(args.pocketId).trim() === ""
+          ? null
+          : String(args.pocketId);
+      const title =
+        args.title === undefined || args.title === null
+          ? ""
+          : String(args.title).trim();
+
+      if (action === "add" || action === "rename") {
+        if (!title) {
+          return {
+            ok: false,
+            status: 400,
+            code: "INVALID_INPUT",
+            error: "title 必填：牌袋标题",
+          };
+        }
+      }
+      if ((action === "rename" || action === "remove") && !pocketId) {
+        return {
+          ok: false,
+          status: 400,
+          code: "INVALID_INPUT",
+          error: "pocketId 必填：牌袋 id",
+        };
+      }
+
+      const basePath = `/api/projects/${encodeURIComponent(projectId)}/pockets`;
+      if (action === "add") {
+        return withFallback(
+          () =>
+            requestApi(basePath, {
+              method: "POST",
+              body: { title },
+            }),
+          () => getStore().addPocket(projectId, { title }),
+        );
+      }
+      if (action === "rename") {
+        return withFallback(
+          () =>
+            requestApi(
+              `${basePath}/${encodeURIComponent(pocketId)}`,
+              { method: "PATCH", body: { title } },
+            ),
+          () => getStore().updatePocket(projectId, pocketId, { title }),
+        );
+      }
+      return withFallback(
+        () =>
+          requestApi(`${basePath}/${encodeURIComponent(pocketId)}`, {
+            method: "DELETE",
+          }),
+        () => getStore().removePocket(projectId, pocketId),
       );
     }
 

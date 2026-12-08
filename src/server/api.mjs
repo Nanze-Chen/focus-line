@@ -381,6 +381,10 @@ function buildSchema({ host, port }) {
             source: "manual",
             color: "cream",
             slot: 1,
+            projectId: "proj_xxxxxxxx",
+            pocketId: "pock_xxxxxxxx",
+            pocketTitle: "改简历找公司",
+            resonance: { token: "甲", role: "feeds" },
           },
           required: ["title"],
         },
@@ -720,6 +724,50 @@ function buildSchema({ host, port }) {
         },
       },
       {
+        method: "POST",
+        path: "/api/projects/:id/pockets",
+        description:
+          "在一条主线项目下新增并行牌袋（sub-branch card pocket）。title 必填（1..36 字）；同一项目内按不区分大小写幂等复用，已存在时返回 200 POCKET_EXISTS。每条主线最多 12 个牌袋，超出返回 409 PROJECT_POCKETS_FULL。",
+        request: {
+          contentType: "application/json",
+          body: { title: "改简历找公司" },
+          required: ["title"],
+        },
+        statuses: {
+          200: "POCKET_EXISTS",
+          201: "POCKET_ADDED",
+          400: "INVALID_INPUT",
+          404: "PROJECT_NOT_FOUND",
+          409: "PROJECT_POCKETS_FULL",
+        },
+      },
+      {
+        method: "PATCH",
+        path: "/api/projects/:id/pockets/:pocketId",
+        description:
+          "重命名一个并行牌袋；title 必填（1..36 字），同项目内不允许与其他牌袋重名（不区分大小写）。",
+        request: {
+          contentType: "application/json",
+          body: { title: "室内多智能体" },
+          required: ["title"],
+        },
+        statuses: {
+          200: "POCKET_UPDATED",
+          400: "INVALID_INPUT",
+          404: "PROJECT_NOT_FOUND | POCKET_NOT_FOUND",
+        },
+      },
+      {
+        method: "DELETE",
+        path: "/api/projects/:id/pockets/:pocketId",
+        description:
+          "删除一个并行牌袋；原本归入该牌袋的便签与纸匣条目会解除 pocketId 归属，但任务本身仍保留在主线里（视为未分配的主脉）。",
+        statuses: {
+          200: "POCKET_REMOVED",
+          404: "PROJECT_NOT_FOUND | POCKET_NOT_FOUND",
+        },
+      },
+      {
         method: "PATCH",
         path: "/api/projects/:id",
         description:
@@ -793,7 +841,26 @@ function buildSchema({ host, port }) {
         source: "string (manual|antigravity|moss|...)",
         dailyId: "string (daily_xxxxxxxx) | null",
         projectId: "string (proj_xxxxxxxx) | null",
+        pocketId: "string (pock_xxxxxxxx) | null",
+        pocketTitle: "string, 1..36 chars (only when the pocket exists)",
+        resonance: "Resonance | null",
+        resonanceStatus: "waiting|unlocked|feeding|ready (only when resonance is set)",
+        resonanceKey: "string (only when resonance is set)",
         createdAt: "ISO-8601 string",
+      },
+      resonance: {
+        token: "string, 1..16 chars after stripping #/〔〕/[] wrappers",
+        role: "feeds|awaits",
+      },
+      pocket: {
+        id: "string (pock_xxxxxxxx)",
+        title: "string, 1..36 chars after trim",
+        createdAt: "ISO-8601 string",
+        drawerCount: "integer: drawer items in this pocket",
+        activeNoteCount: "integer: active clothesline notes in this pocket",
+        activeSlots: "integer[]: slots where this pocket currently hangs",
+        needsNextStep:
+          "boolean: active project && pocket drawerCount === 0 && activeNoteCount === 0",
       },
       reminder: {
         headline: "string",
@@ -808,6 +875,11 @@ function buildSchema({ host, port }) {
         detail: "string, 0..200 chars after trim",
         color: "cream|sage|apricot|null",
         projectId: "string (proj_xxxxxxxx) | null",
+        pocketId: "string (pock_xxxxxxxx) | null",
+        pocketTitle: "string, 1..36 chars (only when the pocket exists)",
+        resonance: "Resonance | null",
+        resonanceStatus: "waiting|unlocked|feeding|ready (only when resonance is set)",
+        resonanceKey: "string (only when resonance is set)",
         source: "string (manual|antigravity|moss|...)",
         parkedAt: "ISO-8601 string",
         reason: "string, 0..120 chars after trim",
@@ -819,6 +891,10 @@ function buildSchema({ host, port }) {
         status: "active|archived",
         createdAt: "ISO-8601 string",
         archivedAt: "ISO-8601 string|null",
+        pockets: "Pocket[]: parallel sub-branch card pockets under this project bay",
+        pocketCount: "integer: 0..12",
+        unassignedDrawerCount:
+          "integer: drawer items in this project without a valid pocket",
         drawerCount: "integer: drawer items belonging to this project",
         activeNoteCount: "integer: active clothesline notes belonging to this project",
         activeSlots: "integer[]: slots where this project currently hangs",
@@ -910,6 +986,17 @@ function buildSchema({ host, port }) {
         httpStatus: 404,
         code: "PROJECT_NOT_FOUND",
         description: "找不到对应 id 的项目隔板。",
+      },
+      POCKET_NOT_FOUND: {
+        httpStatus: 404,
+        code: "POCKET_NOT_FOUND",
+        description: "找不到对应 id 的并行牌袋。",
+      },
+      PROJECT_POCKETS_FULL: {
+        httpStatus: 409,
+        code: "PROJECT_POCKETS_FULL",
+        description:
+          "单个主线木格最多容纳 12 个并行牌袋；请先合并或拆去不再使用的牌袋。",
       },
       CLOTHESLINE_FULL: {
         httpStatus: 409,
@@ -1215,6 +1302,37 @@ export function createApiServer({
       if (method !== "POST") return methodNotAllowed(res, "POST");
       const result = await store.archiveProject(projectArchiveMatch[1]);
       sendJson(res, result.status || (result.ok ? 200 : 400), result);
+      return;
+    }
+
+    const projectPocketItemMatch = pathname.match(
+      /^\/api\/projects\/([^/]+)\/pockets\/([^/]+)$/,
+    );
+    if (projectPocketItemMatch) {
+      const projectId = projectPocketItemMatch[1];
+      const pocketId = projectPocketItemMatch[2];
+      if (method === "PATCH") {
+        const body = await readJsonBody(req);
+        const result = await store.updatePocket(projectId, pocketId, body);
+        sendJson(res, result.status || (result.ok ? 200 : 400), result);
+        return;
+      }
+      if (method === "DELETE") {
+        const result = await store.removePocket(projectId, pocketId);
+        sendJson(res, result.status || (result.ok ? 200 : 400), result);
+        return;
+      }
+      return methodNotAllowed(res, "PATCH, DELETE");
+    }
+
+    const projectPocketsMatch = pathname.match(
+      /^\/api\/projects\/([^/]+)\/pockets$/,
+    );
+    if (projectPocketsMatch) {
+      if (method !== "POST") return methodNotAllowed(res, "POST");
+      const body = await readJsonBody(req);
+      const result = await store.addPocket(projectPocketsMatch[1], body);
+      sendJson(res, result.status || (result.ok ? 201 : 400), result);
       return;
     }
 

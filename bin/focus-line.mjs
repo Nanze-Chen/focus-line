@@ -47,6 +47,12 @@ const USAGE = `Focus-Line 晾衣绳专注便签 CLI
   daily remove <id>         删除日课模板
   project [list]            查看长期主线隔板（项目纸匣）
   project add <title>       新建一条长期主线隔板
+  project pocket add <projectId> <title>
+                            在主线里新增一个并行牌袋
+  project pocket rename <projectId> <pocketId> <title>
+                            重命名一个并行牌袋
+  project pocket remove <projectId> <pocketId>
+                            删除一个并行牌袋（任务保留，解除归属）
   project slice <title> <step1> [step2...]
                             创建/复用主线隔板并批量拆入微步骤
   project archive <id>      归档一条主线隔板
@@ -63,6 +69,9 @@ add 选项:
   --color <color>           cream | sage | apricot
   --slot <1|2|3>            指定空位；已占用时自动选择最小空位
   --project <projectId>     归入某条长期主线隔板（颜色会自动继承）
+  --pocket <idOrTitle>      归入并行牌袋（pock_ 开头按 id，否则按标题）
+  --feeds <token>           挂上「发出」共鸣信物，例如 --feeds 甲
+  --awaits <token>          挂上「等待」共鸣信物，例如 --awaits 甲
 
 park 选项:
   --reason <text>           暂存原因（最多 120 字）
@@ -72,6 +81,9 @@ drawer add 选项:
   --source <name>           来源（默认 manual）
   --color <color>           cream | sage | apricot
   --project <projectId>     归入某条长期主线隔板（颜色会自动继承）
+  --pocket <idOrTitle>      归入并行牌袋（pock_ 开头按 id，否则按标题）
+  --feeds <token>           挂上「发出」共鸣信物
+  --awaits <token>          挂上「等待」共鸣信物
 
 drawer pull 选项:
   --slot <1|2|3>            指定空位；已占用时自动选择最小空位
@@ -86,10 +98,12 @@ daily hang 选项:
 project slice 选项:
   --no-hang                 不把第一个微步骤挂上晾衣绳，全部进纸匣
   --color <color>           cream | sage | apricot
+  --pocket <pocketTitle>    把所有步骤归入同一个并行牌袋
 
 slice 选项:
   --project <title>         归入/新建的主线隔板标题
   --color <color>           cream | sage | apricot
+  --pocket <pocketTitle>    把所有步骤归入同一个并行牌袋
 
 全局选项:
   --json                    输出结构化 JSON
@@ -197,6 +211,9 @@ function parseAddArgs(args) {
     color: undefined,
     slot: undefined,
     project: undefined,
+    pocket: undefined,
+    feeds: undefined,
+    awaits: undefined,
   };
   const positionals = [];
 
@@ -208,7 +225,19 @@ function parseAddArgs(args) {
         ? arg.slice(2, equalsIndex === -1 ? undefined : equalsIndex)
         : null;
 
-    if (key && ["detail", "source", "color", "slot", "project"].includes(key)) {
+    if (
+      key &&
+      [
+        "detail",
+        "source",
+        "color",
+        "slot",
+        "project",
+        "pocket",
+        "feeds",
+        "awaits",
+      ].includes(key)
+    ) {
       const value =
         equalsIndex === -1
           ? readOptionValue(args, ++index, `--${key}`)
@@ -296,6 +325,9 @@ function parseDrawerAddArgs(args) {
     "source",
     "color",
     "project",
+    "pocket",
+    "feeds",
+    "awaits",
   ]);
   const title = positionals.join(" ").trim();
 
@@ -330,7 +362,7 @@ function parseProjectAddArgs(args) {
 }
 
 function parseProjectSliceArgs(args) {
-  const parsed = { color: undefined, noHang: false };
+  const parsed = { color: undefined, pocket: undefined, noHang: false };
   const positionals = [];
 
   for (let index = 0; index < args.length; index += 1) {
@@ -346,10 +378,10 @@ function parseProjectSliceArgs(args) {
         ? arg.slice(2, equalsIndex === -1 ? undefined : equalsIndex)
         : null;
 
-    if (key === "color") {
-      parsed.color =
+    if (key === "color" || key === "pocket") {
+      parsed[key] =
         equalsIndex === -1
-          ? readOptionValue(args, ++index, "--color")
+          ? readOptionValue(args, ++index, `--${key}`)
           : arg.slice(equalsIndex + 1);
       continue;
     }
@@ -378,12 +410,17 @@ function parseProjectSliceArgs(args) {
     projectTitle,
     steps,
     color: parsed.color,
+    pocketTitle: parsed.pocket,
     hangFirst: !parsed.noHang,
   };
 }
 
 function parseSliceArgs(args) {
-  const { parsed, positionals } = parseKeyOptions(args, ["project", "color"]);
+  const { parsed, positionals } = parseKeyOptions(args, [
+    "project",
+    "color",
+    "pocket",
+  ]);
   const [target, ...steps] = positionals;
 
   if (!target) {
@@ -403,9 +440,32 @@ function parseSliceArgs(args) {
     steps,
     projectTitle: parsed.project,
     color: parsed.color,
+    pocketTitle: parsed.pocket,
   };
 }
 
+
+function applyPocketAndResonance(payload, parsed) {
+  if (parsed.pocket !== undefined) {
+    const pocket = String(parsed.pocket).trim();
+    if (pocket.startsWith("pock_")) {
+      payload.pocketId = pocket;
+    } else {
+      payload.pocketTitle = pocket;
+    }
+  }
+
+  if (parsed.feeds !== undefined && parsed.awaits !== undefined) {
+    throw new CliError("--feeds 和 --awaits 不能同时使用");
+  }
+  if (parsed.feeds !== undefined) {
+    payload.resonance = { token: parsed.feeds, role: "feeds" };
+  } else if (parsed.awaits !== undefined) {
+    payload.resonance = { token: parsed.awaits, role: "awaits" };
+  }
+
+  return payload;
+}
 
 function parseDrawerPullArgs(args) {
   const { parsed, positionals } = parseKeyOptions(args, ["slot"]);
@@ -820,6 +880,15 @@ function formatProjectList(result) {
           tags.length > 0 ? ` · ${tags.join(" · ")}` : ""
         }`,
       );
+      if (Array.isArray(project.pockets) && project.pockets.length > 0) {
+        const summary = project.pockets
+          .map(
+            (pocket) =>
+              `${pocket.title}（绳${pocket.activeNoteCount || 0}/匣${pocket.drawerCount || 0}）`,
+          )
+          .join("、");
+        lines.push(`      牌袋 ${project.pockets.length}：${summary}`);
+      }
     }
   }
 
@@ -877,6 +946,23 @@ function formatProjectRemoved(result) {
   return `已删除主线隔板「${result.project.title}」，相关便签仍保留为无主线任务。\n`;
 }
 
+function formatProjectPocket(result) {
+  if (!result.ok) return errorText(result);
+  if (result.code === "POCKET_ADDED") {
+    return `已新增并行牌袋「${result.pocket.title}」（${result.pocket.id}）。\n`;
+  }
+  if (result.code === "POCKET_EXISTS") {
+    return `牌袋「${result.pocket.title}」已经存在，直接复用（${result.pocket.id}）。\n`;
+  }
+  if (result.code === "POCKET_UPDATED") {
+    return `已重命名牌袋为「${result.pocket.title}」（${result.pocket.id}）。\n`;
+  }
+  if (result.code === "POCKET_REMOVED") {
+    return `已删除并行牌袋「${result.pocket.title}」，相关任务保留在主线里。\n`;
+  }
+  return `${result.code || "POCKET_OK"}\n`;
+}
+
 async function runList(options) {
   const result = await callWithFallback(
     options,
@@ -897,14 +983,17 @@ async function runCheck(options) {
 
 async function runAdd(options, args) {
   const parsed = parseAddArgs(args);
-  const payload = {
-    title: parsed.title,
-    detail: parsed.detail,
-    source: parsed.source,
-    color: parsed.color,
-    slot: parsed.slot,
-    projectId: parsed.project,
-  };
+  const payload = applyPocketAndResonance(
+    {
+      title: parsed.title,
+      detail: parsed.detail,
+      source: parsed.source,
+      color: parsed.color,
+      slot: parsed.slot,
+      projectId: parsed.project,
+    },
+    parsed,
+  );
 
   const result = await callWithFallback(
     options,
@@ -1000,13 +1089,16 @@ async function runDrawerList(options) {
 
 async function runDrawerAdd(options, args) {
   const parsed = parseDrawerAddArgs(args);
-  const payload = {
-    title: parsed.title,
-    detail: parsed.detail,
-    source: parsed.source,
-    color: parsed.color,
-    projectId: parsed.project,
-  };
+  const payload = applyPocketAndResonance(
+    {
+      title: parsed.title,
+      detail: parsed.detail,
+      source: parsed.source,
+      color: parsed.color,
+      projectId: parsed.project,
+    },
+    parsed,
+  );
 
   const result = await callWithFallback(
     options,
@@ -1148,6 +1240,82 @@ async function runProjectRemove(options, args) {
   return { result, human: formatProjectRemoved(result) };
 }
 
+async function runProjectPocket(options, args) {
+  const subcommand = args[0];
+
+  if (subcommand === "add") {
+    if (args.length < 3) {
+      throw new CliError(
+        'project pocket add 需要 <projectId> <title>，例如：focus-line project pocket add proj_ab12cd34 "改简历找公司"',
+      );
+    }
+    const projectId = args[1];
+    const title = args.slice(2).join(" ").trim();
+    if (!title) {
+      throw new CliError("project pocket add 需要一个牌袋标题");
+    }
+    const result = await callWithFallback(
+      options,
+      () =>
+        httpJson(
+          options.port,
+          `/api/projects/${encodeURIComponent(projectId)}/pockets`,
+          { method: "POST", body: { title } },
+        ),
+      () => localStore(options).addPocket(projectId, { title }),
+    );
+    return { result, human: formatProjectPocket(result) };
+  }
+
+  if (subcommand === "rename") {
+    if (args.length < 4) {
+      throw new CliError(
+        'project pocket rename 需要 <projectId> <pocketId> <title>，例如：focus-line project pocket rename proj_ab12cd34 pock_1234abcd "改简历"',
+      );
+    }
+    const projectId = args[1];
+    const pocketId = args[2];
+    const title = args.slice(3).join(" ").trim();
+    if (!title) {
+      throw new CliError("project pocket rename 需要一个新标题");
+    }
+    const result = await callWithFallback(
+      options,
+      () =>
+        httpJson(
+          options.port,
+          `/api/projects/${encodeURIComponent(projectId)}/pockets/${encodeURIComponent(pocketId)}`,
+          { method: "PATCH", body: { title } },
+        ),
+      () => localStore(options).updatePocket(projectId, pocketId, { title }),
+    );
+    return { result, human: formatProjectPocket(result) };
+  }
+
+  if (subcommand === "remove") {
+    if (args.length < 3) {
+      throw new CliError(
+        "project pocket remove 需要 <projectId> <pocketId>",
+      );
+    }
+    const projectId = args[1];
+    const pocketId = args[2];
+    const result = await callWithFallback(
+      options,
+      () =>
+        httpJson(
+          options.port,
+          `/api/projects/${encodeURIComponent(projectId)}/pockets/${encodeURIComponent(pocketId)}`,
+          { method: "DELETE" },
+        ),
+      () => localStore(options).removePocket(projectId, pocketId),
+    );
+    return { result, human: formatProjectPocket(result) };
+  }
+
+  throw new CliError(`未知 project pocket 子命令：${subcommand || ""}`);
+}
+
 async function runProject(options, args) {
   const subcommand = args[0] || "list";
 
@@ -1157,6 +1325,8 @@ async function runProject(options, args) {
       return runProjectList(options);
     case "add":
       return runProjectAdd(options, args.slice(1));
+    case "pocket":
+      return runProjectPocket(options, args.slice(1));
     case "slice":
       return runProjectSlice(options, args.slice(1));
     case "archive":
@@ -1174,6 +1344,7 @@ async function runSlice(options, args) {
     steps: parsed.steps,
     projectTitle: parsed.projectTitle,
     color: parsed.color,
+    pocketTitle: parsed.pocketTitle,
   };
 
   const result = await callWithFallback(

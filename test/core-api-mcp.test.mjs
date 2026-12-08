@@ -1057,7 +1057,7 @@ test("mcp: initialize, tools/list, 4th add reminder, complete and list", async (
 
   const listedTools = await mcp.request("tools/list");
   const tools = listedTools.result.tools;
-  assert.equal(tools.length, 19);
+  assert.equal(tools.length, 20);
   assert.deepEqual(
     tools.map((tool) => tool.name).sort(),
     [
@@ -1078,6 +1078,7 @@ test("mcp: initialize, tools/list, 4th add reminder, complete and list", async (
       "focus_peek_clothesline",
       "focus_project_archive",
       "focus_project_list",
+      "focus_project_pocket",
       "focus_project_slice",
       "focus_remove_note",
     ].sort(),
@@ -3014,7 +3015,7 @@ test("mcp: project tools and projectId provenance on notes and drawer items", as
   mcp.notify("notifications/initialized");
 
   const tools = (await mcp.request("tools/list")).result.tools;
-  assert.equal(tools.length, 19);
+  assert.equal(tools.length, 20);
 
   const addTool = tools.find((tool) => tool.name === "focus_add_note");
   assert.ok(addTool.inputSchema.properties.projectId);
@@ -3598,6 +3599,731 @@ test("mcp: fifth project returns PROJECT_BAYS_FULL coaching text while reuse suc
   const reusedBody = JSON.parse(reused.result.content[0].text);
   assert.equal(reusedBody.code, "PROJECT_SLICED");
   assert.equal(reusedBody.project.title, "MCP 木格 1");
+
+  assert.equal(mcp.badLines.length, 0, mcp.badLines.join("\n"));
+});
+
+// ---------------------------------------------------------------------------
+// Sub-branch pockets + hover resonance tokens (牌袋 / 悬停共鸣信物)
+// ---------------------------------------------------------------------------
+
+test("store: project sub-branch pockets CRUD, auto-create by pocketTitle, remove unassigns items safely, and persists across reloads", async (t) => {
+  const { dir, store } = await makeStore(t);
+
+  const project = await store.addProject({ title: "奥德赛计划" });
+  const projectId = project.project.id;
+  assert.deepEqual(project.project.pockets, []);
+  assert.equal(project.project.pocketCount, 0);
+
+  const added = await store.addPocket(projectId, {
+    title: "  改简历找公司  ",
+  });
+  assert.equal(added.ok, true);
+  assert.equal(added.status, 201);
+  assert.equal(added.code, "POCKET_ADDED");
+  assert.match(added.pocket.id, /^pock_[0-9a-f]{8}$/);
+  assert.equal(added.pocket.title, "改简历找公司");
+  assert.equal(added.project.pocketCount, 1);
+  assert.equal(added.project.pockets[0].id, added.pocket.id);
+  assert.equal(added.project.pockets[0].needsNextStep, true);
+
+  const duplicate = await store.addPocket(projectId, {
+    title: "改简历找公司",
+  });
+  assert.equal(duplicate.status, 200);
+  assert.equal(duplicate.code, "POCKET_EXISTS");
+  assert.equal(duplicate.pocket.id, added.pocket.id);
+
+  const invalid = await store.addPocket(projectId, { title: "" });
+  assert.equal(invalid.ok, false);
+  assert.equal(invalid.status, 400);
+  assert.equal(invalid.code, "INVALID_INPUT");
+
+  const missingProject = await store.addPocket("proj_nope", { title: "x" });
+  assert.equal(missingProject.status, 404);
+  assert.equal(missingProject.code, "PROJECT_NOT_FOUND");
+
+  const note = await store.addNote({
+    title: "投递第一份简历",
+    projectId,
+    pocketTitle: "改简历找公司",
+    slot: 1,
+  });
+  assert.equal(note.ok, true);
+  assert.equal(note.note.pocketId, added.pocket.id);
+  assert.equal(note.note.pocketTitle, "改简历找公司");
+
+  const drawerItem = await store.addToDrawer({
+    title: "刷三道面试题",
+    projectId,
+    pocketTitle: "室内多智能体",
+  });
+  assert.equal(drawerItem.ok, true);
+  assert.ok(drawerItem.item.pocketId);
+  assert.equal(drawerItem.item.pocketTitle, "室内多智能体");
+  const drawerPocketId = drawerItem.item.pocketId;
+
+  const listed = await store.listProjects();
+  const enriched = listed.projects.find((entry) => entry.id === projectId);
+  assert.equal(enriched.pocketCount, 2);
+  const drawerPocket = enriched.pockets.find(
+    (pocket) => pocket.id === drawerPocketId,
+  );
+  assert.equal(drawerPocket.drawerCount, 1);
+  assert.equal(drawerPocket.activeNoteCount, 0);
+  assert.equal(enriched.unassignedDrawerCount, 0);
+
+  const renamed = await store.updatePocket(projectId, drawerPocketId, {
+    title: "室内智能体",
+  });
+  assert.equal(renamed.ok, true);
+  assert.equal(renamed.status, 200);
+  assert.equal(renamed.code, "POCKET_UPDATED");
+  assert.equal(renamed.pocket.title, "室内智能体");
+  assert.equal(renamed.pocket.drawerCount, 1);
+
+  const duplicateRename = await store.updatePocket(projectId, drawerPocketId, {
+    title: "改简历找公司",
+  });
+  assert.equal(duplicateRename.ok, false);
+  assert.equal(duplicateRename.code, "INVALID_INPUT");
+
+  const missingPocket = await store.updatePocket(
+    projectId,
+    "pock_nope",
+    { title: "x" },
+  );
+  assert.equal(missingPocket.status, 404);
+  assert.equal(missingPocket.code, "POCKET_NOT_FOUND");
+
+  const removed = await store.removePocket(projectId, drawerPocketId);
+  assert.equal(removed.ok, true);
+  assert.equal(removed.status, 200);
+  assert.equal(removed.code, "POCKET_REMOVED");
+  assert.equal(removed.pocket.id, drawerPocketId);
+  assert.equal(removed.project.pocketCount, 1);
+
+  const drawerAfterRemove = await store.listDrawer();
+  assert.equal(drawerAfterRemove.items[0].pocketId, null);
+  assert.equal(drawerAfterRemove.items[0].pocketTitle, undefined);
+  assert.equal(
+    (await store.listProjects()).projects[0].unassignedDrawerCount,
+    1,
+  );
+
+  const secondProject = await store.addProject({ title: "第二主线" });
+  const secondPocket = await store.addPocket(secondProject.project.id, {
+    title: "牌袋 X",
+  });
+  const secondNote = await store.addNote({
+    title: "第二张便签",
+    projectId: secondProject.project.id,
+    pocketId: secondPocket.pocket.id,
+    slot: 2,
+  });
+  assert.equal(secondNote.note.pocketId, secondPocket.pocket.id);
+  const removedProject = await store.removeProject(secondProject.project.id);
+  assert.equal(removedProject.code, "PROJECT_REMOVED");
+  const notesAfterProjectRemove = await store.listNotes();
+  const detached = notesAfterProjectRemove.notes.find(
+    (entry) => entry.id === secondNote.note.id,
+  );
+  assert.equal(detached.projectId, null);
+  assert.equal(detached.pocketId, null);
+
+  for (let index = 2; index <= 12; index += 1) {
+    const extra = await store.addPocket(projectId, {
+      title: `并行牌袋 ${index}`,
+    });
+    assert.equal(extra.code, "POCKET_ADDED");
+  }
+  const full = await store.addPocket(projectId, { title: "第 13 个牌袋" });
+  assert.equal(full.ok, false);
+  assert.equal(full.status, 409);
+  assert.equal(full.code, "PROJECT_POCKETS_FULL");
+
+  const reloaded = new FocusStore({ dataDir: dir });
+  const reloadedProjects = await reloaded.listProjects();
+  const reloadedFirst = reloadedProjects.projects.find(
+    (entry) => entry.id === projectId,
+  );
+  assert.equal(reloadedFirst.pocketCount, 12);
+  assert.equal(
+    reloadedFirst.pockets.some((pocket) => pocket.title === "改简历找公司"),
+    true,
+  );
+  const reloadedNotes = await reloaded.listNotes();
+  assert.equal(reloadedNotes.notes[0].pocketTitle, "改简历找公司");
+  const reloadedDrawer = await reloaded.listDrawer();
+  assert.equal(reloadedDrawer.items[0].pocketId, null);
+});
+
+test("store: resonance tokens pair feeds/awaits, unlock on feeder completion, and smart pocket/unlock auto-pull prioritizes ready & unlocked steps", async (t) => {
+  const { store } = await makeStore(t);
+
+  const project = await store.addProject({ title: "奥德赛计划" });
+  const projectId = project.project.id;
+  const pocket = await store.addPocket(projectId, {
+    title: "改简历找公司",
+  });
+  const pocketId = pocket.pocket.id;
+
+  const feeder = await store.addNote({
+    title: "准备 Demo",
+    projectId,
+    pocketId,
+    slot: 1,
+    resonance: { token: "#Demo", role: "feeds" },
+  });
+  assert.equal(feeder.ok, true);
+  assert.equal(feeder.note.resonance.token, "Demo");
+  assert.equal(feeder.note.resonance.role, "feeds");
+  assert.equal(feeder.note.resonanceStatus, "ready");
+
+  const stale = await store.addToDrawer({
+    title: "等另一个信物",
+    projectId,
+    pocketId,
+    resonance: { token: "Other", role: "awaits" },
+  });
+  assert.equal(stale.ok, true);
+  assert.equal(stale.item.resonanceStatus, "waiting");
+
+  const awaiting = await store.addToDrawer({
+    title: "等 Demo 后投递",
+    projectId,
+    pocketId,
+    resonance: { token: "Demo", role: "awaits" },
+  });
+  assert.equal(awaiting.ok, true);
+  assert.equal(awaiting.item.resonanceStatus, "waiting");
+  assert.equal(awaiting.item.resonanceKey, feeder.note.resonanceKey);
+  assert.equal(feeder.note.resonanceKey, "global:demo");
+
+  const drawerEvents = [];
+  store.on("drawer_updated", (payload) => drawerEvents.push(payload));
+
+  const completed = await store.completeNote(1);
+  assert.equal(completed.ok, true);
+  assert.equal(completed.code, "NOTE_COMPLETED");
+  assert.equal(completed.unlockedItems.length, 1);
+  assert.equal(completed.unlockedItems[0].title, "等 Demo 后投递");
+  assert.equal(completed.unlockedItems[0].resonanceStatus, "unlocked");
+  assert.notEqual(completed.autoPulledNote, null);
+  assert.equal(completed.autoPulledNote.title, "等 Demo 后投递");
+  assert.equal(completed.autoPulledNote.pocketId, pocketId);
+  assert.equal(completed.autoPulledNote.resonance.role, "awaits");
+  assert.match(completed.agentMessage, /信物「Demo」/);
+  assert.match(completed.spokenText, /等 Demo 后投递/);
+  assert.ok(drawerEvents.length > 0);
+
+  const drawerAfter = await store.listDrawer();
+  assert.equal(drawerAfter.count, 1);
+  assert.equal(drawerAfter.items[0].title, "等另一个信物");
+  assert.equal(drawerAfter.items[0].resonanceStatus, "waiting");
+
+  const notesAfter = await store.listNotes();
+  assert.equal(notesAfter.notes[0].title, "等 Demo 后投递");
+  assert.equal(notesAfter.notes[0].pocketId, pocketId);
+  assert.equal(notesAfter.notes[0].resonanceStatus, "unlocked");
+
+  await store.addNote({
+    title: "整理指标口径",
+    projectId,
+    pocketId,
+    slot: 2,
+    resonance: { token: "指标", role: "feeds" },
+  });
+  const awaitsMetric = await store.addToDrawer({
+    title: "等指标确认后写周报",
+    projectId,
+    pocketId,
+    resonance: { token: "指标", role: "awaits" },
+  });
+  const eventsBefore = drawerEvents.length;
+  const completedNoPull = await store.completeNote(2, { autoPull: false });
+  assert.equal(completedNoPull.ok, true);
+  assert.equal(completedNoPull.autoPulledNote, null);
+  assert.equal(completedNoPull.unlockedItems.length, 1);
+  assert.equal(
+    completedNoPull.unlockedItems[0].title,
+    "等指标确认后写周报",
+  );
+  assert.ok(drawerEvents.length > eventsBefore);
+
+  const unlockedInDrawer = await store.listDrawer();
+  const metricItem = unlockedInDrawer.items.find(
+    (item) => item.id === awaitsMetric.item.id,
+  );
+  assert.equal(metricItem.resonanceStatus, "unlocked");
+});
+
+test("http: pocket endpoints, drawer/note pocket & resonance PATCH, and slice into pockets", async (t) => {
+  const { base } = await startTestApi(t);
+
+  const created = await postJson(`${base}/api/projects`, {
+    title: "HTTP 奥德赛计划",
+  });
+  assert.equal(created.status, 201);
+  const projectId = created.body.project.id;
+
+  const pocket = await postJson(
+    `${base}/api/projects/${projectId}/pockets`,
+    { title: "改简历找公司" },
+  );
+  assert.equal(pocket.status, 201);
+  assert.equal(pocket.body.code, "POCKET_ADDED");
+  assert.match(pocket.body.pocket.id, /^pock_/);
+  const pocketId = pocket.body.pocket.id;
+
+  const duplicate = await postJson(
+    `${base}/api/projects/${projectId}/pockets`,
+    { title: "改简历找公司" },
+  );
+  assert.equal(duplicate.status, 200);
+  assert.equal(duplicate.body.code, "POCKET_EXISTS");
+
+  const badPocket = await postJson(
+    `${base}/api/projects/${projectId}/pockets`,
+    { title: "" },
+  );
+  assert.equal(badPocket.status, 400);
+  assert.equal(badPocket.body.code, "INVALID_INPUT");
+
+  const missingProject = await postJson(
+    `${base}/api/projects/proj_nope/pockets`,
+    { title: "x" },
+  );
+  assert.equal(missingProject.status, 404);
+  assert.equal(missingProject.body.code, "PROJECT_NOT_FOUND");
+
+  const renamed = await patchJson(
+    `${base}/api/projects/${projectId}/pockets/${pocketId}`,
+    { title: "改简历找公司·改" },
+  );
+  assert.equal(renamed.status, 200);
+  assert.equal(renamed.body.code, "POCKET_UPDATED");
+  assert.equal(renamed.body.pocket.title, "改简历找公司·改");
+
+  const note = await postJson(`${base}/api/notes`, {
+    title: "准备 Demo",
+    projectId,
+    pocketId,
+    resonance: { token: "#Demo", role: "feeds" },
+  });
+  assert.equal(note.status, 201);
+  assert.equal(note.body.note.pocketId, pocketId);
+  assert.equal(note.body.note.pocketTitle, "改简历找公司·改");
+  assert.equal(note.body.note.resonance.token, "Demo");
+  const noteId = note.body.note.id;
+
+  const drawer = await postJson(`${base}/api/drawer`, {
+    title: "等 Demo 后投递",
+    projectId,
+    pocketTitle: "改简历找公司·改",
+    resonance: { token: "Demo", role: "awaits" },
+  });
+  assert.equal(drawer.status, 201);
+  assert.equal(drawer.body.item.pocketId, pocketId);
+  assert.equal(drawer.body.item.pocketTitle, "改简历找公司·改");
+  assert.equal(drawer.body.item.resonanceStatus, "waiting");
+  const drawerId = drawer.body.item.id;
+
+  const secondPocket = await postJson(
+    `${base}/api/projects/${projectId}/pockets`,
+    { title: "室内多智能体" },
+  );
+  assert.equal(secondPocket.body.code, "POCKET_ADDED");
+
+  const patchedDrawer = await patchJson(`${base}/api/drawer/${drawerId}`, {
+    pocketId: secondPocket.body.pocket.id,
+    resonance: { token: "指标", role: "awaits" },
+  });
+  assert.equal(patchedDrawer.status, 200);
+  assert.equal(patchedDrawer.body.item.pocketId, secondPocket.body.pocket.id);
+  assert.equal(patchedDrawer.body.item.pocketTitle, "室内多智能体");
+  assert.equal(patchedDrawer.body.item.resonance.token, "指标");
+
+  const patchedNote = await patchJson(`${base}/api/notes/${noteId}`, {
+    pocketTitle: "室内多智能体",
+    resonance: { token: "指标", role: "feeds" },
+  });
+  assert.equal(patchedNote.status, 200);
+  assert.equal(patchedNote.body.note.pocketId, secondPocket.body.pocket.id);
+  assert.equal(patchedNote.body.note.pocketTitle, "室内多智能体");
+  assert.equal(patchedNote.body.note.resonance.token, "指标");
+
+  const sliced = await postJson(`${base}/api/notes/${noteId}/slice`, {
+    projectTitle: "HTTP 奥德赛计划",
+    pocketTitle: "默认袋",
+    steps: [
+      { title: "甲步", pocketTitle: "甲袋" },
+      { title: "乙步", pocketTitle: "乙袋" },
+      "丙步",
+    ],
+  });
+  assert.equal(sliced.status, 200);
+  assert.equal(sliced.body.code, "NOTE_SLICED");
+  assert.equal(sliced.body.activeNote.pocketTitle, "甲袋");
+  assert.equal(sliced.body.queuedItems.length, 2);
+  assert.equal(sliced.body.queuedItems[0].pocketTitle, "乙袋");
+  assert.equal(sliced.body.queuedItems[1].pocketTitle, "默认袋");
+
+  const projects = await readJsonResponse(`${base}/api/projects`);
+  const project = projects.body.projects.find(
+    (entry) => entry.id === projectId,
+  );
+  assert.ok(project.pocketCount >= 5);
+  assert.ok(project.pockets.some((entry) => entry.title === "甲袋"));
+  assert.ok(project.pockets.some((entry) => entry.title === "乙袋"));
+  assert.ok(project.pockets.some((entry) => entry.title === "默认袋"));
+
+  const removed = await readJsonResponse(
+    `${base}/api/projects/${projectId}/pockets/${secondPocket.body.pocket.id}`,
+    { method: "DELETE" },
+  );
+  assert.equal(removed.status, 200);
+  assert.equal(removed.body.code, "POCKET_REMOVED");
+  const drawerAfterRemove = await readJsonResponse(`${base}/api/drawer`);
+  assert.equal(drawerAfterRemove.body.items[0].pocketId, null);
+
+  const missingPocketDelete = await readJsonResponse(
+    `${base}/api/projects/${projectId}/pockets/pock_nope`,
+    { method: "DELETE" },
+  );
+  assert.equal(missingPocketDelete.status, 404);
+  assert.equal(missingPocketDelete.body.code, "POCKET_NOT_FOUND");
+
+  const schema = await readJsonResponse(`${base}/api/schema`);
+  for (const expectedPath of [
+    "/api/projects/:id/pockets",
+    "/api/projects/:id/pockets/:pocketId",
+  ]) {
+    assert.ok(
+      schema.body.endpoints.some(
+        (endpoint) => endpoint.path === expectedPath,
+      ),
+      `missing schema endpoint ${expectedPath}`,
+    );
+  }
+  assert.ok(schema.body.models.pocket);
+  assert.ok(schema.body.models.resonance);
+  assert.equal(schema.body.models.note.pocketId.includes("pock_"), true);
+});
+
+test("cli: project pocket commands and --pocket / --feeds / --awaits flags work offline", async (t) => {
+  const dir = await makeTempDir("focus-line-cli-pocket-");
+  t.after(async () => {
+    await removeDir(dir);
+  });
+
+  const baseArgs = ["--json", "--port", "1", "--data-dir", dir];
+
+  const project = await spawnCli([
+    ...baseArgs,
+    "project",
+    "add",
+    "CLI 奥德赛计划",
+  ]);
+  assert.equal(project.code, 0, project.stderr);
+  const projectId = parseJsonOutput(project, "project add").project.id;
+
+  const pocket = await spawnCli([
+    ...baseArgs,
+    "project",
+    "pocket",
+    "add",
+    projectId,
+    "改简历找公司",
+  ]);
+  assert.equal(pocket.code, 0, pocket.stderr);
+  const pocketBody = parseJsonOutput(pocket, "project pocket add");
+  assert.equal(pocketBody.code, "POCKET_ADDED");
+  assert.equal(pocketBody.pocket.title, "改简历找公司");
+  const pocketId = pocketBody.pocket.id;
+
+  const rename = await spawnCli([
+    ...baseArgs,
+    "project",
+    "pocket",
+    "rename",
+    projectId,
+    pocketId,
+    "改简历",
+  ]);
+  assert.equal(rename.code, 0, rename.stderr);
+  const renameBody = parseJsonOutput(rename, "project pocket rename");
+  assert.equal(renameBody.code, "POCKET_UPDATED");
+  assert.equal(renameBody.pocket.title, "改简历");
+
+  const fed = await spawnCli([
+    ...baseArgs,
+    "add",
+    "投递第一份简历",
+    "--project",
+    projectId,
+    "--pocket",
+    pocketId,
+    "--feeds",
+    "甲",
+  ]);
+  assert.equal(fed.code, 0, fed.stderr);
+  const fedBody = parseJsonOutput(fed, "add --pocket --feeds");
+  assert.equal(fedBody.note.pocketId, pocketId);
+  assert.equal(fedBody.note.pocketTitle, "改简历");
+  assert.deepEqual(fedBody.note.resonance, { token: "甲", role: "feeds" });
+
+  const awaited = await spawnCli([
+    ...baseArgs,
+    "drawer",
+    "add",
+    "等甲信物",
+    "--project",
+    projectId,
+    "--pocket",
+    "改简历",
+    "--awaits",
+    "甲",
+  ]);
+  assert.equal(awaited.code, 0, awaited.stderr);
+  const awaitedBody = parseJsonOutput(
+    awaited,
+    "drawer add --pocket --awaits",
+  );
+  assert.equal(awaitedBody.item.pocketTitle, "改简历");
+  assert.deepEqual(awaitedBody.item.resonance, { token: "甲", role: "awaits" });
+
+  const humanList = await spawnCli([
+    "--port",
+    "1",
+    "--data-dir",
+    dir,
+    "project",
+    "list",
+  ]);
+  assert.equal(humanList.code, 0, humanList.stderr);
+  assert.match(humanList.stdout, /牌袋/);
+  assert.match(humanList.stdout, /改简历/);
+
+  const conflict = await spawnCli([
+    ...baseArgs,
+    "add",
+    "冲突信物",
+    "--feeds",
+    "乙",
+    "--awaits",
+    "乙",
+  ]);
+  assert.equal(conflict.code, 1);
+  assert.equal(
+    parseJsonOutput(conflict, "feeds+awaits conflict").code,
+    "INVALID_ARGUMENTS",
+  );
+
+  const projectSliced = await spawnCli([
+    ...baseArgs,
+    "project",
+    "slice",
+    "CLI 奥德赛计划",
+    "步一",
+    "步二",
+    "--pocket",
+    "并行袋",
+    "--no-hang",
+  ]);
+  assert.equal(projectSliced.code, 0, projectSliced.stderr);
+  const projectSlicedBody = parseJsonOutput(
+    projectSliced,
+    "project slice --pocket",
+  );
+  assert.equal(projectSlicedBody.code, "PROJECT_SLICED");
+  assert.equal(projectSlicedBody.hungNote, null);
+  assert.equal(projectSlicedBody.queuedItems.length, 2);
+  assert.equal(projectSlicedBody.queuedItems[0].pocketTitle, "并行袋");
+  assert.equal(projectSlicedBody.queuedItems[1].pocketTitle, "并行袋");
+
+  const noteSliced = await spawnCli([
+    ...baseArgs,
+    "slice",
+    "1",
+    "拆一",
+    "拆二",
+    "--project",
+    "CLI 奥德赛计划",
+    "--pocket",
+    "拆分袋",
+  ]);
+  assert.equal(noteSliced.code, 0, noteSliced.stderr);
+  const noteSlicedBody = parseJsonOutput(noteSliced, "slice --pocket");
+  assert.equal(noteSlicedBody.code, "NOTE_SLICED");
+  assert.equal(noteSlicedBody.activeNote.pocketTitle, "拆分袋");
+  assert.equal(noteSlicedBody.queuedItems[0].pocketTitle, "拆分袋");
+
+  const removed = await spawnCli([
+    ...baseArgs,
+    "project",
+    "pocket",
+    "remove",
+    projectId,
+    pocketId,
+  ]);
+  assert.equal(removed.code, 0, removed.stderr);
+  assert.equal(
+    parseJsonOutput(removed, "project pocket remove").code,
+    "POCKET_REMOVED",
+  );
+
+  const drawer = await spawnCli([...baseArgs, "drawer", "list"]);
+  assert.equal(drawer.code, 0, drawer.stderr);
+  const drawerBody = parseJsonOutput(
+    drawer,
+    "drawer list after pocket remove",
+  );
+  assert.equal(drawerBody.items[0].pocketId, null);
+});
+
+test("mcp: focus_project_pocket and resonance/pocketTitle on drawer & slice tools", async (t) => {
+  const dir = await makeTempDir("focus-line-mcp-pocket-");
+  const mcp = spawnMcp({ dataDir: dir, port: 1 });
+
+  t.after(async () => {
+    await mcp.close();
+    await removeDir(dir);
+  });
+
+  await mcp.request("initialize", {
+    protocolVersion: "2025-03-26",
+    capabilities: {},
+    clientInfo: { name: "focus-line-mcp-pocket-test", version: "1.0.0" },
+  });
+  mcp.notify("notifications/initialized");
+
+  const tools = (await mcp.request("tools/list")).result.tools;
+  assert.equal(tools.length, 20);
+  const pocketTool = tools.find(
+    (tool) => tool.name === "focus_project_pocket",
+  );
+  assert.ok(pocketTool);
+  assert.deepEqual(
+    pocketTool.inputSchema.properties.action.enum,
+    ["add", "rename", "remove"],
+  );
+  assert.deepEqual(pocketTool.inputSchema.required, ["action", "projectId"]);
+
+  const addTool = tools.find((tool) => tool.name === "focus_add_note");
+  assert.ok(addTool.inputSchema.properties.pocketId);
+  assert.ok(addTool.inputSchema.properties.pocketTitle);
+  assert.ok(addTool.inputSchema.properties.resonance);
+  const drawerAddTool = tools.find(
+    (tool) => tool.name === "focus_drawer_add",
+  );
+  assert.ok(drawerAddTool.inputSchema.properties.resonance);
+
+  const sliced = await mcp.request("tools/call", {
+    name: "focus_project_slice",
+    arguments: {
+      projectTitle: "MCP 奥德赛计划",
+      steps: ["步一"],
+      hangFirst: false,
+      pocketTitle: "默认袋",
+    },
+  });
+  const slicedBody = JSON.parse(sliced.result.content[0].text);
+  assert.equal(slicedBody.code, "PROJECT_SLICED");
+  assert.equal(slicedBody.queuedItems[0].pocketTitle, "默认袋");
+  const projectId = slicedBody.project.id;
+
+  const pocket = await mcp.request("tools/call", {
+    name: "focus_project_pocket",
+    arguments: {
+      action: "add",
+      projectId,
+      title: "改简历找公司",
+    },
+  });
+  const pocketBody = JSON.parse(pocket.result.content[0].text);
+  assert.equal(pocketBody.code, "POCKET_ADDED");
+  assert.equal(pocketBody.pocket.title, "改简历找公司");
+  const pocketId = pocketBody.pocket.id;
+
+  const drawerAdded = await mcp.request("tools/call", {
+    name: "focus_drawer_add",
+    arguments: {
+      title: "等 Demo 后投递",
+      projectId,
+      pocketTitle: "改简历找公司",
+      resonance: { token: "Demo", role: "awaits" },
+    },
+  });
+  const drawerBody = JSON.parse(drawerAdded.result.content[0].text);
+  assert.equal(drawerBody.code, "DRAWER_ADDED");
+  assert.equal(drawerBody.item.pocketId, pocketId);
+  assert.equal(drawerBody.item.resonance.token, "Demo");
+  assert.equal(drawerBody.item.resonanceStatus, "waiting");
+
+  const noteAdded = await mcp.request("tools/call", {
+    name: "focus_add_note",
+    arguments: {
+      title: "准备 Demo",
+      projectId,
+      pocketTitle: "改简历找公司",
+      resonance: { token: "Demo", role: "feeds" },
+      slot: 1,
+    },
+  });
+  const noteBody = JSON.parse(noteAdded.result.content[0].text);
+  assert.equal(noteBody.code, "NOTE_ADDED");
+  assert.equal(noteBody.note.pocketId, pocketId);
+  assert.equal(noteBody.note.pocketTitle, "改简历找公司");
+  assert.equal(noteBody.note.resonance.token, "Demo");
+
+  const renamed = await mcp.request("tools/call", {
+    name: "focus_project_pocket",
+    arguments: {
+      action: "rename",
+      projectId,
+      pocketId,
+      title: "改简历",
+    },
+  });
+  const renamedBody = JSON.parse(renamed.result.content[0].text);
+  assert.equal(renamedBody.code, "POCKET_UPDATED");
+  assert.equal(renamedBody.pocket.title, "改简历");
+
+  const noteSliced = await mcp.request("tools/call", {
+    name: "focus_note_slice",
+    arguments: {
+      target: 1,
+      steps: ["拆一", "拆二"],
+      projectTitle: "MCP 奥德赛计划",
+      pocketTitle: "拆分袋",
+    },
+  });
+  const noteSlicedBody = JSON.parse(noteSliced.result.content[0].text);
+  assert.equal(noteSlicedBody.code, "NOTE_SLICED");
+  assert.equal(noteSlicedBody.activeNote.pocketTitle, "拆分袋");
+  assert.equal(noteSlicedBody.queuedItems[0].pocketTitle, "拆分袋");
+
+  const removed = await mcp.request("tools/call", {
+    name: "focus_project_pocket",
+    arguments: {
+      action: "remove",
+      projectId,
+      pocketId,
+    },
+  });
+  const removedBody = JSON.parse(removed.result.content[0].text);
+  assert.equal(removedBody.code, "POCKET_REMOVED");
+
+  const drawerList = await mcp.request("tools/call", {
+    name: "focus_drawer_list",
+    arguments: {},
+  });
+  const drawerListBody = JSON.parse(drawerList.result.content[0].text);
+  const detached = drawerListBody.items.find(
+    (item) => item.title === "等 Demo 后投递",
+  );
+  assert.equal(detached.pocketId, null);
 
   assert.equal(mcp.badLines.length, 0, mcp.badLines.join("\n"));
 });
