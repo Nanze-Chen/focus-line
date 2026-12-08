@@ -3121,3 +3121,483 @@ test("mcp: project tools and projectId provenance on notes and drawer items", as
 
   assert.equal(mcp.badLines.length, 0, mcp.badLines.join("\n"));
 });
+
+test("store: 4 project bays are a hard Portfolio WIP limit, while reuse always succeeds", async (t) => {
+  const { store } = await makeStore(t);
+  const events = [];
+  store.on("project_limit_rejected", (payload) => events.push(payload));
+
+  const projects = [];
+  for (let index = 1; index <= 4; index += 1) {
+    const added = await store.addProject({ title: `主线 ${index}` });
+    assert.equal(added.ok, true, added.error);
+    assert.equal(added.status, 201);
+    assert.equal(added.code, "PROJECT_ADDED");
+    projects.push(added.project);
+  }
+
+  const full = await store.listProjects();
+  assert.equal(full.activeCount, 4);
+  assert.equal(full.maxProjectBays, 4);
+  assert.equal(full.remainingBays, 0);
+  assert.equal(full.isBaysFull, true);
+  assert.equal(full.canAddProject, false);
+
+  const fifth = await store.addProject({
+    title: "主线 5",
+    source: "antigravity",
+  });
+  assert.equal(fifth.ok, false);
+  assert.equal(fifth.status, 409);
+  assert.equal(fifth.code, "PROJECT_BAYS_FULL");
+  assert.equal(fifth.reason, "MAX_ACTIVE_PROJECTS_REACHED");
+  assert.equal(fifth.canAddProject, false);
+  assert.equal(fifth.activeCount, 4);
+  assert.equal(fifth.maxProjectBays, 4);
+  assert.equal(fifth.remainingBays, 0);
+  assert.equal(fifth.isBaysFull, true);
+  assert.equal(fifth.attemptedProjectTitle, "主线 5");
+  assert.equal(fifth.activeProjects.length, 4);
+  assert.equal(fifth.shouldRemindUser, true);
+  assert.equal(fifth.reminder.tone, "warm-firm-focus-coach");
+  assert.match(fifth.reminder.headline, /4 个格位/);
+  assert.match(fifth.reminder.agentMessage, /主线 5/);
+  assert.match(fifth.reminder.agentMessage, /主线 1/);
+  assert.match(fifth.reminder.agentMessage, /结项归档/);
+  assert.match(fifth.reminder.spokenText, /结项归档/);
+  assert.equal(
+    fifth.reminder.uiToast,
+    "4 个主线木格已满 · 先推进或结项一条主线，别再开第 5 个战场",
+  );
+
+  assert.equal(events.length, 1);
+  assert.equal(events[0].code, "PROJECT_BAYS_FULL");
+  assert.equal(events[0].source, "antigravity");
+  assert.equal(events[0].activeCount, 4);
+  assert.ok(events[0].timestamp);
+
+  const stillFour = await store.listProjects();
+  assert.equal(stillFour.activeCount, 4);
+  assert.equal(stillFour.projects.length, 4);
+
+  const reused = await store.addProject({ title: "  主线 1  " });
+  assert.equal(reused.ok, true);
+  assert.equal(reused.status, 200);
+  assert.equal(reused.code, "PROJECT_EXISTS");
+  assert.equal(reused.project.id, projects[0].id);
+
+  const archived = await store.archiveProject(projects[1].id);
+  assert.equal(archived.projects.activeCount, 3);
+  assert.equal(archived.projects.remainingBays, 1);
+  assert.equal(archived.projects.canAddProject, true);
+
+  const refilled = await store.addProject({ title: "主线 5" });
+  assert.equal(refilled.ok, true);
+  assert.equal(refilled.status, 201);
+  assert.equal(refilled.projects.activeCount, 4);
+
+  const blockedUnarchive = await store.updateProject(projects[1].id, {
+    status: "active",
+  });
+  assert.equal(blockedUnarchive.ok, false);
+  assert.equal(blockedUnarchive.status, 409);
+  assert.equal(blockedUnarchive.code, "PROJECT_BAYS_FULL");
+  assert.equal(blockedUnarchive.attemptedProjectTitle, "主线 2");
+
+  const withArchived = await store.listProjects({ includeArchived: true });
+  assert.equal(
+    withArchived.projects.find((project) => project.id === projects[1].id)
+      .status,
+    "archived",
+  );
+  assert.equal(withArchived.activeCount, 4);
+
+  const freedByArchive = await store.archiveProject(projects[2].id);
+  assert.equal(freedByArchive.projects.activeCount, 3);
+  const reactivated = await store.updateProject(projects[1].id, {
+    status: "active",
+  });
+  assert.equal(reactivated.ok, true);
+  assert.equal(reactivated.project.status, "active");
+  assert.equal(reactivated.projects.activeCount, 4);
+
+  const removed = await store.removeProject(projects[3].id);
+  assert.equal(removed.projects.activeCount, 3);
+  assert.equal(removed.projects.remainingBays, 1);
+  const afterRemove = await store.addProject({ title: "主线 6" });
+  assert.equal(afterRemove.ok, true);
+  assert.equal(afterRemove.projects.activeCount, 4);
+});
+
+test("store: bay limit blocks sliceProject, sliceNote and updateNote without mutating state", async (t) => {
+  const { store } = await makeStore(t);
+
+  const projects = [];
+  for (let index = 1; index <= 4; index += 1) {
+    const added = await store.addProject({ title: `格子主线 ${index}` });
+    assert.equal(added.ok, true, added.error);
+    projects.push(added.project);
+  }
+
+  const rejectedSlice = await store.sliceProject({
+    projectTitle: "第 5 条主线",
+    steps: ["第一步"],
+  });
+  assert.equal(rejectedSlice.ok, false);
+  assert.equal(rejectedSlice.status, 409);
+  assert.equal(rejectedSlice.code, "PROJECT_BAYS_FULL");
+  assert.equal(rejectedSlice.attemptedProjectTitle, "第 5 条主线");
+  assert.match(rejectedSlice.reminder.agentMessage, /第 5 条主线/);
+  assert.ok(rejectedSlice.reminder.spokenText.length > 0);
+
+  const listedProjects = await store.listProjects();
+  assert.equal(listedProjects.activeCount, 4);
+  assert.equal((await store.listDrawer()).count, 0);
+  assert.equal((await store.listNotes()).count, 0);
+
+  // Reusing an active project by title still succeeds at 4/4.
+  const reusedProject = await store.sliceProject({
+    projectTitle: "格子主线 1",
+    steps: ["推进一", "推进二"],
+  });
+  assert.equal(reusedProject.ok, true);
+  assert.equal(reusedProject.code, "PROJECT_SLICED");
+  assert.equal(reusedProject.project.id, projects[0].id);
+  assert.equal(reusedProject.hungNote.projectId, projects[0].id);
+  assert.equal(reusedProject.queuedItems.length, 1);
+
+  const looseNote = await store.addNote({ title: "待拆散笺", slot: 2 });
+  assert.equal(looseNote.ok, true);
+
+  const rejectedNoteSlice = await store.sliceNote(2, {
+    steps: ["新主线第一步"],
+  });
+  assert.equal(rejectedNoteSlice.ok, false);
+  assert.equal(rejectedNoteSlice.status, 409);
+  assert.equal(rejectedNoteSlice.code, "PROJECT_BAYS_FULL");
+  assert.equal(rejectedNoteSlice.attemptedProjectTitle, "待拆散笺");
+  assert.match(rejectedNoteSlice.reminder.agentMessage, /结项归档/);
+
+  const notesAfterReject = await store.listNotes();
+  const untouched = notesAfterReject.notes.find((note) => note.slot === 2);
+  assert.equal(untouched.title, "待拆散笺");
+  assert.equal(untouched.projectId, null);
+
+  // Reusing one of the 4 active projects through sliceNote still succeeds.
+  const reusedNoteSlice = await store.sliceNote(2, {
+    projectTitle: "格子主线 2",
+    steps: ["复用细步"],
+  });
+  assert.equal(reusedNoteSlice.ok, true);
+  assert.equal(reusedNoteSlice.project.id, projects[1].id);
+  assert.equal(reusedNoteSlice.activeNote.projectId, projects[1].id);
+  assert.equal(reusedNoteSlice.activeNote.title, "复用细步");
+
+  // Reusing targetNote.projectId while it is already active also succeeds.
+  const reusedByExistingProjectId = await store.sliceNote(2, {
+    steps: ["继续复用"],
+  });
+  assert.equal(reusedByExistingProjectId.ok, true);
+  assert.equal(reusedByExistingProjectId.project.id, projects[1].id);
+  assert.equal(reusedByExistingProjectId.activeNote.title, "继续复用");
+  assert.equal(
+    reusedByExistingProjectId.activeNote.projectId,
+    projects[1].id,
+  );
+
+  // Reusing an active project by projectId through sliceProject succeeds too.
+  const reusedProjectById = await store.sliceProject({
+    projectId: projects[0].id,
+    steps: ["推进三"],
+    hangFirst: false,
+  });
+  assert.equal(reusedProjectById.ok, true);
+  assert.equal(reusedProjectById.project.id, projects[0].id);
+
+  const anotherLoose = await store.addNote({
+    title: "另一张散笺",
+    slot: 3,
+  });
+  assert.equal(anotherLoose.ok, true);
+
+  const rejectedUpdate = await store.updateNote(3, {
+    projectTitle: "第 6 条主线",
+  });
+  assert.equal(rejectedUpdate.ok, false);
+  assert.equal(rejectedUpdate.status, 409);
+  assert.equal(rejectedUpdate.code, "PROJECT_BAYS_FULL");
+  assert.equal(rejectedUpdate.attemptedProjectTitle, "第 6 条主线");
+
+  const notesAfterUpdateReject = await store.listNotes();
+  const looseAfter = notesAfterUpdateReject.notes.find(
+    (note) => note.slot === 3,
+  );
+  assert.equal(looseAfter.title, "另一张散笺");
+  assert.equal(looseAfter.projectId, null);
+
+  const reusedUpdate = await store.updateNote(3, {
+    projectTitle: "格子主线 3",
+  });
+  assert.equal(reusedUpdate.ok, true);
+  assert.equal(reusedUpdate.note.projectId, projects[2].id);
+
+  // Reusing an archived project by id would need reactivation, so it is
+  // rejected at 4/4 and leaves the archived project untouched.
+  const archived = await store.archiveProject(projects[3].id);
+  assert.equal(archived.projects.activeCount, 3);
+  const refill = await store.addProject({ title: "补位主线" });
+  assert.equal(refill.ok, true);
+  assert.equal(refill.projects.activeCount, 4);
+
+  const drawerBefore = (await store.listDrawer()).count;
+  const archivedSlice = await store.sliceProject({
+    projectId: projects[3].id,
+    steps: ["重新激活"],
+  });
+  assert.equal(archivedSlice.ok, false);
+  assert.equal(archivedSlice.status, 409);
+  assert.equal(archivedSlice.code, "PROJECT_BAYS_FULL");
+  assert.equal(archivedSlice.attemptedProjectTitle, "格子主线 4");
+  assert.equal((await store.listDrawer()).count, drawerBefore);
+
+  const withArchived = await store.listProjects({ includeArchived: true });
+  assert.equal(
+    withArchived.projects.find((project) => project.id === projects[3].id)
+      .status,
+    "archived",
+  );
+});
+
+test("http: fifth project returns 409 PROJECT_BAYS_FULL and SSE project_limit_rejected", async (t) => {
+  const { base } = await startTestApi(t);
+  const client = await openSse(`${base}/api/events`);
+
+  try {
+    await waitForEvent(client, "init");
+
+    for (let index = 1; index <= 4; index += 1) {
+      const created = await postJson(`${base}/api/projects`, {
+        title: `HTTP 木格 ${index}`,
+      });
+      assert.equal(created.status, 201);
+      assert.equal(created.body.code, "PROJECT_ADDED");
+    }
+
+    const listed = await readJsonResponse(`${base}/api/projects`);
+    assert.equal(listed.body.activeCount, 4);
+    assert.equal(listed.body.maxProjectBays, 4);
+    assert.equal(listed.body.remainingBays, 0);
+    assert.equal(listed.body.isBaysFull, true);
+    assert.equal(listed.body.canAddProject, false);
+
+    const fifth = await postJson(`${base}/api/projects`, {
+      title: "HTTP 第 5 条",
+    });
+    assert.equal(fifth.status, 409);
+    assert.equal(fifth.body.code, "PROJECT_BAYS_FULL");
+    assert.equal(fifth.body.status, 409);
+    assert.equal(fifth.body.activeCount, 4);
+    assert.ok(fifth.body.reminder.agentMessage);
+    assert.ok(fifth.body.reminder.spokenText);
+    assert.equal(
+      fifth.body.reminder.uiToast,
+      "4 个主线木格已满 · 先推进或结项一条主线，别再开第 5 个战场",
+    );
+
+    const rejectedEvent = await waitForEvent(
+      client,
+      "project_limit_rejected",
+    );
+    const eventPayload = JSON.parse(rejectedEvent.data);
+    assert.equal(eventPayload.code, "PROJECT_BAYS_FULL");
+    assert.equal(eventPayload.activeCount, 4);
+    assert.equal(eventPayload.source, "manual");
+    assert.ok(eventPayload.timestamp);
+
+    const blockedProjectSlice = await postJson(`${base}/api/projects/slice`, {
+      projectTitle: "HTTP 第 5 条 slice",
+      steps: ["第一步"],
+    });
+    assert.equal(blockedProjectSlice.status, 409);
+    assert.equal(blockedProjectSlice.body.code, "PROJECT_BAYS_FULL");
+
+    const looseNote = await postJson(`${base}/api/notes`, {
+      title: "HTTP 散笺",
+    });
+    assert.equal(looseNote.status, 201);
+    const notePath = `${base}/api/notes/${encodeURIComponent(
+      looseNote.body.note.id,
+    )}`;
+
+    const blockedUpdate = await patchJson(notePath, {
+      projectTitle: "HTTP 新主线",
+    });
+    assert.equal(blockedUpdate.status, 409);
+    assert.equal(blockedUpdate.body.code, "PROJECT_BAYS_FULL");
+
+    const blockedNoteSlice = await postJson(`${notePath}/slice`, {
+      steps: ["第一步"],
+    });
+    assert.equal(blockedNoteSlice.status, 409);
+    assert.equal(blockedNoteSlice.body.code, "PROJECT_BAYS_FULL");
+
+    const reused = await postJson(`${base}/api/projects`, {
+      title: "http 木格 1",
+    });
+    assert.equal(reused.status, 200);
+    assert.equal(reused.body.code, "PROJECT_EXISTS");
+
+    const schema = await readJsonResponse(`${base}/api/schema`);
+    assert.equal(schema.body.maxProjectBays, 4);
+    assert.equal(schema.body.contracts.PROJECT_BAYS_FULL.httpStatus, 409);
+    assert.equal(schema.body.contracts.PROJECT_BAYS_FULL.maxProjectBays, 4);
+    assert.equal(schema.body.errors.PROJECT_BAYS_FULL.httpStatus, 409);
+    assert.ok(schema.body.sseEvents.includes("project_limit_rejected"));
+    const projectsEndpoint = schema.body.endpoints.find(
+      (endpoint) => endpoint.path === "/api/projects",
+    );
+    assert.equal(projectsEndpoint.response.maxProjectBays, 4);
+    assert.equal(projectsEndpoint.response.isBaysFull, false);
+  } finally {
+    await client.close();
+  }
+});
+
+test("cli: fifth project exits 2 and prints the bay reminder", async (t) => {
+  const dir = await makeTempDir("focus-line-cli-project-bays-");
+  t.after(async () => {
+    await removeDir(dir);
+  });
+
+  const baseArgs = ["--json", "--port", "1", "--data-dir", dir];
+
+  for (let index = 1; index <= 4; index += 1) {
+    const created = await spawnCli([
+      ...baseArgs,
+      "project",
+      "add",
+      `CLI 木格 ${index}`,
+    ]);
+    assert.equal(created.code, 0, created.stderr);
+    assert.equal(
+      parseJsonOutput(created, `project add ${index}`).code,
+      "PROJECT_ADDED",
+    );
+  }
+
+  const fifth = await spawnCli([...baseArgs, "project", "add", "CLI 第 5 条"]);
+  assert.equal(fifth.code, 2, fifth.stderr);
+  const fifthBody = parseJsonOutput(fifth, "project add fifth");
+  assert.equal(fifthBody.status, 409);
+  assert.equal(fifthBody.code, "PROJECT_BAYS_FULL");
+  assert.equal(fifthBody.activeCount, 4);
+  assert.ok(fifthBody.reminder.agentMessage);
+  assert.ok(fifthBody.reminder.spokenText);
+
+  const human = await spawnCli([
+    "--port",
+    "1",
+    "--data-dir",
+    dir,
+    "project",
+    "add",
+    "CLI 第 6 条",
+  ]);
+  assert.equal(human.code, 2, human.stderr);
+  assert.match(human.stderr, /4 个格位/);
+  assert.match(human.stderr, /结项归档/);
+  assert.equal(human.stdout.trim(), "");
+
+  const listed = await spawnCli([...baseArgs, "project", "list"]);
+  assert.equal(listed.code, 0, listed.stderr);
+  const listedBody = parseJsonOutput(listed, "project list after limit");
+  assert.equal(listedBody.activeCount, 4);
+  assert.equal(listedBody.maxProjectBays, 4);
+  assert.equal(listedBody.isBaysFull, true);
+});
+
+test("mcp: fifth project returns PROJECT_BAYS_FULL coaching text while reuse succeeds", async (t) => {
+  const dir = await makeTempDir("focus-line-mcp-project-bays-");
+  const mcp = spawnMcp({ dataDir: dir, port: 1 });
+
+  t.after(async () => {
+    await mcp.close();
+    await removeDir(dir);
+  });
+
+  await mcp.request("initialize", {
+    protocolVersion: "2025-03-26",
+    capabilities: {},
+    clientInfo: { name: "focus-line-project-bays-test", version: "1.0.0" },
+  });
+  mcp.notify("notifications/initialized");
+
+  const tools = (await mcp.request("tools/list")).result.tools;
+  const projectListTool = tools.find(
+    (tool) => tool.name === "focus_project_list",
+  );
+  const projectSliceTool = tools.find(
+    (tool) => tool.name === "focus_project_slice",
+  );
+  assert.match(projectListTool.description, /4 条 active/);
+  assert.match(projectListTool.description, /maxProjectBays/);
+  assert.match(projectSliceTool.description, /PROJECT_BAYS_FULL/);
+  assert.match(projectSliceTool.description, /4 条 active/);
+
+  for (let index = 1; index <= 4; index += 1) {
+    const created = await mcp.request("tools/call", {
+      name: "focus_project_slice",
+      arguments: {
+        projectTitle: `MCP 木格 ${index}`,
+        steps: ["步一"],
+        hangFirst: false,
+      },
+    });
+    const createdBody = JSON.parse(created.result.content[0].text);
+    assert.equal(createdBody.code, "PROJECT_SLICED");
+  }
+
+  const fifth = await mcp.request("tools/call", {
+    name: "focus_project_slice",
+    arguments: {
+      projectTitle: "MCP 第 5 条",
+      steps: ["步一"],
+      hangFirst: false,
+    },
+  });
+  assert.equal(fifth.result.isError, false);
+  const fifthText = fifth.result.content[0].text;
+  assert.match(
+    fifthText,
+    /【Focus-Line 主线木格已满 4\/4】不要再开辟第 5 条并行主线！/,
+  );
+  assert.match(fifthText, /给智能体的指令：/);
+  assert.match(fifthText, /对用户直接说：/);
+  assert.match(fifthText, /结项归档/);
+  assert.match(fifthText, /MCP 第 5 条/);
+
+  const marker = "结构化结果：";
+  const fifthBody = JSON.parse(
+    fifthText.slice(fifthText.lastIndexOf(marker) + marker.length).trim(),
+  );
+  assert.equal(fifthBody.code, "PROJECT_BAYS_FULL");
+  assert.equal(fifthBody.status, 409);
+  assert.equal(fifthBody.activeCount, 4);
+  assert.equal(fifthBody.maxProjectBays, 4);
+  assert.ok(fifthBody.reminder.agentMessage);
+  assert.ok(fifthBody.reminder.spokenText);
+
+  const reused = await mcp.request("tools/call", {
+    name: "focus_project_slice",
+    arguments: {
+      projectTitle: "mcp 木格 1",
+      steps: ["复用步"],
+      hangFirst: false,
+    },
+  });
+  const reusedBody = JSON.parse(reused.result.content[0].text);
+  assert.equal(reusedBody.code, "PROJECT_SLICED");
+  assert.equal(reusedBody.project.title, "MCP 木格 1");
+
+  assert.equal(mcp.badLines.length, 0, mcp.badLines.join("\n"));
+});

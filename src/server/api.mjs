@@ -10,8 +10,11 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { MAX_SLOTS } from "../core/store.mjs";
-import { buildFullReminder } from "../core/messages.mjs";
+import { MAX_PROJECT_BAYS, MAX_SLOTS } from "../core/store.mjs";
+import {
+  buildFullReminder,
+  buildProjectBaysFullReminder,
+} from "../core/messages.mjs";
 
 export const DEFAULT_PORT = 17373;
 
@@ -37,6 +40,7 @@ const STORE_EVENTS = [
   "note_parked",
   "daily_updated",
   "projects_updated",
+  "project_limit_rejected",
 ];
 
 const MIME_TYPES = {
@@ -252,6 +256,79 @@ function buildSchema({ host, port }) {
     reminder,
   };
 
+  const sampleProjects = [
+    {
+      id: "proj_1a2b3c4d",
+      title: "小红书外发方案设计",
+      color: "sage",
+      status: "active",
+      createdAt: "2025-01-01T09:00:00.000Z",
+      archivedAt: null,
+      drawerCount: 2,
+      activeNoteCount: 1,
+      activeSlots: [2],
+      needsNextStep: false,
+    },
+    {
+      id: "proj_2b3c4d5e",
+      title: "奥德赛计划",
+      color: "apricot",
+      status: "active",
+      createdAt: "2025-01-01T09:01:00.000Z",
+      archivedAt: null,
+      drawerCount: 0,
+      activeNoteCount: 0,
+      activeSlots: [],
+      needsNextStep: true,
+    },
+    {
+      id: "proj_3c4d5e6f",
+      title: "个人作品集整理",
+      color: "cream",
+      status: "active",
+      createdAt: "2025-01-01T09:02:00.000Z",
+      archivedAt: null,
+      drawerCount: 1,
+      activeNoteCount: 0,
+      activeSlots: [],
+      needsNextStep: false,
+    },
+    {
+      id: "proj_4d5e6f7a",
+      title: "搬家准备",
+      color: "sage",
+      status: "active",
+      createdAt: "2025-01-01T09:03:00.000Z",
+      archivedAt: null,
+      drawerCount: 0,
+      activeNoteCount: 0,
+      activeSlots: [],
+      needsNextStep: true,
+    },
+  ];
+
+  const projectBaysReminder = buildProjectBaysFullReminder({
+    attemptedProjectTitle: "再开第五条并行主线",
+    activeProjects: sampleProjects,
+    maxProjectBays: MAX_PROJECT_BAYS,
+  });
+
+  const projectBaysRejection = {
+    ok: false,
+    status: 409,
+    code: "PROJECT_BAYS_FULL",
+    reason: "MAX_ACTIVE_PROJECTS_REACHED",
+    canAddProject: false,
+    activeCount: 4,
+    maxProjectBays: MAX_PROJECT_BAYS,
+    remainingBays: 0,
+    isBaysFull: true,
+    attemptedProjectTitle: "再开第五条并行主线",
+    activeProjects: sampleProjects,
+    shouldRemindUser: true,
+    reminder: projectBaysReminder,
+  };
+
   return {
     ok: true,
     service: "focus-line",
@@ -259,8 +336,9 @@ function buildSchema({ host, port }) {
     protocol: "http+sse",
     baseUrl: `http://${host}:${port}`,
     maxSlots: MAX_SLOTS,
+    maxProjectBays: MAX_PROJECT_BAYS,
     philosophy:
-      "晾衣绳最多同时挂 3 张专注便签。超过 3 张时必须拒绝，并提醒用户先完成眼前的事，不要再增加项目或待办。",
+      "晾衣绳最多同时挂 3 张专注便签；主线木匣最多同时有 4 条 active 长期主线（散笺不占格位）。超过上限时必须拒绝，并提醒用户先完成或结项归档，不要再增加新的并行战场。",
     cors: CORS_HEADERS,
     endpoints: [
       {
@@ -571,7 +649,7 @@ function buildSchema({ host, port }) {
         method: "GET",
         path: "/api/projects",
         description:
-          "列出长期主线隔板（项目纸匣）。默认只返回 status=active 的项目；?includeArchived=1 时连归档项目一起返回。每个项目带 drawerCount、activeNoteCount、activeSlots 与 needsNextStep（空匣续弦）。",
+          "列出长期主线隔板（项目纸匣）。默认只返回 status=active 的项目；?includeArchived=1 时连归档项目一起返回。每个项目带 drawerCount、activeNoteCount、activeSlots 与 needsNextStep（空匣续弦）。同时返回 4 格主线木匣的 maxProjectBays / remainingBays / isBaysFull / canAddProject。",
         query: {
           includeArchived: {
             type: "boolean",
@@ -596,6 +674,10 @@ function buildSchema({ host, port }) {
             },
           ],
           activeCount: 1,
+          maxProjectBays: 4,
+          remainingBays: 3,
+          isBaysFull: false,
+          canAddProject: true,
           needsNextStepCount: 0,
         },
       },
@@ -603,19 +685,24 @@ function buildSchema({ host, port }) {
         method: "POST",
         path: "/api/projects",
         description:
-          "新建长期主线隔板；title 必填（1..60 字），color 省略时按 sage/apricot/cream 轮换。同名 active 项目会幂等复用并返回 200 PROJECT_EXISTS。",
+          "新建长期主线隔板；title 必填（1..60 字），color 省略时按 sage/apricot/cream 轮换。同名 active 项目会幂等复用并返回 200 PROJECT_EXISTS，即使 4/4 已满也允许复用。已有 4 条 active 主线时新建第 5 条返回 409 PROJECT_BAYS_FULL，且状态保持不变。",
         request: {
           contentType: "application/json",
           body: { title: "小红书外发方案设计", color: "sage" },
           required: ["title"],
         },
-        statuses: { 200: "PROJECT_EXISTS", 201: "PROJECT_ADDED", 400: "INVALID_INPUT" },
+        statuses: {
+          200: "PROJECT_EXISTS",
+          201: "PROJECT_ADDED",
+          400: "INVALID_INPUT",
+          409: "PROJECT_BAYS_FULL",
+        },
       },
       {
         method: "POST",
         path: "/api/projects/slice",
         description:
-          "Agent 陪拆：创建/复用主线隔板并批量放入 1..12 个微步骤；hangFirst !== false 且有空位时第一步直接挂绳，其余进项目纸匣；绳满时不报 409，而是全部安全入匣。",
+          "Agent 陪拆：创建/复用主线隔板并批量放入 1..12 个微步骤；hangFirst !== false 且有空位时第一步直接挂绳，其余进项目纸匣；绳满时不报 409，而是全部安全入匣。但主线木匣本身受 4 条 active Portfolio WIP 限制：已有 4 条时新建第 5 条返回 409 PROJECT_BAYS_FULL，且不改动 notes/drawer/projects；复用已有 active 主线或按 projectId 复用仍然成功。",
         request: {
           contentType: "application/json",
           body: {
@@ -626,13 +713,17 @@ function buildSchema({ host, port }) {
           },
           required: ["projectTitle", "steps"],
         },
-        statuses: { 201: "PROJECT_SLICED", 400: "INVALID_INPUT" },
+        statuses: {
+          201: "PROJECT_SLICED",
+          400: "INVALID_INPUT",
+          409: "PROJECT_BAYS_FULL",
+        },
       },
       {
         method: "PATCH",
         path: "/api/projects/:id",
         description:
-          "更新项目隔板的 title / color / status。改 color 时会同步更新属于该项目的活动便签与纸匣条目。",
+          "更新项目隔板的 title / color / status。改 color 时会同步更新属于该项目的活动便签与纸匣条目。把 archived 项目恢复为 active 时若已有 4 条 active 主线，返回 409 PROJECT_BAYS_FULL。",
         request: {
           contentType: "application/json",
           body: { title: "新的主线名", color: "apricot", status: "active" },
@@ -641,6 +732,7 @@ function buildSchema({ host, port }) {
           200: "PROJECT_UPDATED",
           400: "INVALID_INPUT",
           404: "PROJECT_NOT_FOUND",
+          409: "PROJECT_BAYS_FULL",
         },
       },
       {
@@ -661,7 +753,7 @@ function buildSchema({ host, port }) {
         method: "POST",
         path: "/api/notes/:idOrSlot/slice",
         description:
-          "裁纸拆细：把晾衣绳上的粗便签拆成一条主线隔板 + 1..12 个微步骤。第一步原地替换该便签，其余按顺序进入项目纸匣。",
+          "裁纸拆细：把晾衣绳上的粗便签拆成一条主线隔板 + 1..12 个微步骤。第一步原地替换该便签，其余按顺序进入项目纸匣。复用已有 active 主线永远成功；若需要新建第 5 条 active 主线则返回 409 PROJECT_BAYS_FULL 且不改动便签。",
         request: {
           contentType: "application/json",
           body: {
@@ -675,13 +767,14 @@ function buildSchema({ host, port }) {
           200: "NOTE_SLICED",
           400: "INVALID_INPUT",
           404: "NOTE_NOT_FOUND",
+          409: "PROJECT_BAYS_FULL",
         },
       },
       {
         method: "GET",
         path: "/api/events",
         description:
-          "SSE 事件流。连接后先收到 event: init（包含 notes、drawer、daily 与 projects），之后接收 note_added、note_completed、note_removed、note_updated、limit_rejected、drawer_updated、note_parked、daily_updated、projects_updated、ui_peek。",
+          "SSE 事件流。连接后先收到 event: init（包含 notes、drawer、daily 与 projects），之后接收 note_added、note_completed、note_removed、note_updated、limit_rejected、drawer_updated、note_parked、daily_updated、projects_updated、project_limit_rejected、ui_peek。",
         contentType: "text/event-stream; charset=utf-8",
       },
       {
@@ -762,6 +855,20 @@ function buildSchema({ host, port }) {
         },
         exampleResponse: limitRejection,
       },
+      PROJECT_BAYS_FULL: {
+        httpStatus: 409,
+        code: "PROJECT_BAYS_FULL",
+        reason: "MAX_ACTIVE_PROJECTS_REACHED",
+        maxProjectBays: MAX_PROJECT_BAYS,
+        description:
+          "主线木匣最多同时有 4 条 active 长期主线（散笺不占格位）。已有 4 条时，新建第 5 条 active 主线、把 archived 项目恢复为 active、或 sliceNote/updateNote 需要新建 active 主线，都会返回 409 PROJECT_BAYS_FULL，状态保持不变并返回完整提醒。复用已有 active 主线永远成功；archiveProject/removeProject 会释放一个格位。",
+        reminderFields: {
+          agentMessage: "给 Anti-Gravity 等文本智能体的明确指令",
+          spokenText: "给 Moss 等语音智能体的自然中文口播，无 Markdown",
+          uiToast: "桌面 UI Toast 文案",
+        },
+        exampleResponse: projectBaysRejection,
+      },
     },
     errors: {
       INVALID_JSON: {
@@ -809,6 +916,13 @@ function buildSchema({ host, port }) {
         code: "CLOTHESLINE_FULL",
         reason: "MAX_FOCUS_LIMIT_REACHED",
       },
+      PROJECT_BAYS_FULL: {
+        httpStatus: 409,
+        code: "PROJECT_BAYS_FULL",
+        reason: "MAX_ACTIVE_PROJECTS_REACHED",
+        description:
+          "主线木匣的 4 个 active 格位已满；先推进或结项归档一条主线，不要再开第 5 条并行主线。",
+      },
     },
     sseEvents: [
       "init",
@@ -821,6 +935,7 @@ function buildSchema({ host, port }) {
       "note_parked",
       "daily_updated",
       "projects_updated",
+      "project_limit_rejected",
       "ui_peek",
     ],
   };

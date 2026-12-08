@@ -26,10 +26,12 @@ import {
   buildFullReminder,
   buildNoteSlicedMessage,
   buildParkedMessage,
+  buildProjectBaysFullReminder,
   buildProjectSlicedMessage,
 } from "./messages.mjs";
 
 export const MAX_SLOTS = 3;
+export const MAX_PROJECT_BAYS = 4;
 export const VALID_COLORS = ["cream", "sage", "apricot"];
 export const DEFAULT_SLOT_COLORS = { 1: "cream", 2: "sage", 3: "apricot" };
 
@@ -269,6 +271,10 @@ export class FocusStore extends EventEmitter {
       const source =
         input && typeof input === "object" && !Array.isArray(input) ? input : {};
       const { title, color } = source;
+      const cleanSource =
+        typeof source.source === "string" && source.source.trim().length > 0
+          ? source.source.trim()
+          : "manual";
 
       if (typeof title !== "string") {
         return invalidInput("title 必须是非空字符串");
@@ -281,6 +287,7 @@ export class FocusStore extends EventEmitter {
         return invalidInput(`title 最多 ${PROJECT_TITLE_MAX} 个字符`);
       }
 
+      // Reusing an existing active project always succeeds, even at 4/4.
       const existing =
         this._findActiveProjectByTitle(cleanTitle) || null;
       if (existing) {
@@ -291,6 +298,10 @@ export class FocusStore extends EventEmitter {
           project: this._enrichProject(existing),
           projects: this._projectListState(false),
         };
+      }
+
+      if (this._enrichedActiveProjects().length >= MAX_PROJECT_BAYS) {
+        return this._rejectProjectBaysFull(cleanTitle, cleanSource);
       }
 
       const activeCount = this.projects.filter(
@@ -377,6 +388,12 @@ export class FocusStore extends EventEmitter {
         next.status = status;
         next.archivedAt =
           status === "archived" ? new Date().toISOString() : null;
+      }
+
+      if (current.status !== "active" && next.status === "active") {
+        if (this._enrichedActiveProjects().length >= MAX_PROJECT_BAYS) {
+          return this._rejectProjectBaysFull(next.title, "manual");
+        }
       }
 
       const colorChanged = color !== undefined && color !== current.color;
@@ -552,7 +569,9 @@ export class FocusStore extends EventEmitter {
       let project = null;
       const existingProject = targetNote.projectId
         ? this.projects.find(
-            (candidate) => candidate.id === targetNote.projectId,
+            (candidate) =>
+              candidate.id === targetNote.projectId &&
+              candidate.status === "active",
           ) || null
         : null;
       const keepsExistingProject =
@@ -571,6 +590,12 @@ export class FocusStore extends EventEmitter {
         project = this._findActiveProjectByTitle(resolvedProjectTitle);
 
         if (!project) {
+          if (this._enrichedActiveProjects().length >= MAX_PROJECT_BAYS) {
+            return this._rejectProjectBaysFull(
+              resolvedProjectTitle,
+              targetNote.source || "manual",
+            );
+          }
           const activeCount = this.projects.filter(
             (candidate) => candidate.status === "active",
           ).length;
@@ -689,6 +714,10 @@ export class FocusStore extends EventEmitter {
       const requestedColor = VALID_COLORS.includes(source.color)
         ? source.color
         : null;
+      const sourceName =
+        typeof source.source === "string" && source.source.trim().length > 0
+          ? source.source.trim()
+          : "manual";
 
       const previousProjects = this.projects.map((project) => ({ ...project }));
       const previousNotes = this.notes.map(cloneNote);
@@ -701,6 +730,13 @@ export class FocusStore extends EventEmitter {
         if (!project) {
           return this._projectNotFound(projectId);
         }
+        if (project.status !== "active") {
+          if (this._enrichedActiveProjects().length >= MAX_PROJECT_BAYS) {
+            return this._rejectProjectBaysFull(project.title, sourceName);
+          }
+          project.status = "active";
+          project.archivedAt = null;
+        }
         if (requestedColor && project.color !== requestedColor) {
           project.color = requestedColor;
         }
@@ -710,6 +746,9 @@ export class FocusStore extends EventEmitter {
         }
         project = this._findActiveProjectByTitle(requestedTitle);
         if (!project) {
+          if (this._enrichedActiveProjects().length >= MAX_PROJECT_BAYS) {
+            return this._rejectProjectBaysFull(requestedTitle, sourceName);
+          }
           const activeCount = this.projects.filter(
             (candidate) => candidate.status === "active",
           ).length;
@@ -730,10 +769,6 @@ export class FocusStore extends EventEmitter {
       }
 
       const hangFirst = source.hangFirst !== false;
-      const sourceName =
-        typeof source.source === "string" && source.source.trim().length > 0
-          ? source.source.trim()
-          : "manual";
       const nowIso = new Date().toISOString();
 
       const makeDrawerItem = (step) => ({
@@ -2266,6 +2301,12 @@ export class FocusStore extends EventEmitter {
 
         resolvedProject = this._findActiveProjectByTitle(cleanProjTitle);
         if (!resolvedProject) {
+          if (this._enrichedActiveProjects().length >= MAX_PROJECT_BAYS) {
+            return this._rejectProjectBaysFull(
+              cleanProjTitle,
+              current.source || "manual",
+            );
+          }
           resolvedProject = {
             id: this._newProjectId(),
             title: cleanProjTitle,
@@ -2507,14 +2548,68 @@ export class FocusStore extends EventEmitter {
       : all
           .filter((project) => project.status === "active")
           .map((project) => this._enrichProject(project));
+    const activeCount = all.filter(
+      (project) => project.status === "active",
+    ).length;
 
     return {
       ok: true,
       projects: visible,
-      activeCount: all.filter((project) => project.status === "active").length,
+      activeCount,
+      maxProjectBays: MAX_PROJECT_BAYS,
+      remainingBays: Math.max(0, MAX_PROJECT_BAYS - activeCount),
+      isBaysFull: activeCount >= MAX_PROJECT_BAYS,
+      canAddProject: activeCount < MAX_PROJECT_BAYS,
       needsNextStepCount: visible.filter((project) => project.needsNextStep)
         .length,
     };
+  }
+
+  _enrichedActiveProjects() {
+    return this.projects
+      .filter((project) => project.status === "active")
+      .map((project) => this._enrichProject(project));
+  }
+
+  _rejectProjectBaysFull(attemptedProjectTitle, source = "manual") {
+    const attempted =
+      typeof attemptedProjectTitle === "string"
+        ? attemptedProjectTitle.trim()
+        : "";
+    const cleanSource =
+      typeof source === "string" && source.trim().length > 0
+        ? source.trim()
+        : "manual";
+    const activeProjects = this._enrichedActiveProjects();
+    const reminder = buildProjectBaysFullReminder({
+      attemptedProjectTitle: attempted,
+      activeProjects,
+      maxProjectBays: MAX_PROJECT_BAYS,
+    });
+
+    const payload = {
+      ok: false,
+      status: 409,
+      code: "PROJECT_BAYS_FULL",
+      reason: "MAX_ACTIVE_PROJECTS_REACHED",
+      canAddProject: false,
+      activeCount: activeProjects.length,
+      maxProjectBays: MAX_PROJECT_BAYS,
+      remainingBays: 0,
+      isBaysFull: true,
+      attemptedProjectTitle: attempted,
+      activeProjects,
+      shouldRemindUser: true,
+      reminder,
+    };
+
+    this.emit("project_limit_rejected", {
+      ...payload,
+      source: cleanSource,
+      timestamp: new Date().toISOString(),
+    });
+
+    return payload;
   }
 
   _enrichNote(note) {

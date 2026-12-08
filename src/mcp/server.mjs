@@ -384,7 +384,7 @@ const TOOLS = [
   {
     name: "focus_project_list",
     description:
-      "列出 Holding Tank（项目纸匣）里的长期主线隔板：每条的标题、纸色、绳上便签数、纸匣里排队的微步骤数、activeSlots，以及 needsNextStep（空匣续弦：这条活跃主线现在绳上 0 张、纸匣 0 件，需要补下一个微步骤）。List project dividers with paper colors, queued micro-step counts, active slots and needsNextStep.",
+      "列出 Holding Tank（项目纸匣）里的长期主线隔板：每条的标题、纸色、绳上便签数、纸匣里排队的微步骤数、activeSlots，以及 needsNextStep（空匣续弦：这条活跃主线现在绳上 0 张、纸匣 0 件，需要补下一个微步骤）。Portfolio WIP 上限是 4 条 active 长期主线（散笺不占格位），返回 activeCount / maxProjectBays / remainingBays / isBaysFull / canAddProject。List project dividers; the Portfolio WIP limit is 4 active project bays (loose 散笺 slips do not occupy a bay).",
     inputSchema: {
       type: "object",
       properties: {},
@@ -395,7 +395,7 @@ const TOOLS = [
   {
     name: "focus_project_slice",
     description:
-      "Agent 陪拆：创建或复用一条长期主线隔板（projectTitle 必填），并把 1..12 个 15-45 分钟的细粒度微步骤（steps）放进项目纸匣。hangFirst 默认 true：有空位时第一步直接挂上晾衣绳，其余入匣；绳满时不报错，全部安全入匣。Create/reuse a long-term project divider and deposit 1..12 fine-grained micro-steps; never fails when the clothesline is full.",
+      "Agent 陪拆：创建或复用一条长期主线隔板（projectTitle 必填），并把 1..12 个 15-45 分钟的细粒度微步骤（steps）放进项目纸匣。hangFirst 默认 true：有空位时第一步直接挂上晾衣绳，其余入匣；绳满时不报错，全部安全入匣。Portfolio WIP 上限是 4 条 active 长期主线：已有 4 条时新建第 5 条返回 409 PROJECT_BAYS_FULL 完整提醒且不改动任何状态；复用已有 active 主线仍然成功。Create/reuse a long-term project divider; the Portfolio WIP limit is 4 active project bays, so a 5th concurrent active project is rejected with PROJECT_BAYS_FULL, while reusing an existing active project always succeeds.",
     inputSchema: {
       type: "object",
       properties: {
@@ -485,6 +485,24 @@ const TOOLS = [
 ];
 
 function buildToolText(result) {
+  if (result && result.code === "PROJECT_BAYS_FULL") {
+    const reminder = result.reminder || {};
+    return [
+      "【Focus-Line 主线木格已满 4/4】不要再开辟第 5 条并行主线！",
+      "",
+      "请立即用温和但坚定的语气提醒用户：主线木匣的 4 个格位已经占满，不要再同时铺开第 5 个战场；先推进或结项归档其中一条主线，腾出一个格位后再考虑新的主线。",
+      "",
+      reminder.agentMessage ? `给智能体的指令：${reminder.agentMessage}` : "",
+      reminder.spokenText ? `对用户直接说：${reminder.spokenText}` : "",
+      reminder.uiToast ? `桌面提示：${reminder.uiToast}` : "",
+      "",
+      "结构化结果：",
+      JSON.stringify(result, null, 2),
+    ]
+      .filter((line) => line !== undefined)
+      .join("\n");
+  }
+
   if (result && result.code === "CLOTHESLINE_FULL") {
     const reminder = result.reminder || {};
     return [

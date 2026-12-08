@@ -534,3 +534,71 @@ export function buildProjectSlicedMessage({
 
   return { agentMessage, spokenText };
 }
+
+// ---------------------------------------------------------------------------
+// Portfolio WIP bays (主线木匣的 4 个格位)
+// ---------------------------------------------------------------------------
+
+function projectTitleList(projects) {
+  if (!Array.isArray(projects)) return [];
+  return projects
+    .filter((project) => project && typeof project === "object")
+    .map((project) =>
+      typeof project.title === "string" ? project.title.trim() : "",
+    )
+    .filter(Boolean);
+}
+
+/**
+ * Build the rich 409 payload used whenever a fifth concurrent active project
+ * is rejected. Pure: it only reads the supplied active projects.
+ *
+ * @param {{ attemptedProjectTitle?: string, activeProjects?: Array<object>, maxProjectBays?: number }} input
+ * @returns {{ headline: string, agentMessage: string, spokenText: string, uiToast: string, tone: string }}
+ */
+export function buildProjectBaysFullReminder({
+  attemptedProjectTitle = "",
+  activeProjects = [],
+  maxProjectBays = 4,
+} = {}) {
+  const numericMax = Number(maxProjectBays);
+  const safeMax =
+    Number.isFinite(numericMax) && numericMax > 0 ? Math.floor(numericMax) : 4;
+  const titles = projectTitleList(activeProjects);
+  const attempted = cleanTask(attemptedProjectTitle);
+  const attemptedLabel = attempted ? `「${attempted}」` : "这条新的并行主线";
+  const agentList =
+    titles.length > 0
+      ? titles.map((title) => `「${title}」`).join("、")
+      : "当前 4 条活跃主线";
+  const spokenList = titles.length > 0 ? titles.join("、") : "手头这四条主线";
+  const occupiedCount = titles.length > 0 ? titles.length : safeMax;
+
+  const headline = `主线木匣的 ${safeMax} 个格位已经占满了，先别再开新的并行主线了。`;
+
+  const agentMessage =
+    `【Focus-Line 主线木匣】${attemptedLabel}没有开成：${occupiedCount}/${safeMax} 个主线木格已经全部占满。` +
+    `当前活跃主线是：${agentList}。` +
+    "请明确提醒用户：不要再同时开辟第 5 条并行主线，也不要把同一件事换个名字塞进来；" +
+    "先推进其中一条，或者对已经告一段落的那条执行「结项归档」，腾出一个主线木格之后，再考虑新的主线。" +
+    "如果只是一件临时的小差事，可以把它当作不带项目的「散笺」放进晾衣绳或暂存抽屉，不要为它单开一条主线。";
+
+  const spokenText =
+    `主线木匣的${safeMax}个格子已经占满了，${
+      attempted ? `“${attempted}”这条新主线` : "新的并行主线"
+    }我们先不开。` +
+    `现在手上有这几条主线：${spokenList}。` +
+    "真的不用同时铺开五个战场，先挑一条往前推，或者把已经告一段落的那条结项归档；" +
+    "等空出一个格子，再考虑新的主线。如果只是临时的一件小差事，就当成散笺收着，不用给它单开一条主线。";
+
+  const uiToast =
+    "4 个主线木格已满 · 先推进或结项一条主线，别再开第 5 个战场";
+
+  return {
+    headline,
+    agentMessage,
+    spokenText,
+    uiToast,
+    tone: "warm-firm-focus-coach",
+  };
+}

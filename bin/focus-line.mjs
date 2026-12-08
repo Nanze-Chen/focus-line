@@ -99,7 +99,7 @@ slice 选项:
 退出码:
   0  成功
   1  参数错误或便签未找到
-  2  晾衣绳已满（CLOTHESLINE_FULL）
+  2  晾衣绳已满（CLOTHESLINE_FULL）或主线木匣已满（PROJECT_BAYS_FULL）
 `;
 
 class CliError extends Error {
@@ -526,6 +526,7 @@ async function callWithFallback(options, httpCall, localCall) {
 function resultExitCode(result) {
   if (!result) return 1;
   if (result.code === "CLOTHESLINE_FULL") return 2;
+  if (result.code === "PROJECT_BAYS_FULL") return 2;
   if (result.ok === false) return 1;
   return 0;
 }
@@ -577,6 +578,20 @@ function formatCheck(result) {
     return `可以添加。当前 ${result.count}/${result.maxSlots}，还剩 ${result.remainingSlots} 个空位。\n`;
   }
   return formatFullReminder(result.reminder);
+}
+
+function formatProjectBaysFull(result) {
+  const reminder = result.reminder || {};
+  return [
+    reminder.headline || "主线木匣的 4 个格位已经占满了，先别再开新的并行主线了。",
+    "",
+    reminder.spokenText || "",
+    "",
+    "先推进或结项归档一条主线，腾出一个主线木格，再考虑新的主线。",
+  ]
+    .filter((line, index, lines) => line !== "" || lines[index - 1] !== "")
+    .join("\n")
+    .concat("\n");
 }
 
 function formatAdd(result) {
@@ -812,6 +827,7 @@ function formatProjectList(result) {
 }
 
 function formatProjectAdded(result) {
+  if (result.code === "PROJECT_BAYS_FULL") return formatProjectBaysFull(result);
   if (!result.ok) return errorText(result);
   return [
     result.code === "PROJECT_EXISTS"
@@ -824,6 +840,7 @@ function formatProjectAdded(result) {
 }
 
 function formatProjectSliced(result) {
+  if (result.code === "PROJECT_BAYS_FULL") return formatProjectBaysFull(result);
   if (!result.ok) return errorText(result);
   const lines = [result.agentMessage || `已拆细主线「${result.project.title}」。`];
   lines.push(`主线：${result.project.title}  · ${result.project.color}`);
@@ -839,6 +856,7 @@ function formatProjectSliced(result) {
 }
 
 function formatNoteSliced(result) {
+  if (result.code === "PROJECT_BAYS_FULL") return formatProjectBaysFull(result);
   if (!result.ok) return errorText(result);
   return [
     result.agentMessage || `已把「${result.activeNote.title}」拆成微步骤。`,
