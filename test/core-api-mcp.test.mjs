@@ -1057,7 +1057,7 @@ test("mcp: initialize, tools/list, 4th add reminder, complete and list", async (
 
   const listedTools = await mcp.request("tools/list");
   const tools = listedTools.result.tools;
-  assert.equal(tools.length, 15);
+  assert.equal(tools.length, 19);
   assert.deepEqual(
     tools.map((tool) => tool.name).sort(),
     [
@@ -1073,8 +1073,12 @@ test("mcp: initialize, tools/list, 4th add reminder, complete and list", async (
       "focus_drawer_list",
       "focus_drawer_pull",
       "focus_list_notes",
+      "focus_note_slice",
       "focus_park_note",
       "focus_peek_clothesline",
+      "focus_project_archive",
+      "focus_project_list",
+      "focus_project_slice",
       "focus_remove_note",
     ].sort(),
   );
@@ -2345,6 +2349,685 @@ test("mcp: focus_daily_* tools list/add/check/hang/remove and CLOTHESLINE_FULL",
   const removedBody = JSON.parse(removed.result.content[0].text);
   assert.equal(removedBody.code, "DAILY_REMOVED");
   assert.equal(removedBody.daily.totalCount, 1);
+
+  assert.equal(mcp.badLines.length, 0, mcp.badLines.join("\n"));
+});
+
+// ---------------------------------------------------------------------------
+// Project dividers, tear & slice, same-thread auto-pull and empty-divider pulse
+// ---------------------------------------------------------------------------
+
+test("store: project CRUD, color inheritance, idempotent add, archive and remove", async (t) => {
+  const { dir, store } = await makeStore(t);
+  const projectEvents = [];
+  store.on("projects_updated", (payload) => projectEvents.push(payload));
+
+  const first = await store.addProject({ title: "  奥德赛计划  " });
+  assert.equal(first.ok, true);
+  assert.equal(first.status, 201);
+  assert.equal(first.code, "PROJECT_ADDED");
+  assert.match(first.project.id, /^proj_[0-9a-f]{8}$/);
+  assert.equal(first.project.title, "奥德赛计划");
+  assert.equal(first.project.color, "sage");
+  assert.equal(first.project.status, "active");
+  assert.equal(first.project.archivedAt, null);
+  assert.equal(first.project.needsNextStep, true);
+  assert.equal(first.projects.ok, true);
+  assert.equal(first.projects.projects.length, 1);
+  assert.equal(first.projects.activeCount, 1);
+  assert.equal(first.projects.needsNextStepCount, 1);
+  assert.ok(projectEvents.length > 0);
+
+  const duplicate = await store.addProject({ title: " 奥德赛计划 " });
+  assert.equal(duplicate.ok, true);
+  assert.equal(duplicate.status, 200);
+  assert.equal(duplicate.code, "PROJECT_EXISTS");
+  assert.equal(duplicate.project.id, first.project.id);
+  assert.equal((await store.listProjects()).projects.length, 1);
+
+  const second = await store.addProject({
+    title: "第二主线",
+    color: "apricot",
+  });
+  assert.equal(second.code, "PROJECT_ADDED");
+  assert.equal(second.project.color, "apricot");
+
+  const note = await store.addNote({
+    title: "第一步",
+    projectId: first.project.id,
+  });
+  assert.equal(note.ok, true);
+  assert.equal(note.note.projectId, first.project.id);
+  assert.equal(note.note.color, "sage");
+  assert.equal(note.note.projectTitle, "奥德赛计划");
+  assert.equal(note.note.projectColor, "sage");
+
+  const drawerAdded = await store.addToDrawer({
+    title: "抽屉里的第二步",
+    projectId: first.project.id,
+  });
+  assert.equal(drawerAdded.item.projectId, first.project.id);
+  assert.equal(drawerAdded.item.color, "sage");
+  assert.equal(drawerAdded.item.projectTitle, "奥德赛计划");
+  assert.equal(drawerAdded.item.projectColor, "sage");
+
+  const listed = await store.listProjects();
+  const enriched = listed.projects.find(
+    (project) => project.id === first.project.id,
+  );
+  assert.equal(enriched.activeNoteCount, 1);
+  assert.deepEqual(enriched.activeSlots, [1]);
+  assert.equal(enriched.drawerCount, 1);
+  assert.equal(enriched.needsNextStep, false);
+
+  const updated = await store.updateProject(first.project.id, {
+    title: "奥德赛计划·改",
+    color: "cream",
+  });
+  assert.equal(updated.ok, true);
+  assert.equal(updated.status, 200);
+  assert.equal(updated.code, "PROJECT_UPDATED");
+  assert.equal(updated.project.title, "奥德赛计划·改");
+  assert.equal(updated.project.color, "cream");
+
+  const notesAfterUpdate = await store.listNotes();
+  assert.equal(notesAfterUpdate.notes[0].color, "cream");
+  assert.equal(notesAfterUpdate.notes[0].projectTitle, "奥德赛计划·改");
+  assert.equal(notesAfterUpdate.notes[0].projectColor, "cream");
+  const drawerAfterUpdate = await store.listDrawer();
+  assert.equal(drawerAfterUpdate.items[0].color, "cream");
+
+  const badUpdate = await store.updateProject(first.project.id, {
+    color: "neon",
+  });
+  assert.equal(badUpdate.ok, false);
+  assert.equal(badUpdate.status, 400);
+  assert.equal(badUpdate.code, "INVALID_INPUT");
+
+  const missingUpdate = await store.updateProject("proj_nope", { title: "x" });
+  assert.equal(missingUpdate.ok, false);
+  assert.equal(missingUpdate.status, 404);
+  assert.equal(missingUpdate.code, "PROJECT_NOT_FOUND");
+
+  const reloaded = new FocusStore({ dataDir: dir });
+  const reloadedProjects = await reloaded.listProjects();
+  assert.equal(reloadedProjects.projects.length, 2);
+  const reloadedFirst = reloadedProjects.projects.find(
+    (project) => project.id === first.project.id,
+  );
+  assert.equal(reloadedFirst.title, "奥德赛计划·改");
+  assert.equal(reloadedFirst.color, "cream");
+  const reloadedNotes = await reloaded.listNotes();
+  assert.equal(reloadedNotes.notes[0].projectId, first.project.id);
+  assert.equal(reloadedNotes.notes[0].projectTitle, "奥德赛计划·改");
+
+  const archived = await store.archiveProject(first.project.id);
+  assert.equal(archived.ok, true);
+  assert.equal(archived.status, 200);
+  assert.equal(archived.code, "PROJECT_ARCHIVED");
+  assert.equal(archived.project.status, "archived");
+  assert.ok(archived.project.archivedAt);
+
+  const activeOnly = await store.listProjects();
+  assert.equal(
+    activeOnly.projects.some((project) => project.id === first.project.id),
+    false,
+  );
+  assert.equal(activeOnly.activeCount, 1);
+  const withArchived = await store.listProjects({ includeArchived: true });
+  assert.equal(withArchived.projects.length, 2);
+
+  const removed = await store.removeProject(first.project.id);
+  assert.equal(removed.ok, true);
+  assert.equal(removed.status, 200);
+  assert.equal(removed.code, "PROJECT_REMOVED");
+  const notesAfterRemove = await store.listNotes();
+  assert.equal(notesAfterRemove.notes[0].projectId, null);
+  const drawerAfterRemove = await store.listDrawer();
+  assert.equal(drawerAfterRemove.items[0].projectId, null);
+
+  const missingRemove = await store.removeProject(first.project.id);
+  assert.equal(missingRemove.ok, false);
+  assert.equal(missingRemove.status, 404);
+  assert.equal(missingRemove.code, "PROJECT_NOT_FOUND");
+});
+
+test("store: sliceNote tears a coarse note into a project divider and micro-steps", async (t) => {
+  const { store } = await makeStore(t);
+
+  await store.addNote({ title: "小红书外发方案设计", slot: 2 });
+
+  const sliced = await store.sliceNote(2, {
+    steps: ["定选题", "写大纲", "出初稿"],
+  });
+  assert.equal(sliced.ok, true);
+  assert.equal(sliced.status, 200);
+  assert.equal(sliced.code, "NOTE_SLICED");
+  assert.equal(sliced.project.title, "小红书外发方案设计");
+  assert.equal(sliced.project.color, "sage");
+  assert.equal(sliced.project.activeNoteCount, 1);
+  assert.equal(sliced.project.drawerCount, 2);
+  assert.equal(sliced.activeNote.slot, 2);
+  assert.equal(sliced.activeNote.title, "定选题");
+  assert.equal(sliced.activeNote.color, sliced.project.color);
+  assert.equal(sliced.activeNote.projectId, sliced.project.id);
+  assert.equal(sliced.activeNote.projectTitle, "小红书外发方案设计");
+  assert.equal(sliced.activeNote.projectColor, sliced.project.color);
+  assert.equal(sliced.queuedItems.length, 2);
+  assert.deepEqual(
+    sliced.queuedItems.map((item) => item.title),
+    ["写大纲", "出初稿"],
+  );
+  assert.equal(sliced.queuedItems[0].projectId, sliced.project.id);
+  assert.equal(sliced.queuedItems[0].color, sliced.project.color);
+  assert.equal(sliced.queuedItems[0].projectTitle, "小红书外发方案设计");
+  assert.equal(sliced.drawerCount, 2);
+  assert.ok(sliced.agentMessage.length > 0);
+  assert.ok(sliced.spokenText.length > 0);
+
+  const notes = await store.listNotes();
+  assert.equal(notes.count, 1);
+  assert.equal(notes.notes[0].slot, 2);
+  assert.equal(notes.notes[0].title, "定选题");
+  assert.equal(notes.notes[0].projectId, sliced.project.id);
+  assert.equal(notes.notes[0].projectTitle, "小红书外发方案设计");
+
+  const drawer = await store.listDrawer();
+  assert.equal(drawer.count, 2);
+  assert.deepEqual(
+    drawer.items.map((item) => item.title),
+    ["写大纲", "出初稿"],
+  );
+
+  const projects = await store.listProjects();
+  const project = projects.projects.find(
+    (entry) => entry.id === sliced.project.id,
+  );
+  assert.equal(project.activeNoteCount, 1);
+  assert.deepEqual(project.activeSlots, [2]);
+  assert.equal(project.drawerCount, 2);
+  assert.equal(project.needsNextStep, false);
+
+  const badSteps = await store.sliceNote(2, { steps: [] });
+  assert.equal(badSteps.ok, false);
+  assert.equal(badSteps.status, 400);
+  assert.equal(badSteps.code, "INVALID_INPUT");
+
+  const tooMany = await store.sliceNote(2, {
+    steps: Array.from({ length: 13 }, (_, index) => `步骤 ${index + 1}`),
+  });
+  assert.equal(tooMany.code, "INVALID_INPUT");
+
+  const missing = await store.sliceNote(1, { steps: ["x"] });
+  assert.equal(missing.ok, false);
+  assert.equal(missing.status, 404);
+  assert.equal(missing.code, "NOTE_NOT_FOUND");
+
+  // Object steps are supported and an existing project is reused/updated.
+  const restyled = await store.sliceNote(2, {
+    steps: [
+      { title: "改标题", detail: "更具体一点" },
+      { title: "配图" },
+    ],
+    color: "apricot",
+  });
+  assert.equal(restyled.ok, true);
+  assert.equal(restyled.activeNote.title, "改标题");
+  assert.equal(restyled.activeNote.detail, "更具体一点");
+  assert.equal(restyled.project.id, sliced.project.id);
+  assert.equal(restyled.project.color, "apricot");
+  assert.equal(restyled.activeNote.color, "apricot");
+  assert.equal(restyled.queuedItems[0].title, "配图");
+  assert.equal(restyled.queuedItems[0].color, "apricot");
+});
+
+test("store: same-thread auto-pull jumps the queue and empty-divider pulse fires", async (t) => {
+  const { store } = await makeStore(t);
+  const project = await store.addProject({ title: "奥德赛计划" });
+  const projectId = project.project.id;
+
+  await store.addNote({
+    title: "奥德赛第1步",
+    projectId,
+    slot: 1,
+  });
+  await store.addToDrawer({ title: "散笺任务" });
+  await store.addToDrawer({ title: "奥德赛第2步", projectId });
+
+  const first = await store.completeNote("1");
+  assert.equal(first.ok, true);
+  assert.equal(first.code, "NOTE_COMPLETED");
+  assert.notEqual(first.autoPulledNote, null);
+  assert.equal(first.autoPulledNote.title, "奥德赛第2步");
+  assert.equal(first.autoPulledNote.slot, 1);
+  assert.equal(first.autoPulledNote.projectId, projectId);
+  assert.equal(first.autoPulledNote.projectTitle, "奥德赛计划");
+  assert.equal(first.exhaustedProject, null);
+
+  const drawerAfterFirst = await store.listDrawer();
+  assert.deepEqual(
+    drawerAfterFirst.items.map((item) => item.title),
+    ["散笺任务"],
+  );
+
+  const pulseEvents = [];
+  store.on("projects_updated", (payload) => pulseEvents.push(payload));
+
+  const second = await store.completeNote("1");
+  assert.equal(second.ok, true);
+  assert.equal(second.code, "NOTE_COMPLETED");
+  assert.equal(second.autoPulledNote.title, "散笺任务");
+  assert.equal(second.autoPulledNote.slot, 1);
+  assert.equal(second.autoPulledNote.projectId, null);
+  assert.notEqual(second.exhaustedProject, null);
+  assert.equal(second.exhaustedProject.id, projectId);
+  assert.equal(second.exhaustedProject.title, "奥德赛计划");
+  assert.equal(second.exhaustedProject.color, project.project.color);
+  assert.match(second.agentMessage, /奥德赛计划/);
+  assert.ok(pulseEvents.length > 0);
+
+  const listed = await store.listProjects();
+  const enriched = listed.projects.find((entry) => entry.id === projectId);
+  assert.equal(enriched.activeNoteCount, 0);
+  assert.equal(enriched.drawerCount, 0);
+  assert.deepEqual(enriched.activeSlots, []);
+  assert.equal(enriched.needsNextStep, true);
+  assert.ok(listed.needsNextStepCount >= 1);
+
+  // Completing the last step without auto-pull still emits the empty-divider pulse.
+  await store.addNote({ title: "奥德赛第3步", projectId });
+  const third = await store.completeNote("2", { autoPull: false });
+  assert.equal(third.autoPulledNote, null);
+  assert.equal(third.exhaustedProject.id, projectId);
+});
+
+test("http: project routes, note slice route, SSE init.projects and projects_updated", async (t) => {
+  const { base } = await startTestApi(t);
+  const client = await openSse(`${base}/api/events`);
+
+  try {
+    const init = await waitForEvent(client, "init");
+    const initial = JSON.parse(init.data);
+    assert.equal(initial.projects.ok, true);
+    assert.equal(initial.projects.activeCount, 0);
+    assert.deepEqual(initial.projects.projects, []);
+
+    const created = await postJson(`${base}/api/projects`, {
+      title: "HTTP 主线",
+    });
+    assert.equal(created.status, 201);
+    assert.equal(created.body.code, "PROJECT_ADDED");
+    const projectId = created.body.project.id;
+    assert.equal(created.body.project.color, "sage");
+
+    const duplicate = await postJson(`${base}/api/projects`, {
+      title: "HTTP 主线",
+    });
+    assert.equal(duplicate.status, 200);
+    assert.equal(duplicate.body.code, "PROJECT_EXISTS");
+    assert.equal(duplicate.body.project.id, projectId);
+
+    const list = await readJsonResponse(`${base}/api/projects`);
+    assert.equal(list.status, 200);
+    assert.equal(list.body.projects.length, 1);
+    assert.equal(list.body.activeCount, 1);
+
+    const sliced = await postJson(`${base}/api/projects/slice`, {
+      projectTitle: "HTTP 主线",
+      steps: ["微步一", "微步二"],
+      slot: 2,
+    });
+    assert.equal(sliced.status, 201);
+    assert.equal(sliced.body.code, "PROJECT_SLICED");
+    assert.equal(sliced.body.hungNote.slot, 2);
+    assert.equal(sliced.body.hungNote.projectId, projectId);
+    assert.equal(sliced.body.hungNote.projectTitle, "HTTP 主线");
+    assert.equal(sliced.body.drawerCount, 1);
+    assert.equal(sliced.body.count, 1);
+
+    const patched = await patchJson(`${base}/api/projects/${projectId}`, {
+      color: "apricot",
+    });
+    assert.equal(patched.status, 200);
+    assert.equal(patched.body.code, "PROJECT_UPDATED");
+    assert.equal(patched.body.project.color, "apricot");
+
+    const notesAfterPatch = await readJsonResponse(`${base}/api/notes`);
+    assert.equal(notesAfterPatch.body.notes[0].color, "apricot");
+
+    const coarse = await postJson(`${base}/api/notes`, {
+      title: "粗便签",
+      slot: 1,
+    });
+    assert.equal(coarse.status, 201);
+
+    const noteSliced = await postJson(`${base}/api/notes/1/slice`, {
+      projectTitle: "粗便签主线",
+      steps: ["细步一", "细步二", "细步三"],
+    });
+    assert.equal(noteSliced.status, 200);
+    assert.equal(noteSliced.body.code, "NOTE_SLICED");
+    assert.equal(noteSliced.body.activeNote.slot, 1);
+    assert.equal(noteSliced.body.activeNote.title, "细步一");
+    assert.equal(noteSliced.body.queuedItems.length, 2);
+
+    const badSlice = await postJson(`${base}/api/notes/1/slice`, {
+      steps: [],
+    });
+    assert.equal(badSlice.status, 400);
+    assert.equal(badSlice.body.code, "INVALID_INPUT");
+
+    const missingSlice = await postJson(`${base}/api/notes/3/slice`, {
+      steps: ["x"],
+    });
+    assert.equal(missingSlice.status, 404);
+    assert.equal(missingSlice.body.code, "NOTE_NOT_FOUND");
+
+    const archived = await postJson(
+      `${base}/api/projects/${projectId}/archive`,
+      {},
+    );
+    assert.equal(archived.status, 200);
+    assert.equal(archived.body.code, "PROJECT_ARCHIVED");
+    assert.equal(archived.body.project.status, "archived");
+
+    const activeOnly = await readJsonResponse(`${base}/api/projects`);
+    assert.equal(
+      activeOnly.body.projects.some((project) => project.id === projectId),
+      false,
+    );
+
+    const withArchived = await readJsonResponse(
+      `${base}/api/projects?includeArchived=1`,
+    );
+    assert.equal(withArchived.body.projects.length, 2);
+    assert.equal(
+      withArchived.body.projects.some(
+        (project) => project.id === projectId && project.status === "archived",
+      ),
+      true,
+    );
+
+    const removed = await readJsonResponse(
+      `${base}/api/projects/${projectId}`,
+      { method: "DELETE" },
+    );
+    assert.equal(removed.status, 200);
+    assert.equal(removed.body.code, "PROJECT_REMOVED");
+
+    const missingProject = await patchJson(
+      `${base}/api/projects/proj_nope`,
+      { title: "x" },
+    );
+    assert.equal(missingProject.status, 404);
+    assert.equal(missingProject.body.code, "PROJECT_NOT_FOUND");
+
+    await waitForEvent(client, "projects_updated");
+
+    const schema = await readJsonResponse(`${base}/api/schema`);
+    for (const expectedPath of [
+      "/api/projects",
+      "/api/projects/slice",
+      "/api/projects/:id",
+      "/api/projects/:id/archive",
+      "/api/notes/:idOrSlot/slice",
+    ]) {
+      assert.ok(
+        schema.body.endpoints.some(
+          (endpoint) => endpoint.path === expectedPath,
+        ),
+        `missing schema endpoint ${expectedPath}`,
+      );
+    }
+    assert.ok(schema.body.sseEvents.includes("projects_updated"));
+    assert.ok(schema.body.models.project);
+    assert.equal(schema.body.models.project.needsNextStep.includes("空匣续弦"), true);
+  } finally {
+    await client.close();
+  }
+});
+
+test("cli: project commands, --project inheritance and slice work offline", async (t) => {
+  const dir = await makeTempDir("focus-line-cli-project-");
+  t.after(async () => {
+    await removeDir(dir);
+  });
+
+  const baseArgs = ["--json", "--port", "1", "--data-dir", dir];
+
+  const addedProject = await spawnCli([
+    ...baseArgs,
+    "project",
+    "add",
+    "CLI 主线",
+    "--color",
+    "apricot",
+  ]);
+  assert.equal(addedProject.code, 0, addedProject.stderr);
+  const addedProjectBody = parseJsonOutput(addedProject, "project add");
+  assert.equal(addedProjectBody.code, "PROJECT_ADDED");
+  assert.equal(addedProjectBody.project.title, "CLI 主线");
+  assert.equal(addedProjectBody.project.color, "apricot");
+  const projectId = addedProjectBody.project.id;
+
+  const projectList = await spawnCli([...baseArgs, "project", "list"]);
+  assert.equal(projectList.code, 0, projectList.stderr);
+  const projectListBody = parseJsonOutput(projectList, "project list");
+  assert.equal(projectListBody.activeCount, 1);
+  assert.equal(projectListBody.projects[0].id, projectId);
+
+  const projectSlice = await spawnCli([
+    ...baseArgs,
+    "project",
+    "slice",
+    "CLI 主线",
+    "步一",
+    "步二",
+    "--no-hang",
+  ]);
+  assert.equal(projectSlice.code, 0, projectSlice.stderr);
+  const projectSliceBody = parseJsonOutput(projectSlice, "project slice");
+  assert.equal(projectSliceBody.code, "PROJECT_SLICED");
+  assert.equal(projectSliceBody.project.id, projectId);
+  assert.equal(projectSliceBody.hungNote, null);
+  assert.equal(projectSliceBody.queuedItems.length, 2);
+  assert.equal(projectSliceBody.clotheslineFull, false);
+  assert.equal(projectSliceBody.drawerCount, 2);
+
+  const addWithProject = await spawnCli([
+    ...baseArgs,
+    "add",
+    "属于主线的任务",
+    "--project",
+    projectId,
+  ]);
+  assert.equal(addWithProject.code, 0, addWithProject.stderr);
+  const addWithProjectBody = parseJsonOutput(addWithProject, "add --project");
+  assert.equal(addWithProjectBody.note.projectId, projectId);
+  assert.equal(addWithProjectBody.note.color, "apricot");
+  assert.equal(addWithProjectBody.note.projectTitle, "CLI 主线");
+
+  const drawerWithProject = await spawnCli([
+    ...baseArgs,
+    "drawer",
+    "add",
+    "纸匣任务",
+    "--project",
+    projectId,
+  ]);
+  assert.equal(drawerWithProject.code, 0, drawerWithProject.stderr);
+  const drawerWithProjectBody = parseJsonOutput(
+    drawerWithProject,
+    "drawer add --project",
+  );
+  assert.equal(drawerWithProjectBody.item.projectId, projectId);
+  assert.equal(drawerWithProjectBody.item.color, "apricot");
+
+  const coarse = await spawnCli([...baseArgs, "add", "CLI 粗便签"]);
+  assert.equal(coarse.code, 0, coarse.stderr);
+  const coarseBody = parseJsonOutput(coarse, "add coarse");
+  const coarseSlot = coarseBody.note.slot;
+
+  const noteSlice = await spawnCli([
+    ...baseArgs,
+    "slice",
+    String(coarseSlot),
+    "细步一",
+    "细步二",
+  ]);
+  assert.equal(noteSlice.code, 0, noteSlice.stderr);
+  const noteSliceBody = parseJsonOutput(noteSlice, "slice");
+  assert.equal(noteSliceBody.code, "NOTE_SLICED");
+  assert.equal(noteSliceBody.activeNote.slot, coarseSlot);
+  assert.equal(noteSliceBody.activeNote.title, "细步一");
+  assert.equal(noteSliceBody.queuedItems.length, 1);
+
+  const archived = await spawnCli([
+    ...baseArgs,
+    "project",
+    "archive",
+    projectId,
+  ]);
+  assert.equal(archived.code, 0, archived.stderr);
+  assert.equal(
+    parseJsonOutput(archived, "project archive").code,
+    "PROJECT_ARCHIVED",
+  );
+
+  const removed = await spawnCli([
+    ...baseArgs,
+    "project",
+    "remove",
+    projectId,
+  ]);
+  assert.equal(removed.code, 0, removed.stderr);
+  assert.equal(
+    parseJsonOutput(removed, "project remove").code,
+    "PROJECT_REMOVED",
+  );
+});
+
+test("mcp: project tools and projectId provenance on notes and drawer items", async (t) => {
+  const dir = await makeTempDir("focus-line-mcp-project-");
+  const mcp = spawnMcp({ dataDir: dir, port: 1 });
+
+  t.after(async () => {
+    await mcp.close();
+    await removeDir(dir);
+  });
+
+  await mcp.request("initialize", {
+    protocolVersion: "2025-03-26",
+    capabilities: {},
+    clientInfo: { name: "focus-line-project-test", version: "1.0.0" },
+  });
+  mcp.notify("notifications/initialized");
+
+  const tools = (await mcp.request("tools/list")).result.tools;
+  assert.equal(tools.length, 19);
+
+  const addTool = tools.find((tool) => tool.name === "focus_add_note");
+  assert.ok(addTool.inputSchema.properties.projectId);
+  const drawerAddTool = tools.find(
+    (tool) => tool.name === "focus_drawer_add",
+  );
+  assert.ok(drawerAddTool.inputSchema.properties.projectId);
+
+  const projectSliceTool = tools.find(
+    (tool) => tool.name === "focus_project_slice",
+  );
+  assert.deepEqual(projectSliceTool.inputSchema.required, [
+    "projectTitle",
+    "steps",
+  ]);
+  assert.equal(projectSliceTool.inputSchema.properties.hangFirst.default, true);
+
+  const noteSliceTool = tools.find(
+    (tool) => tool.name === "focus_note_slice",
+  );
+  assert.deepEqual(noteSliceTool.inputSchema.required, ["target", "steps"]);
+
+  const sliced = await mcp.request("tools/call", {
+    name: "focus_project_slice",
+    arguments: {
+      projectTitle: "MCP 主线",
+      steps: ["步一", "步二", "步三"],
+    },
+  });
+  assert.equal(sliced.result.isError, false);
+  const slicedBody = JSON.parse(sliced.result.content[0].text);
+  assert.equal(slicedBody.code, "PROJECT_SLICED");
+  assert.equal(slicedBody.hungNote.slot, 1);
+  assert.equal(slicedBody.queuedItems.length, 2);
+  assert.equal(slicedBody.drawerCount, 2);
+  const projectId = slicedBody.project.id;
+  assert.equal(slicedBody.hungNote.projectId, projectId);
+
+  const projectList = await mcp.request("tools/call", {
+    name: "focus_project_list",
+    arguments: {},
+  });
+  const projectListBody = JSON.parse(projectList.result.content[0].text);
+  assert.equal(projectListBody.activeCount, 1);
+  const listedProject = projectListBody.projects.find(
+    (project) => project.id === projectId,
+  );
+  assert.equal(listedProject.activeNoteCount, 1);
+  assert.equal(listedProject.drawerCount, 2);
+  assert.equal(listedProject.needsNextStep, false);
+
+  const noteWithProject = await mcp.request("tools/call", {
+    name: "focus_add_note",
+    arguments: {
+      title: "带主线便签",
+      projectId,
+      slot: 2,
+    },
+  });
+  const noteWithProjectBody = JSON.parse(
+    noteWithProject.result.content[0].text,
+  );
+  assert.equal(noteWithProjectBody.code, "NOTE_ADDED");
+  assert.equal(noteWithProjectBody.note.projectId, projectId);
+  assert.equal(noteWithProjectBody.note.projectTitle, "MCP 主线");
+  assert.equal(
+    noteWithProjectBody.note.color,
+    slicedBody.project.color,
+  );
+
+  const drawerWithProject = await mcp.request("tools/call", {
+    name: "focus_drawer_add",
+    arguments: { title: "带主线纸匣", projectId },
+  });
+  const drawerWithProjectBody = JSON.parse(
+    drawerWithProject.result.content[0].text,
+  );
+  assert.equal(drawerWithProjectBody.code, "DRAWER_ADDED");
+  assert.equal(drawerWithProjectBody.item.projectId, projectId);
+  assert.equal(drawerWithProjectBody.item.projectTitle, "MCP 主线");
+
+  const noteSliced = await mcp.request("tools/call", {
+    name: "focus_note_slice",
+    arguments: {
+      target: 2,
+      steps: ["拆一", "拆二"],
+      projectTitle: "MCP 主线",
+    },
+  });
+  const noteSlicedBody = JSON.parse(noteSliced.result.content[0].text);
+  assert.equal(noteSlicedBody.code, "NOTE_SLICED");
+  assert.equal(noteSlicedBody.project.id, projectId);
+  assert.equal(noteSlicedBody.activeNote.slot, 2);
+  assert.equal(noteSlicedBody.activeNote.title, "拆一");
+  assert.equal(noteSlicedBody.queuedItems.length, 1);
+
+  const archived = await mcp.request("tools/call", {
+    name: "focus_project_archive",
+    arguments: { id: projectId },
+  });
+  const archivedBody = JSON.parse(archived.result.content[0].text);
+  assert.equal(archivedBody.code, "PROJECT_ARCHIVED");
+  assert.equal(archivedBody.project.status, "archived");
 
   assert.equal(mcp.badLines.length, 0, mcp.badLines.join("\n"));
 });

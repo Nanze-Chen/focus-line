@@ -36,6 +36,7 @@ const STORE_EVENTS = [
   "drawer_updated",
   "note_parked",
   "daily_updated",
+  "projects_updated",
 ];
 
 const MIME_TYPES = {
@@ -568,9 +569,119 @@ function buildSchema({ host, port }) {
       },
       {
         method: "GET",
+        path: "/api/projects",
+        description:
+          "列出长期主线隔板（项目纸匣）。默认只返回 status=active 的项目；?includeArchived=1 时连归档项目一起返回。每个项目带 drawerCount、activeNoteCount、activeSlots 与 needsNextStep（空匣续弦）。",
+        query: {
+          includeArchived: {
+            type: "boolean",
+            default: false,
+            description: "传 1 / true 时包含已归档项目。",
+          },
+        },
+        response: {
+          ok: true,
+          projects: [
+            {
+              id: "proj_1a2b3c4d",
+              title: "小红书外发方案设计",
+              color: "sage",
+              status: "active",
+              createdAt: "2025-01-01T09:00:00.000Z",
+              archivedAt: null,
+              drawerCount: 2,
+              activeNoteCount: 1,
+              activeSlots: [2],
+              needsNextStep: false,
+            },
+          ],
+          activeCount: 1,
+          needsNextStepCount: 0,
+        },
+      },
+      {
+        method: "POST",
+        path: "/api/projects",
+        description:
+          "新建长期主线隔板；title 必填（1..60 字），color 省略时按 sage/apricot/cream 轮换。同名 active 项目会幂等复用并返回 200 PROJECT_EXISTS。",
+        request: {
+          contentType: "application/json",
+          body: { title: "小红书外发方案设计", color: "sage" },
+          required: ["title"],
+        },
+        statuses: { 200: "PROJECT_EXISTS", 201: "PROJECT_ADDED", 400: "INVALID_INPUT" },
+      },
+      {
+        method: "POST",
+        path: "/api/projects/slice",
+        description:
+          "Agent 陪拆：创建/复用主线隔板并批量放入 1..12 个微步骤；hangFirst !== false 且有空位时第一步直接挂绳，其余进项目纸匣；绳满时不报 409，而是全部安全入匣。",
+        request: {
+          contentType: "application/json",
+          body: {
+            projectTitle: "小红书外发方案设计",
+            steps: ["定选题", "写大纲", "出初稿"],
+            color: "sage",
+            hangFirst: true,
+          },
+          required: ["projectTitle", "steps"],
+        },
+        statuses: { 201: "PROJECT_SLICED", 400: "INVALID_INPUT" },
+      },
+      {
+        method: "PATCH",
+        path: "/api/projects/:id",
+        description:
+          "更新项目隔板的 title / color / status。改 color 时会同步更新属于该项目的活动便签与纸匣条目。",
+        request: {
+          contentType: "application/json",
+          body: { title: "新的主线名", color: "apricot", status: "active" },
+        },
+        statuses: {
+          200: "PROJECT_UPDATED",
+          400: "INVALID_INPUT",
+          404: "PROJECT_NOT_FOUND",
+        },
+      },
+      {
+        method: "POST",
+        path: "/api/projects/:id/archive",
+        description:
+          "归档一个完成或暂停的主线隔板：status 变为 archived、写入 archivedAt，从活跃项目标签页与空匣续弦提醒中移除，但保留项目来源。",
+        statuses: { 200: "PROJECT_ARCHIVED", 404: "PROJECT_NOT_FOUND" },
+      },
+      {
+        method: "DELETE",
+        path: "/api/projects/:id",
+        description:
+          "删除项目隔板，并把引用它的活动便签与纸匣条目的 projectId 清空（保留任务本身）。",
+        statuses: { 200: "PROJECT_REMOVED", 404: "PROJECT_NOT_FOUND" },
+      },
+      {
+        method: "POST",
+        path: "/api/notes/:idOrSlot/slice",
+        description:
+          "裁纸拆细：把晾衣绳上的粗便签拆成一条主线隔板 + 1..12 个微步骤。第一步原地替换该便签，其余按顺序进入项目纸匣。",
+        request: {
+          contentType: "application/json",
+          body: {
+            projectTitle: "小红书外发方案设计",
+            steps: ["定选题", "写大纲", "出初稿"],
+            color: "sage",
+          },
+          required: ["steps"],
+        },
+        statuses: {
+          200: "NOTE_SLICED",
+          400: "INVALID_INPUT",
+          404: "NOTE_NOT_FOUND",
+        },
+      },
+      {
+        method: "GET",
         path: "/api/events",
         description:
-          "SSE 事件流。连接后先收到 event: init（包含 notes、drawer 与 daily），之后接收 note_added、note_completed、note_removed、note_updated、limit_rejected、drawer_updated、note_parked、daily_updated、ui_peek。",
+          "SSE 事件流。连接后先收到 event: init（包含 notes、drawer、daily 与 projects），之后接收 note_added、note_completed、note_removed、note_updated、limit_rejected、drawer_updated、note_parked、daily_updated、projects_updated、ui_peek。",
         contentType: "text/event-stream; charset=utf-8",
       },
       {
@@ -587,6 +698,8 @@ function buildSchema({ host, port }) {
         detail: "string, 0..200 chars after trim",
         color: "cream|sage|apricot",
         source: "string (manual|antigravity|moss|...)",
+        dailyId: "string (daily_xxxxxxxx) | null",
+        projectId: "string (proj_xxxxxxxx) | null",
         createdAt: "ISO-8601 string",
       },
       reminder: {
@@ -601,9 +714,23 @@ function buildSchema({ host, port }) {
         title: "string, 1..80 chars after trim",
         detail: "string, 0..200 chars after trim",
         color: "cream|sage|apricot|null",
+        projectId: "string (proj_xxxxxxxx) | null",
         source: "string (manual|antigravity|moss|...)",
         parkedAt: "ISO-8601 string",
         reason: "string, 0..120 chars after trim",
+      },
+      project: {
+        id: "string (proj_xxxxxxxx)",
+        title: "string, 1..60 chars after trim",
+        color: "cream|sage|apricot",
+        status: "active|archived",
+        createdAt: "ISO-8601 string",
+        archivedAt: "ISO-8601 string|null",
+        drawerCount: "integer: drawer items belonging to this project",
+        activeNoteCount: "integer: active clothesline notes belonging to this project",
+        activeSlots: "integer[]: slots where this project currently hangs",
+        needsNextStep:
+          "boolean: active && drawerCount === 0 && activeNoteCount === 0 (空匣续弦)",
       },
       dailyItem: {
         id: "string (daily_xxxxxxxx)",
@@ -672,6 +799,11 @@ function buildSchema({ host, port }) {
         code: "DAILY_ALREADY_HUNG",
         description: "这项日课已经挂在晾衣绳上了，不能重复挂。",
       },
+      PROJECT_NOT_FOUND: {
+        httpStatus: 404,
+        code: "PROJECT_NOT_FOUND",
+        description: "找不到对应 id 的项目隔板。",
+      },
       CLOTHESLINE_FULL: {
         httpStatus: 409,
         code: "CLOTHESLINE_FULL",
@@ -688,6 +820,7 @@ function buildSchema({ host, port }) {
       "drawer_updated",
       "note_parked",
       "daily_updated",
+      "projects_updated",
       "ui_peek",
     ],
   };
@@ -781,14 +914,15 @@ export function createApiServer({
     req.on("aborted", cleanup);
 
     try {
-      const [initial, drawer, daily] = await Promise.all([
+      const [initial, drawer, daily, projects] = await Promise.all([
         store.listNotes(),
         store.listDrawer(),
         store.listDaily(),
+        store.listProjects(),
       ]);
       if (!res.writableEnded && !res.destroyed) {
         res.write(
-          `event: init\ndata: ${JSON.stringify({ ...initial, drawer, daily })}\n\n`,
+          `event: init\ndata: ${JSON.stringify({ ...initial, drawer, daily, projects })}\n\n`,
         );
       }
     } catch (error) {
@@ -933,6 +1067,57 @@ export function createApiServer({
         port: server.address()?.port ?? serverPort,
       });
       return;
+    }
+
+    if (pathname === "/api/projects") {
+      if (method === "GET") {
+        const raw = (url.searchParams.get("includeArchived") || "").toLowerCase();
+        const includeArchived = ["1", "true", "yes"].includes(raw);
+        sendJson(res, 200, await store.listProjects({ includeArchived }));
+        return;
+      }
+      if (method === "POST") {
+        const body = await readJsonBody(req);
+        const result = await store.addProject(body);
+        sendJson(res, result.status || (result.ok ? 201 : 400), result);
+        return;
+      }
+      return methodNotAllowed(res, "GET, POST");
+    }
+
+    if (pathname === "/api/projects/slice") {
+      if (method !== "POST") return methodNotAllowed(res, "POST");
+      const body = await readJsonBody(req);
+      const result = await store.sliceProject(body);
+      sendJson(res, result.status || (result.ok ? 201 : 400), result);
+      return;
+    }
+
+    const projectArchiveMatch = pathname.match(
+      /^\/api\/projects\/([^/]+)\/archive$/,
+    );
+    if (projectArchiveMatch) {
+      if (method !== "POST") return methodNotAllowed(res, "POST");
+      const result = await store.archiveProject(projectArchiveMatch[1]);
+      sendJson(res, result.status || (result.ok ? 200 : 400), result);
+      return;
+    }
+
+    const projectItemMatch = pathname.match(/^\/api\/projects\/([^/]+)$/);
+    if (projectItemMatch) {
+      const target = projectItemMatch[1];
+      if (method === "PATCH") {
+        const body = await readJsonBody(req);
+        const result = await store.updateProject(target, body);
+        sendJson(res, result.status || (result.ok ? 200 : 400), result);
+        return;
+      }
+      if (method === "DELETE") {
+        const result = await store.removeProject(target);
+        sendJson(res, result.status || (result.ok ? 200 : 400), result);
+        return;
+      }
+      return methodNotAllowed(res, "PATCH, DELETE");
     }
 
     if (pathname === "/api/notes") {
@@ -1137,6 +1322,15 @@ export function createApiServer({
       if (method !== "POST") return methodNotAllowed(res, "POST");
       const body = await readJsonBody(req);
       const result = await store.parkNote(parkMatch[1], body);
+      sendJson(res, result.status || (result.ok ? 200 : 400), result);
+      return;
+    }
+
+    const sliceMatch = pathname.match(/^\/api\/notes\/([^/]+)\/slice$/);
+    if (sliceMatch) {
+      if (method !== "POST") return methodNotAllowed(res, "POST");
+      const body = await readJsonBody(req);
+      const result = await store.sliceNote(sliceMatch[1], body);
       sendJson(res, result.status || (result.ok ? 200 : 400), result);
       return;
     }

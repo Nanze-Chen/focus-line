@@ -24,7 +24,9 @@ import {
   buildDailyListSummary,
   buildDrawerAddedMessage,
   buildFullReminder,
+  buildNoteSlicedMessage,
   buildParkedMessage,
+  buildProjectSlicedMessage,
 } from "./messages.mjs";
 
 export const MAX_SLOTS = 3;
@@ -38,6 +40,10 @@ const HISTORY_LIMIT = 100;
 const TITLE_MAX = 80;
 const DETAIL_MAX = 200;
 const REASON_MAX = 120;
+const PROJECT_TITLE_MAX = 60;
+const PROJECT_STEP_MAX = 80;
+const MAX_PROJECT_STEPS = 12;
+const PROJECT_COLOR_CYCLE = ["sage", "apricot", "cream"];
 const WINDOWS_RENAME_ERRORS = new Set([
   "EPERM",
   "EACCES",
@@ -54,6 +60,52 @@ const PROJECT_ROOT = path.resolve(
 
 function invalidInput(error) {
   return { ok: false, code: "INVALID_INPUT", status: 400, error };
+}
+
+function normalizeProjectId(value) {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+/**
+ * Normalize the flexible step list accepted by sliceNote / sliceProject.
+ * Elements may be plain strings or `{ title, detail }` objects. Empty
+ * entries are filtered out before the 1..12 step validation runs.
+ *
+ * @param {unknown} rawSteps
+ * @returns {Array<{ title: string, detail: string }> | null}
+ */
+function normalizeSliceSteps(rawSteps) {
+  if (!Array.isArray(rawSteps)) return null;
+
+  const steps = [];
+  for (const raw of rawSteps) {
+    let title = "";
+    let detail = "";
+
+    if (typeof raw === "string") {
+      title = raw.trim();
+    } else if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+      if (typeof raw.title !== "string") return null;
+      title = raw.title.trim();
+      if (raw.detail !== undefined && raw.detail !== null) {
+        if (typeof raw.detail !== "string") return null;
+        detail = raw.detail.trim();
+      }
+    } else {
+      return null;
+    }
+
+    if (title.length === 0) continue;
+    if (title.length > PROJECT_STEP_MAX) return null;
+    if (detail.length > DETAIL_MAX) return null;
+
+    steps.push({ title, detail });
+  }
+
+  if (steps.length === 0 || steps.length > MAX_PROJECT_STEPS) return null;
+  return steps;
 }
 
 function normalizeSlot(value) {
@@ -158,11 +210,13 @@ export class FocusStore extends EventEmitter {
     this.historyFile = path.join(this.dataDir, "history.json");
     this.drawerFile = path.join(this.dataDir, "drawer.json");
     this.dailyFile = path.join(this.dataDir, "daily.json");
+    this.projectsFile = path.join(this.dataDir, "projects.json");
 
     this.notes = [];
     this.history = [];
     this.drawer = [];
     this.daily = [];
+    this.projects = [];
 
     this._queue = Promise.resolve();
     this._loadPromise = null;
@@ -194,6 +248,588 @@ export class FocusStore extends EventEmitter {
       await this._ensureLoaded();
       const drawer = this._drawerState();
       return { ok: true, items: drawer.items, count: drawer.count };
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Project dividers (长期主线隔板)
+  // ---------------------------------------------------------------------------
+
+  async listProjects({ includeArchived = false } = {}) {
+    return this._withLock(async () => {
+      await this._ensureLoaded();
+      return this._projectListState(includeArchived === true);
+    });
+  }
+
+  async addProject(input = {}) {
+    return this._withLock(async () => {
+      await this._ensureLoaded();
+
+      const source =
+        input && typeof input === "object" && !Array.isArray(input) ? input : {};
+      const { title, color } = source;
+
+      if (typeof title !== "string") {
+        return invalidInput("title 必须是非空字符串");
+      }
+      const cleanTitle = title.trim();
+      if (cleanTitle.length === 0) {
+        return invalidInput("title 不能为空");
+      }
+      if (cleanTitle.length > PROJECT_TITLE_MAX) {
+        return invalidInput(`title 最多 ${PROJECT_TITLE_MAX} 个字符`);
+      }
+
+      const existing =
+        this._findActiveProjectByTitle(cleanTitle) || null;
+      if (existing) {
+        return {
+          ok: true,
+          status: 200,
+          code: "PROJECT_EXISTS",
+          project: this._enrichProject(existing),
+          projects: this._projectListState(false),
+        };
+      }
+
+      const activeCount = this.projects.filter(
+        (project) => project.status === "active",
+      ).length;
+      const chosenColor = VALID_COLORS.includes(color)
+        ? color
+        : PROJECT_COLOR_CYCLE[activeCount % PROJECT_COLOR_CYCLE.length];
+
+      const project = {
+        id: this._newProjectId(),
+        title: cleanTitle,
+        color: chosenColor,
+        status: "active",
+        createdAt: new Date().toISOString(),
+        archivedAt: null,
+      };
+
+      this.projects.push(project);
+
+      try {
+        await this._persistProjects();
+      } catch (error) {
+        this.projects = this.projects.filter(
+          (candidate) => candidate.id !== project.id,
+        );
+        throw error;
+      }
+
+      this.emit("projects_updated", this._projectListState(false));
+
+      return {
+        ok: true,
+        status: 201,
+        code: "PROJECT_ADDED",
+        project: this._enrichProject(project),
+        projects: this._projectListState(false),
+      };
+    });
+  }
+
+  async updateProject(id, input = {}) {
+    return this._withLock(async () => {
+      await this._ensureLoaded();
+
+      if (!input || typeof input !== "object" || Array.isArray(input)) {
+        return invalidInput("更新内容必须是一个对象");
+      }
+
+      const index = this._findProjectIndex(id);
+      if (index === -1) {
+        return this._projectNotFound(id);
+      }
+
+      const current = this.projects[index];
+      const next = { ...current };
+      const { title, color, status } = input;
+
+      if (title !== undefined) {
+        if (typeof title !== "string") {
+          return invalidInput("title 必须是字符串");
+        }
+        const cleanTitle = title.trim();
+        if (cleanTitle.length === 0) {
+          return invalidInput("title 不能为空");
+        }
+        if (cleanTitle.length > PROJECT_TITLE_MAX) {
+          return invalidInput(`title 最多 ${PROJECT_TITLE_MAX} 个字符`);
+        }
+        next.title = cleanTitle;
+      }
+
+      if (color !== undefined) {
+        if (!VALID_COLORS.includes(color)) {
+          return invalidInput(`color 必须是以下之一：${VALID_COLORS.join(", ")}`);
+        }
+        next.color = color;
+      }
+
+      if (status !== undefined) {
+        if (!["active", "archived"].includes(status)) {
+          return invalidInput("status 必须是 active 或 archived");
+        }
+        next.status = status;
+        next.archivedAt =
+          status === "archived" ? new Date().toISOString() : null;
+      }
+
+      const colorChanged = color !== undefined && color !== current.color;
+      const previousNotes = this.notes.map(cloneNote);
+      const previousDrawer = this.drawer.map(cloneNote);
+      const touchedNotes = colorChanged
+        ? this.notes.filter((note) => note.projectId === current.id)
+        : [];
+      const touchedDrawer = colorChanged
+        ? this.drawer.filter((item) => item.projectId === current.id)
+        : [];
+
+      for (const note of touchedNotes) note.color = next.color;
+      for (const item of touchedDrawer) item.color = next.color;
+      this.projects[index] = next;
+
+      try {
+        await this._persistProjects();
+        if (touchedNotes.length > 0) await this._persistNotes();
+        if (touchedDrawer.length > 0) await this._persistDrawer();
+      } catch (error) {
+        this.projects[index] = current;
+        this.notes = previousNotes;
+        this.drawer = previousDrawer;
+        throw error;
+      }
+
+      this.emit("projects_updated", this._projectListState(false));
+      for (const note of touchedNotes) {
+        this.emit("note_updated", {
+          note: this._enrichNote(note),
+          state: this._state(),
+        });
+      }
+      if (touchedDrawer.length > 0) {
+        this.emit("drawer_updated", this._drawerState());
+      }
+
+      return {
+        ok: true,
+        status: 200,
+        code: "PROJECT_UPDATED",
+        project: this._enrichProject(next),
+        projects: this._projectListState(false),
+      };
+    });
+  }
+
+  async archiveProject(id) {
+    return this._withLock(async () => {
+      await this._ensureLoaded();
+
+      const index = this._findProjectIndex(id);
+      if (index === -1) {
+        return this._projectNotFound(id);
+      }
+
+      const current = this.projects[index];
+      const next = {
+        ...current,
+        status: "archived",
+        archivedAt: new Date().toISOString(),
+      };
+      this.projects[index] = next;
+
+      try {
+        await this._persistProjects();
+      } catch (error) {
+        this.projects[index] = current;
+        throw error;
+      }
+
+      this.emit("projects_updated", this._projectListState(false));
+
+      return {
+        ok: true,
+        status: 200,
+        code: "PROJECT_ARCHIVED",
+        project: this._enrichProject(next),
+        projects: this._projectListState(false),
+      };
+    });
+  }
+
+  async removeProject(id) {
+    return this._withLock(async () => {
+      await this._ensureLoaded();
+
+      const index = this._findProjectIndex(id);
+      if (index === -1) {
+        return this._projectNotFound(id);
+      }
+
+      const [removed] = this.projects.splice(index, 1);
+      const previousNotes = this.notes.map(cloneNote);
+      const previousDrawer = this.drawer.map(cloneNote);
+      const touchedNotes = this.notes.filter(
+        (note) => note.projectId === removed.id,
+      );
+      const touchedDrawer = this.drawer.filter(
+        (item) => item.projectId === removed.id,
+      );
+
+      for (const note of touchedNotes) note.projectId = null;
+      for (const item of touchedDrawer) item.projectId = null;
+
+      try {
+        await this._persistProjects();
+        if (touchedNotes.length > 0) await this._persistNotes();
+        if (touchedDrawer.length > 0) await this._persistDrawer();
+      } catch (error) {
+        this.projects.splice(index, 0, removed);
+        this.notes = previousNotes;
+        this.drawer = previousDrawer;
+        throw error;
+      }
+
+      this.emit("projects_updated", this._projectListState(false));
+      if (touchedDrawer.length > 0) {
+        this.emit("drawer_updated", this._drawerState());
+      }
+      for (const note of touchedNotes) {
+        this.emit("note_updated", {
+          note: this._enrichNote(note),
+          state: this._state(),
+        });
+      }
+
+      return {
+        ok: true,
+        status: 200,
+        code: "PROJECT_REMOVED",
+        project: { ...removed },
+        projects: this._projectListState(false),
+      };
+    });
+  }
+
+  async sliceNote(idOrSlot, input = {}) {
+    return this._withLock(async () => {
+      await this._ensureLoaded();
+
+      const source =
+        input && typeof input === "object" && !Array.isArray(input) ? input : {};
+
+      const index = this._findIndex(idOrSlot);
+      if (index === -1) {
+        return this._notFound(idOrSlot);
+      }
+
+      const targetNote = this.notes[index];
+      const steps = normalizeSliceSteps(source.steps);
+      if (!steps) {
+        return invalidInput(
+          `steps 必须是 1..${MAX_PROJECT_STEPS} 个非空步骤，每个步骤最多 ${PROJECT_STEP_MAX} 个字符`,
+        );
+      }
+
+      const originalTitle = targetNote.title;
+      const requestedTitle =
+        typeof source.projectTitle === "string" &&
+        source.projectTitle.trim().length > 0
+          ? source.projectTitle.trim().slice(0, PROJECT_TITLE_MAX)
+          : null;
+      const requestedColor = VALID_COLORS.includes(source.color)
+        ? source.color
+        : null;
+
+      const previousProjects = this.projects.map((project) => ({ ...project }));
+      const previousNotes = this.notes.map(cloneNote);
+      const previousDrawer = this.drawer.map(cloneNote);
+
+      let project = null;
+      const existingProject = targetNote.projectId
+        ? this.projects.find(
+            (candidate) => candidate.id === targetNote.projectId,
+          ) || null
+        : null;
+      const keepsExistingProject =
+        existingProject !== null &&
+        (requestedTitle === null ||
+          requestedTitle.toLowerCase() === existingProject.title.toLowerCase());
+
+      if (keepsExistingProject) {
+        project = existingProject;
+        if (requestedColor && project.color !== requestedColor) {
+          project.color = requestedColor;
+        }
+      } else {
+        const resolvedProjectTitle =
+          requestedTitle || originalTitle.slice(0, PROJECT_TITLE_MAX);
+        project = this._findActiveProjectByTitle(resolvedProjectTitle);
+
+        if (!project) {
+          const activeCount = this.projects.filter(
+            (candidate) => candidate.status === "active",
+          ).length;
+          const chosenColor =
+            requestedColor ||
+            (VALID_COLORS.includes(targetNote.color)
+              ? targetNote.color
+              : PROJECT_COLOR_CYCLE[activeCount % PROJECT_COLOR_CYCLE.length]);
+          project = {
+            id: this._newProjectId(),
+            title: resolvedProjectTitle,
+            color: chosenColor,
+            status: "active",
+            createdAt: new Date().toISOString(),
+            archivedAt: null,
+          };
+          this.projects.push(project);
+        } else if (requestedColor && project.color !== requestedColor) {
+          project.color = requestedColor;
+        }
+      }
+
+      const nowIso = new Date().toISOString();
+      const firstStep = steps[0];
+      const activeNote = {
+        ...targetNote,
+        title: firstStep.title,
+        detail: firstStep.detail,
+        color: project.color,
+        projectId: project.id,
+        dailyId: null,
+        createdAt: nowIso,
+      };
+      this.notes[index] = activeNote;
+
+      const queuedItems = [];
+      for (const step of steps.slice(1)) {
+        const item = {
+          id: this._newDrawerId(),
+          title: step.title,
+          detail: step.detail,
+          color: project.color,
+          projectId: project.id,
+          source: targetNote.source || "manual",
+          parkedAt: nowIso,
+          reason: "",
+        };
+        this.drawer.push(item);
+        queuedItems.push(item);
+      }
+
+      try {
+        await this._persistProjects();
+        await this._persistNotes();
+        if (queuedItems.length > 0) await this._persistDrawer();
+      } catch (error) {
+        this.projects = previousProjects;
+        this.notes = previousNotes;
+        this.drawer = previousDrawer;
+        throw error;
+      }
+
+      const enrichedProject = this._enrichProject(project);
+      const enrichedActiveNote = this._enrichNote(activeNote);
+
+      this.emit("note_updated", {
+        note: enrichedActiveNote,
+        state: this._state(),
+      });
+      if (queuedItems.length > 0) {
+        this.emit("drawer_updated", this._drawerState());
+      }
+      this.emit("projects_updated", this._projectListState(false));
+
+      const { agentMessage, spokenText } = buildNoteSlicedMessage({
+        originalTitle,
+        project: enrichedProject,
+        activeNote: enrichedActiveNote,
+        queuedCount: queuedItems.length,
+      });
+
+      return {
+        ok: true,
+        status: 200,
+        code: "NOTE_SLICED",
+        project: enrichedProject,
+        activeNote: enrichedActiveNote,
+        queuedItems: queuedItems.map((item) => this._enrichDrawerItem(item)),
+        drawerCount: this.drawer.length,
+        agentMessage,
+        spokenText,
+      };
+    });
+  }
+
+  async sliceProject(input = {}) {
+    return this._withLock(async () => {
+      await this._ensureLoaded();
+
+      const source =
+        input && typeof input === "object" && !Array.isArray(input) ? input : {};
+
+      const steps = normalizeSliceSteps(source.steps);
+      if (!steps) {
+        return invalidInput(
+          `steps 必须是 1..${MAX_PROJECT_STEPS} 个非空步骤，每个步骤最多 ${PROJECT_STEP_MAX} 个字符`,
+        );
+      }
+
+      const projectId = normalizeProjectId(source.projectId);
+      const requestedTitle =
+        typeof source.projectTitle === "string" &&
+        source.projectTitle.trim().length > 0
+          ? source.projectTitle.trim().slice(0, PROJECT_TITLE_MAX)
+          : null;
+      const requestedColor = VALID_COLORS.includes(source.color)
+        ? source.color
+        : null;
+
+      const previousProjects = this.projects.map((project) => ({ ...project }));
+      const previousNotes = this.notes.map(cloneNote);
+      const previousDrawer = this.drawer.map(cloneNote);
+
+      let project = null;
+      if (projectId) {
+        project =
+          this.projects.find((candidate) => candidate.id === projectId) || null;
+        if (!project) {
+          return this._projectNotFound(projectId);
+        }
+        if (requestedColor && project.color !== requestedColor) {
+          project.color = requestedColor;
+        }
+      } else {
+        if (!requestedTitle) {
+          return invalidInput("projectTitle 或 projectId 至少需要一个");
+        }
+        project = this._findActiveProjectByTitle(requestedTitle);
+        if (!project) {
+          const activeCount = this.projects.filter(
+            (candidate) => candidate.status === "active",
+          ).length;
+          project = {
+            id: this._newProjectId(),
+            title: requestedTitle,
+            color:
+              requestedColor ||
+              PROJECT_COLOR_CYCLE[activeCount % PROJECT_COLOR_CYCLE.length],
+            status: "active",
+            createdAt: new Date().toISOString(),
+            archivedAt: null,
+          };
+          this.projects.push(project);
+        } else if (requestedColor && project.color !== requestedColor) {
+          project.color = requestedColor;
+        }
+      }
+
+      const hangFirst = source.hangFirst !== false;
+      const sourceName =
+        typeof source.source === "string" && source.source.trim().length > 0
+          ? source.source.trim()
+          : "manual";
+      const nowIso = new Date().toISOString();
+
+      const makeDrawerItem = (step) => ({
+        id: this._newDrawerId(),
+        title: step.title,
+        detail: step.detail,
+        color: project.color,
+        projectId: project.id,
+        source: sourceName,
+        parkedAt: nowIso,
+        reason: "",
+      });
+
+      let hungNote = null;
+      const queuedItems = [];
+
+      if (hangFirst && this.notes.length < MAX_SLOTS) {
+        const usedSlots = new Set(this.notes.map((note) => note.slot));
+        const requestedSlot = normalizeSlot(source.slot);
+        const chosenSlot =
+          requestedSlot && !usedSlots.has(requestedSlot)
+            ? requestedSlot
+            : [1, 2, 3].find((candidate) => !usedSlots.has(candidate));
+
+        hungNote = {
+          id: this._newNoteId(),
+          slot: chosenSlot,
+          title: steps[0].title,
+          detail: steps[0].detail,
+          color: project.color,
+          source: sourceName,
+          dailyId: null,
+          projectId: project.id,
+          createdAt: nowIso,
+        };
+        this.notes.push(hungNote);
+        this._sortNotes();
+
+        for (const step of steps.slice(1)) {
+          const item = makeDrawerItem(step);
+          this.drawer.push(item);
+          queuedItems.push(item);
+        }
+      } else {
+        for (const step of steps) {
+          const item = makeDrawerItem(step);
+          this.drawer.push(item);
+          queuedItems.push(item);
+        }
+      }
+
+      const clotheslineFull = this.notes.length >= MAX_SLOTS;
+
+      try {
+        await this._persistProjects();
+        await this._persistDrawer();
+        if (hungNote) await this._persistNotes();
+      } catch (error) {
+        this.projects = previousProjects;
+        this.notes = previousNotes;
+        this.drawer = previousDrawer;
+        throw error;
+      }
+
+      const enrichedProject = this._enrichProject(project);
+      const enrichedHungNote = hungNote ? this._enrichNote(hungNote) : null;
+
+      this.emit("projects_updated", this._projectListState(false));
+      this.emit("drawer_updated", this._drawerState());
+      if (enrichedHungNote) {
+        this.emit("note_added", {
+          note: enrichedHungNote,
+          state: this._state(),
+        });
+      }
+
+      const { agentMessage, spokenText } = buildProjectSlicedMessage({
+        project: enrichedProject,
+        hungNote: enrichedHungNote,
+        queuedCount: queuedItems.length,
+        clotheslineFull,
+      });
+
+      return {
+        ok: true,
+        status: 201,
+        code: "PROJECT_SLICED",
+        project: enrichedProject,
+        hungNote: enrichedHungNote,
+        queuedItems: queuedItems.map((item) => this._enrichDrawerItem(item)),
+        clotheslineFull,
+        count: this.notes.length,
+        drawerCount: this.drawer.length,
+        agentMessage,
+        spokenText,
+      };
     });
   }
 
@@ -481,6 +1117,11 @@ export class FocusStore extends EventEmitter {
 
             if (this.drawer.length > 0) {
               const nextItem = this.drawer.shift();
+              const nextItemProject = nextItem.projectId
+                ? this.projects.find(
+                    (candidate) => candidate.id === nextItem.projectId,
+                  ) || null
+                : null;
               autoPulledNote = {
                 id: this._newNoteId(),
                 slot: freedSlot,
@@ -488,9 +1129,13 @@ export class FocusStore extends EventEmitter {
                 detail: nextItem.detail,
                 color: VALID_COLORS.includes(nextItem.color)
                   ? nextItem.color
-                  : DEFAULT_SLOT_COLORS[freedSlot],
+                  : nextItemProject &&
+                      VALID_COLORS.includes(nextItemProject.color)
+                    ? nextItemProject.color
+                    : DEFAULT_SLOT_COLORS[freedSlot],
                 source: nextItem.source,
                 dailyId: null,
+                projectId: nextItem.projectId || null,
                 createdAt: new Date().toISOString(),
               };
               this.notes.push(autoPulledNote);
@@ -696,7 +1341,7 @@ export class FocusStore extends EventEmitter {
     return this._withLock(async () => {
       await this._ensureLoaded();
 
-      const { title, detail = "", color, source = "manual", reason = "" } =
+      const { title, detail = "", color, source = "manual", reason = "", projectId } =
         input && typeof input === "object" && !Array.isArray(input) ? input : {};
 
       if (typeof title !== "string") {
@@ -730,13 +1375,25 @@ export class FocusStore extends EventEmitter {
         typeof source === "string" && source.trim().length > 0
           ? source.trim()
           : "manual";
-      const cleanColor = VALID_COLORS.includes(color) ? color : null;
+      const requestedProjectId = normalizeProjectId(projectId);
+      const project = requestedProjectId
+        ? this.projects.find(
+            (candidate) => candidate.id === requestedProjectId,
+          ) || null
+        : null;
+      const cleanProjectId = project ? project.id : null;
+      const cleanColor = VALID_COLORS.includes(color)
+        ? color
+        : project && VALID_COLORS.includes(project.color)
+          ? project.color
+          : null;
 
       const item = {
         id: this._newDrawerId(),
         title: cleanTitle,
         detail: cleanDetail,
         color: cleanColor,
+        projectId: cleanProjectId,
         source: cleanSource,
         parkedAt: new Date().toISOString(),
         reason: cleanReason,
@@ -752,8 +1409,12 @@ export class FocusStore extends EventEmitter {
       }
 
       const drawer = this._drawerState();
-      this.emit("drawer_updated", this._drawerState());
+      this.emit("drawer_updated", drawer);
+      if (cleanProjectId) {
+        this.emit("projects_updated", this._projectListState(false));
+      }
 
+      const enrichedItem = this._enrichDrawerItem(item);
       const { agentMessage, spokenText } = buildDrawerAddedMessage({
         item: cloneNote(item),
         drawerCount: drawer.count,
@@ -763,7 +1424,7 @@ export class FocusStore extends EventEmitter {
         ok: true,
         status: 201,
         code: "DRAWER_ADDED",
-        item: cloneNote(item),
+        item: enrichedItem,
         drawerCount: drawer.count,
         agentMessage,
         spokenText,
@@ -835,7 +1496,7 @@ export class FocusStore extends EventEmitter {
         ok: true,
         status: 200,
         code: "DRAWER_UPDATED",
-        item: cloneNote(next),
+        item: this._enrichDrawerItem(next),
       };
     });
   }
@@ -860,12 +1521,15 @@ export class FocusStore extends EventEmitter {
 
       const drawer = this._drawerState();
       this.emit("drawer_updated", this._drawerState());
+      if (item.projectId) {
+        this.emit("projects_updated", this._projectListState(false));
+      }
 
       return {
         ok: true,
         status: 200,
         code: "DRAWER_REMOVED",
-        item: cloneNote(item),
+        item: this._enrichDrawerItem(item),
         drawerCount: drawer.count,
       };
     });
@@ -899,7 +1563,7 @@ export class FocusStore extends EventEmitter {
     return this._withLock(async () => {
       await this._ensureLoaded();
 
-      const { title, detail = "", source = "manual", color, slot, dailyId } =
+      const { title, detail = "", source = "manual", color, slot, dailyId, projectId } =
         input && typeof input === "object" && !Array.isArray(input) ? input : {};
 
       if (typeof title !== "string") {
@@ -968,9 +1632,18 @@ export class FocusStore extends EventEmitter {
           ? requestedSlot
           : [1, 2, 3].find((candidate) => !usedSlots.has(candidate));
 
+      const requestedProjectId = normalizeProjectId(projectId);
+      const project = requestedProjectId
+        ? this.projects.find(
+            (candidate) => candidate.id === requestedProjectId,
+          ) || null
+        : null;
+
       const chosenColor = VALID_COLORS.includes(color)
         ? color
-        : DEFAULT_SLOT_COLORS[chosenSlot];
+        : project && VALID_COLORS.includes(project.color)
+          ? project.color
+          : DEFAULT_SLOT_COLORS[chosenSlot];
 
       let id;
       do {
@@ -988,6 +1661,7 @@ export class FocusStore extends EventEmitter {
           typeof dailyId === "string" && dailyId.trim().length > 0
             ? dailyId.trim()
             : null,
+        projectId: project ? project.id : null,
         createdAt: new Date().toISOString(),
       };
 
@@ -1002,20 +1676,24 @@ export class FocusStore extends EventEmitter {
       }
 
       const state = this._state();
+      if (note.projectId) {
+        this.emit("projects_updated", this._projectListState(false));
+      }
+      const enrichedNote = this._enrichNote(note);
       const { agentMessage, spokenText } = buildAddedMessage({
-        note,
+        note: enrichedNote,
         count: state.count,
         maxSlots: MAX_SLOTS,
         remainingSlots: state.remainingSlots,
       });
 
-      this.emit("note_added", { note: cloneNote(note), state: this._state() });
+      this.emit("note_added", { note: enrichedNote, state: this._state() });
 
       return {
         ok: true,
         status: 201,
         code: "NOTE_ADDED",
-        note: cloneNote(note),
+        note: enrichedNote,
         count: state.count,
         maxSlots: MAX_SLOTS,
         remainingSlots: state.remainingSlots,
@@ -1031,7 +1709,7 @@ export class FocusStore extends EventEmitter {
     return this._withLock(async () => {
       await this._ensureLoaded();
       const index = this._findIndex(idOrSlot);
-      return index === -1 ? null : cloneNote(this.notes[index]);
+      return index === -1 ? null : this._enrichNote(this.notes[index]);
     });
   }
 
@@ -1074,7 +1752,20 @@ export class FocusStore extends EventEmitter {
 
       let autoPulledNote = null;
       if (autoPull !== false && this.drawer.length > 0) {
-        const nextItem = this.drawer.shift();
+        let nextIndex = 0;
+        if (note.projectId) {
+          const sameProjectIndex = this.drawer.findIndex(
+            (candidate) => candidate.projectId === note.projectId,
+          );
+          if (sameProjectIndex !== -1) nextIndex = sameProjectIndex;
+        }
+
+        const [nextItem] = this.drawer.splice(nextIndex, 1);
+        const nextItemProject = nextItem.projectId
+          ? this.projects.find(
+              (candidate) => candidate.id === nextItem.projectId,
+            ) || null
+          : null;
         autoPulledNote = {
           id: this._newNoteId(),
           slot: note.slot,
@@ -1082,13 +1773,38 @@ export class FocusStore extends EventEmitter {
           detail: nextItem.detail,
           color: VALID_COLORS.includes(nextItem.color)
             ? nextItem.color
-            : DEFAULT_SLOT_COLORS[note.slot],
+            : nextItemProject && VALID_COLORS.includes(nextItemProject.color)
+              ? nextItemProject.color
+              : DEFAULT_SLOT_COLORS[note.slot],
           source: nextItem.source,
           dailyId: null,
+          projectId: nextItem.projectId || null,
           createdAt: new Date().toISOString(),
         };
         this.notes.push(autoPulledNote);
         this._sortNotes();
+      }
+
+      let exhaustedProject = null;
+      const completedProject = note.projectId
+        ? this.projects.find(
+            (candidate) => candidate.id === note.projectId,
+          ) || null
+        : null;
+      if (completedProject && completedProject.status === "active") {
+        const projectDrawerCount = this.drawer.filter(
+          (item) => item.projectId === completedProject.id,
+        ).length;
+        const projectActiveNoteCount = this.notes.filter(
+          (candidate) => candidate.projectId === completedProject.id,
+        ).length;
+        if (projectDrawerCount === 0 && projectActiveNoteCount === 0) {
+          exhaustedProject = {
+            id: completedProject.id,
+            title: completedProject.title,
+            color: completedProject.color,
+          };
+        }
       }
 
       try {
@@ -1111,27 +1827,33 @@ export class FocusStore extends EventEmitter {
       if (linkedDaily) {
         this.emit("daily_updated", this._dailySnapshot(getLogicalDateKey(now)));
       }
+      if (note.projectId || (autoPulledNote && autoPulledNote.projectId)) {
+        this.emit("projects_updated", this._projectListState(false));
+      }
 
       const state = this._state();
       const drawerCount = this.drawer.length;
 
       if (autoPulledNote) {
+        const enrichedAutoPulledNote = this._enrichNote(autoPulledNote);
         const { agentMessage, spokenText } = buildCompletedWithAutoPullMessage({
-          completedNote: note,
-          autoPulledNote,
+          completedNote: this._enrichNote(note),
+          autoPulledNote: enrichedAutoPulledNote,
           drawerCount,
           count: state.count,
           maxSlots: MAX_SLOTS,
           remainingSlots: state.remainingSlots,
+          exhaustedProject,
         });
 
         this.emit("note_completed", {
-          note: { ...note, completedAt },
-          autoPulledNote: cloneNote(autoPulledNote),
+          note: { ...this._enrichNote(note), completedAt },
+          autoPulledNote: enrichedAutoPulledNote,
+          exhaustedProject,
           state: this._state(),
         });
         this.emit("note_added", {
-          note: cloneNote(autoPulledNote),
+          note: enrichedAutoPulledNote,
           state: this._state(),
           autoPulled: true,
         });
@@ -1141,8 +1863,9 @@ export class FocusStore extends EventEmitter {
           ok: true,
           status: 200,
           code: "NOTE_COMPLETED",
-          note: cloneNote(note),
-          autoPulledNote: cloneNote(autoPulledNote),
+          note: this._enrichNote(note),
+          autoPulledNote: enrichedAutoPulledNote,
+          exhaustedProject,
           drawerCount,
           count: state.count,
           maxSlots: MAX_SLOTS,
@@ -1155,14 +1878,16 @@ export class FocusStore extends EventEmitter {
       }
 
       const { agentMessage, spokenText } = buildCompletedMessage({
-        note,
+        note: this._enrichNote(note),
         count: state.count,
         maxSlots: MAX_SLOTS,
         remainingSlots: state.remainingSlots,
+        exhaustedProject,
       });
 
       this.emit("note_completed", {
-        note: { ...note, completedAt },
+        note: { ...this._enrichNote(note), completedAt },
+        exhaustedProject,
         state: this._state(),
       });
 
@@ -1170,8 +1895,9 @@ export class FocusStore extends EventEmitter {
         ok: true,
         status: 200,
         code: "NOTE_COMPLETED",
-        note: cloneNote(note),
+        note: this._enrichNote(note),
         autoPulledNote: null,
+        exhaustedProject,
         drawerCount,
         count: state.count,
         maxSlots: MAX_SLOTS,
@@ -1209,6 +1935,7 @@ export class FocusStore extends EventEmitter {
         title: note.title,
         detail: note.detail,
         color: VALID_COLORS.includes(note.color) ? note.color : null,
+        projectId: note.projectId || null,
         source: note.source,
         parkedAt: new Date().toISOString(),
         reason: cleanReason,
@@ -1226,8 +1953,10 @@ export class FocusStore extends EventEmitter {
 
       const state = this._state();
       const drawer = this._drawerState();
+      const enrichedNote = this._enrichNote(note);
+      const enrichedDrawerItem = this._enrichDrawerItem(drawerItem);
       const { agentMessage, spokenText } = buildParkedMessage({
-        note,
+        note: enrichedNote,
         drawerCount: drawer.count,
         count: state.count,
         maxSlots: MAX_SLOTS,
@@ -1235,19 +1964,22 @@ export class FocusStore extends EventEmitter {
       });
 
       this.emit("note_parked", {
-        note: cloneNote(note),
-        drawerItem: cloneNote(drawerItem),
+        note: enrichedNote,
+        drawerItem: enrichedDrawerItem,
         state: this._state(),
         drawer: this._drawerState(),
       });
       this.emit("drawer_updated", this._drawerState());
+      if (note.projectId) {
+        this.emit("projects_updated", this._projectListState(false));
+      }
 
       return {
         ok: true,
         status: 200,
         code: "NOTE_PARKED",
-        note: cloneNote(note),
-        drawerItem: cloneNote(drawerItem),
+        note: enrichedNote,
+        drawerItem: enrichedDrawerItem,
         count: state.count,
         maxSlots: MAX_SLOTS,
         remainingSlots: state.remainingSlots,
@@ -1326,9 +2058,16 @@ export class FocusStore extends EventEmitter {
           ? requestedSlot
           : [1, 2, 3].find((candidate) => !usedSlots.has(candidate));
 
+      const itemProject = item.projectId
+        ? this.projects.find(
+            (candidate) => candidate.id === item.projectId,
+          ) || null
+        : null;
       const chosenColor = VALID_COLORS.includes(item.color)
         ? item.color
-        : DEFAULT_SLOT_COLORS[chosenSlot];
+        : itemProject && VALID_COLORS.includes(itemProject.color)
+          ? itemProject.color
+          : DEFAULT_SLOT_COLORS[chosenSlot];
 
       const note = {
         id: this._newNoteId(),
@@ -1338,6 +2077,7 @@ export class FocusStore extends EventEmitter {
         color: chosenColor,
         source: item.source,
         dailyId: null,
+        projectId: item.projectId || null,
         createdAt: new Date().toISOString(),
       };
 
@@ -1359,25 +2099,29 @@ export class FocusStore extends EventEmitter {
 
       const state = this._state();
       const drawer = this._drawerState();
+      const enrichedNote = this._enrichNote(note);
       const { agentMessage, spokenText } = buildAddedMessage({
-        note,
+        note: enrichedNote,
         count: state.count,
         maxSlots: MAX_SLOTS,
         remainingSlots: state.remainingSlots,
       });
 
       this.emit("note_added", {
-        note: cloneNote(note),
+        note: enrichedNote,
         state: this._state(),
         pulledFromDrawer: true,
       });
       this.emit("drawer_updated", this._drawerState());
+      if (note.projectId) {
+        this.emit("projects_updated", this._projectListState(false));
+      }
 
       return {
         ok: true,
         status: 200,
         code: "DRAWER_PULLED",
-        note: cloneNote(note),
+        note: enrichedNote,
         drawerCount: drawer.count,
         count: state.count,
         maxSlots: MAX_SLOTS,
@@ -1409,13 +2153,17 @@ export class FocusStore extends EventEmitter {
       }
 
       const state = this._state();
-      this.emit("note_removed", { note: cloneNote(note), state: this._state() });
+      const enrichedNote = this._enrichNote(note);
+      this.emit("note_removed", { note: enrichedNote, state: this._state() });
+      if (note.projectId) {
+        this.emit("projects_updated", this._projectListState(false));
+      }
 
       return {
         ok: true,
         status: 200,
         code: "NOTE_REMOVED",
-        note: cloneNote(note),
+        note: enrichedNote,
         count: state.count,
         maxSlots: MAX_SLOTS,
         remainingSlots: state.remainingSlots,
@@ -1485,13 +2233,14 @@ export class FocusStore extends EventEmitter {
         throw error;
       }
 
-      this.emit("note_updated", { note: cloneNote(next), state: this._state() });
+      const enrichedNext = this._enrichNote(next);
+      this.emit("note_updated", { note: enrichedNext, state: this._state() });
 
       return {
         ok: true,
         status: 200,
         code: "NOTE_UPDATED",
-        note: cloneNote(next),
+        note: enrichedNext,
       };
     });
   }
@@ -1593,6 +2342,114 @@ export class FocusStore extends EventEmitter {
     return id;
   }
 
+  _newProjectId() {
+    let id;
+    do {
+      id = `proj_${randomBytes(4).toString("hex")}`;
+    } while (this.projects.some((project) => project.id === id));
+    return id;
+  }
+
+  _findProjectIndex(id) {
+    if (id === undefined || id === null) return -1;
+    const text = String(id).trim();
+    if (text.length === 0) return -1;
+    return this.projects.findIndex((project) => project.id === text);
+  }
+
+  _findActiveProjectByTitle(title) {
+    const clean = String(title ?? "")
+      .trim()
+      .toLowerCase();
+    if (clean.length === 0) return null;
+    return (
+      this.projects.find(
+        (project) =>
+          project.status === "active" &&
+          project.title.toLowerCase() === clean,
+      ) || null
+    );
+  }
+
+  _projectNotFound(id) {
+    return {
+      ok: false,
+      status: 404,
+      code: "PROJECT_NOT_FOUND",
+      error: `找不到项目隔板：${String(id)}`,
+    };
+  }
+
+  _enrichProject(project) {
+    if (!project) return null;
+    const projectNotes = this.notes.filter(
+      (note) => note.projectId === project.id,
+    );
+    const drawerCount = this.drawer.filter(
+      (item) => item.projectId === project.id,
+    ).length;
+    const activeNoteCount = projectNotes.length;
+    const activeSlots = projectNotes
+      .map((note) => note.slot)
+      .sort((a, b) => Number(a) - Number(b));
+
+    return {
+      ...project,
+      drawerCount,
+      activeNoteCount,
+      activeSlots,
+      needsNextStep:
+        project.status === "active" &&
+        drawerCount === 0 &&
+        activeNoteCount === 0,
+    };
+  }
+
+  _projectListState(includeArchived = false) {
+    const all = this.projects;
+    const visible = includeArchived
+      ? all.map((project) => this._enrichProject(project))
+      : all
+          .filter((project) => project.status === "active")
+          .map((project) => this._enrichProject(project));
+
+    return {
+      ok: true,
+      projects: visible,
+      activeCount: all.filter((project) => project.status === "active").length,
+      needsNextStepCount: visible.filter((project) => project.needsNextStep)
+        .length,
+    };
+  }
+
+  _enrichNote(note) {
+    const enriched = cloneNote(note);
+    const project = note.projectId
+      ? this.projects.find(
+          (candidate) => candidate.id === note.projectId,
+        ) || null
+      : null;
+    if (project) {
+      enriched.projectTitle = project.title;
+      enriched.projectColor = project.color;
+    }
+    return enriched;
+  }
+
+  _enrichDrawerItem(item) {
+    const enriched = cloneNote(item);
+    const project = item.projectId
+      ? this.projects.find(
+          (candidate) => candidate.id === item.projectId,
+        ) || null
+      : null;
+    if (project) {
+      enriched.projectTitle = project.title;
+      enriched.projectColor = project.color;
+    }
+    return enriched;
+  }
+
   _dailySnapshot(dateKey) {
     const key = dateKey || getLogicalDateKey();
     const items = this.daily.map((item) => this._enrichDailyItem(item, key));
@@ -1672,7 +2529,7 @@ export class FocusStore extends EventEmitter {
     return {
       ...item,
       todayStatus,
-      hungNote: hung ? cloneNote(hung) : null,
+      hungNote: hung ? this._enrichNote(hung) : null,
       hungSlot: hung ? hung.slot : null,
       streak,
       recent7,
@@ -1681,7 +2538,7 @@ export class FocusStore extends EventEmitter {
 
   _drawerState() {
     return {
-      items: this.drawer.map(cloneNote),
+      items: this.drawer.map((item) => this._enrichDrawerItem(item)),
       count: this.drawer.length,
     };
   }
@@ -1712,7 +2569,7 @@ export class FocusStore extends EventEmitter {
 
   _snapshotNotes() {
     return this.notes
-      .map(cloneNote)
+      .map((note) => this._enrichNote(note))
       .sort((a, b) => Number(a.slot) - Number(b.slot));
   }
 
@@ -1756,12 +2613,27 @@ export class FocusStore extends EventEmitter {
   async _load() {
     await fs.mkdir(this.dataDir, { recursive: true });
 
-    const [rawNotes, rawHistory, rawDrawer, rawDaily] = await Promise.all([
-      this._readArray(this.notesFile, "notes"),
-      this._readArray(this.historyFile, "history"),
-      this._readArray(this.drawerFile, "drawer"),
-      this._readArray(this.dailyFile, "daily"),
-    ]);
+    const [rawNotes, rawHistory, rawDrawer, rawDaily, rawProjects] =
+      await Promise.all([
+        this._readArray(this.notesFile, "notes"),
+        this._readArray(this.historyFile, "history"),
+        this._readArray(this.drawerFile, "drawer"),
+        this._readArray(this.dailyFile, "daily"),
+        this._readArray(this.projectsFile, "projects"),
+      ]);
+
+    const seenProjectIds = new Set();
+    const projects = [];
+    for (const raw of rawProjects) {
+      const project = this._normalizeProject(raw);
+      if (!project) continue;
+      if (seenProjectIds.has(project.id)) {
+        project.id = `proj_${randomBytes(4).toString("hex")}`;
+      }
+      seenProjectIds.add(project.id);
+      projects.push(project);
+    }
+    this.projects = projects;
 
     const seenSlots = new Set();
     const notes = [];
@@ -1849,10 +2721,39 @@ export class FocusStore extends EventEmitter {
           : "manual",
       dailyId:
         typeof raw.dailyId === "string" && raw.dailyId ? raw.dailyId : null,
+      projectId: normalizeProjectId(raw.projectId),
       createdAt:
         typeof raw.createdAt === "string"
           ? raw.createdAt
           : new Date().toISOString(),
+    };
+  }
+
+  _normalizeProject(raw) {
+    if (!raw || typeof raw !== "object") return null;
+    if (typeof raw.title !== "string" || raw.title.trim().length === 0) {
+      return null;
+    }
+
+    const status = raw.status === "archived" ? "archived" : "active";
+    return {
+      id:
+        typeof raw.id === "string" && raw.id.length > 0
+          ? raw.id
+          : `proj_${randomBytes(4).toString("hex")}`,
+      title: raw.title.trim().slice(0, PROJECT_TITLE_MAX),
+      color: VALID_COLORS.includes(raw.color) ? raw.color : "sage",
+      status,
+      createdAt:
+        typeof raw.createdAt === "string"
+          ? raw.createdAt
+          : new Date().toISOString(),
+      archivedAt:
+        status === "archived"
+          ? typeof raw.archivedAt === "string"
+            ? raw.archivedAt
+            : new Date().toISOString()
+          : null,
     };
   }
 
@@ -1900,6 +2801,7 @@ export class FocusStore extends EventEmitter {
       detail:
         typeof raw.detail === "string" ? raw.detail.trim().slice(0, DETAIL_MAX) : "",
       color: VALID_COLORS.includes(raw.color) ? raw.color : null,
+      projectId: normalizeProjectId(raw.projectId),
       source:
         typeof raw.source === "string" && raw.source.length > 0
           ? raw.source
@@ -1916,16 +2818,26 @@ export class FocusStore extends EventEmitter {
   }
 
   async _persistNotes() {
+    const rawNotes = this.notes
+      .map(cloneNote)
+      .sort((a, b) => Number(a.slot) - Number(b.slot));
     await this._atomicWrite(
       this.notesFile,
-      `${JSON.stringify(this._snapshotNotes(), null, 2)}\n`,
+      `${JSON.stringify(rawNotes, null, 2)}\n`,
     );
   }
 
   async _persistDrawer() {
     await this._atomicWrite(
       this.drawerFile,
-      `${JSON.stringify(this._drawerState().items, null, 2)}\n`,
+      `${JSON.stringify(this.drawer.map(cloneNote), null, 2)}\n`,
+    );
+  }
+
+  async _persistProjects() {
+    await this._atomicWrite(
+      this.projectsFile,
+      `${JSON.stringify(this.projects, null, 2)}\n`,
     );
   }
 

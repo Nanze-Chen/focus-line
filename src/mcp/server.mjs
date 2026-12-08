@@ -69,7 +69,7 @@ const TOOLS = [
   {
     name: "focus_add_note",
     description:
-      "挂一张新的专注便签。晾衣绳最多 3 张；满 3 张时会被拒绝并返回 CLOTHESLINE_FULL 提醒，智能体必须转告用户先完成眼前的事，不要再增加任务。Hang one new focus note (max 3). A fourth note is rejected with a full reminder payload.",
+      "只把真正细粒度、15-45 分钟就能推进的可执行微步骤挂到晾衣绳上；晾衣绳最多 3 张，满 3 张时会被拒绝并返回 CLOTHESLINE_FULL 提醒。若用户说的是宽泛/vague 的项目或长期目标（例如「做小红书运营」「准备一次旅行」），不要直接挂整件事，请先调用 focus_project_slice 把它拆成 1..12 个微步骤，再让第一步上绳。Hang only a fine-grained actionable micro-step (15-45 min). For broad or vague projects, call focus_project_slice first instead of hanging the whole project. Max 3 notes; a fourth note is rejected with a full reminder payload.",
     inputSchema: {
       type: "object",
       properties: {
@@ -78,7 +78,7 @@ const TOOLS = [
           minLength: 1,
           maxLength: 80,
           description:
-            "便签标题，必填，最多 80 字。Required note title, up to 80 characters.",
+            "便签标题，必填，最多 80 字；应当是 15-45 分钟可推进的微步骤。Required micro-step title, up to 80 characters.",
         },
         detail: {
           type: "string",
@@ -96,13 +96,19 @@ const TOOLS = [
         color: {
           type: "string",
           enum: ["cream", "sage", "apricot"],
-          description: "便签颜色。Note color.",
+          description: "便签颜色；省略时若指定 projectId 会自动继承主线纸色。Note color; inherits the project paper color when projectId is set.",
         },
         slot: {
           type: "integer",
           enum: [1, 2, 3],
           description:
             "希望使用的空位；已占用或省略时自动选择最小空位。Preferred free slot.",
+        },
+        projectId: {
+          type: "string",
+          minLength: 1,
+          description:
+            "可选：归入某条长期主线隔板的 id（proj_xxxxxxxx），颜色会自动继承该主线。Optional project divider id to attach provenance.",
         },
       },
       required: ["title"],
@@ -198,6 +204,12 @@ const TOOLS = [
           type: "string",
           maxLength: 120,
           description: "为什么先暂存，最多 120 字。Optional reason, up to 120 characters.",
+        },
+        projectId: {
+          type: "string",
+          minLength: 1,
+          description:
+            "可选：归入某条长期主线隔板的 id（proj_xxxxxxxx），颜色会自动继承该主线。Optional project divider id.",
         },
       },
       required: ["title"],
@@ -369,6 +381,107 @@ const TOOLS = [
       additionalProperties: false,
     },
   },
+  {
+    name: "focus_project_list",
+    description:
+      "列出 Holding Tank（项目纸匣）里的长期主线隔板：每条的标题、纸色、绳上便签数、纸匣里排队的微步骤数、activeSlots，以及 needsNextStep（空匣续弦：这条活跃主线现在绳上 0 张、纸匣 0 件，需要补下一个微步骤）。List project dividers with paper colors, queued micro-step counts, active slots and needsNextStep.",
+    inputSchema: {
+      type: "object",
+      properties: {},
+      required: [],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "focus_project_slice",
+    description:
+      "Agent 陪拆：创建或复用一条长期主线隔板（projectTitle 必填），并把 1..12 个 15-45 分钟的细粒度微步骤（steps）放进项目纸匣。hangFirst 默认 true：有空位时第一步直接挂上晾衣绳，其余入匣；绳满时不报错，全部安全入匣。Create/reuse a long-term project divider and deposit 1..12 fine-grained micro-steps; never fails when the clothesline is full.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        projectTitle: {
+          type: "string",
+          minLength: 1,
+          maxLength: 60,
+          description:
+            "主线隔板标题（会按不区分大小写复用同名 active 项目），必填，最多 60 字。Required project divider title.",
+        },
+        steps: {
+          type: "array",
+          minItems: 1,
+          maxItems: 12,
+          items: { type: "string", minLength: 1, maxLength: 80 },
+          description:
+            "1..12 个微步骤，每个都是一条 15-45 分钟可推进的动作，最多 80 字。1..12 micro-steps, each up to 80 characters.",
+        },
+        color: {
+          type: "string",
+          enum: ["cream", "sage", "apricot"],
+          description: "可选：纸匣颜色；省略时自动轮换或沿用已有项目颜色。Optional paper color.",
+        },
+        hangFirst: {
+          type: "boolean",
+          default: true,
+          description:
+            "默认 true：有空位时把第一步挂上晾衣绳；false 时所有步骤都进纸匣。Whether to hang the first step when a slot is free.",
+        },
+      },
+      required: ["projectTitle", "steps"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "focus_note_slice",
+    description:
+      "裁纸拆细：把晾衣绳上当前那张过粗的便签（target 传 id 或 slot 1/2/3）拆成一条长期主线隔板 + 1..12 个微步骤。第一步会原地替换这张便签，其余按顺序进入该项目纸匣。Tear & slice a coarse active note into a project divider plus micro-steps.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        target: {
+          anyOf: [{ type: "string", minLength: 1 }, { type: "integer", enum: [1, 2, 3] }],
+          description: "便签 id（如 note_ab12cd34）或空位号 1/2/3。Note id or slot number.",
+        },
+        steps: {
+          type: "array",
+          minItems: 1,
+          maxItems: 12,
+          items: { type: "string", minLength: 1, maxLength: 80 },
+          description:
+            "1..12 个微步骤，每个都是一条 15-45 分钟可推进的动作，最多 80 字。1..12 micro-steps, each up to 80 characters.",
+        },
+        projectTitle: {
+          type: "string",
+          maxLength: 60,
+          description:
+            "可选：项目隔板标题；省略时沿用原便签标题。Optional project divider title; defaults to the original note title.",
+        },
+        color: {
+          type: "string",
+          enum: ["cream", "sage", "apricot"],
+          description: "可选：主线纸色。Optional paper color.",
+        },
+      },
+      required: ["target", "steps"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "focus_project_archive",
+    description:
+      "归档一条完成或暂停的长期主线隔板（id 必填）。归档后不再出现在活跃项目与空匣续弦提醒里，但保留项目来源。Archive a completed or paused project divider by id.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        id: {
+          type: "string",
+          minLength: 1,
+          description: "项目隔板 id（如 proj_ab12cd34）。Project divider id.",
+        },
+      },
+      required: ["id"],
+      additionalProperties: false,
+    },
+  },
 ];
 
 function buildToolText(result) {
@@ -425,6 +538,7 @@ async function executeTool(name, args) {
         source: args.source === undefined ? "antigravity" : args.source,
         color: args.color,
         slot: args.slot,
+        projectId: args.projectId,
       };
       return withFallback(
         () =>
@@ -493,6 +607,7 @@ async function executeTool(name, args) {
         source: args.source === undefined ? "antigravity" : args.source,
         color: args.color,
         reason: args.reason,
+        projectId: args.projectId,
       };
       return withFallback(
         () => requestApi("/api/drawer", { method: "POST", body: payload }),
@@ -608,6 +723,104 @@ async function executeTool(name, args) {
             method: "DELETE",
           }),
         () => getStore().removeDaily(args.id),
+      );
+    }
+
+    case "focus_project_list":
+      return withFallback(
+        () => requestApi("/api/projects"),
+        () => getStore().listProjects(),
+      );
+
+    case "focus_project_slice": {
+      if (
+        args.projectTitle === undefined ||
+        args.projectTitle === null ||
+        args.projectTitle === ""
+      ) {
+        return {
+          ok: false,
+          status: 400,
+          code: "INVALID_INPUT",
+          error: "projectTitle 必填：长期主线隔板标题",
+        };
+      }
+      if (!Array.isArray(args.steps) || args.steps.length === 0) {
+        return {
+          ok: false,
+          status: 400,
+          code: "INVALID_INPUT",
+          error: "steps 必填：1..12 个微步骤字符串",
+        };
+      }
+      const payload = {
+        projectTitle: args.projectTitle,
+        steps: args.steps,
+        color: args.color,
+        hangFirst: args.hangFirst === undefined ? true : args.hangFirst,
+      };
+      return withFallback(
+        () =>
+          requestApi("/api/projects/slice", {
+            method: "POST",
+            body: payload,
+          }),
+        () => getStore().sliceProject(payload),
+      );
+    }
+
+    case "focus_note_slice": {
+      if (
+        args.target === undefined ||
+        args.target === null ||
+        args.target === ""
+      ) {
+        return {
+          ok: false,
+          status: 400,
+          code: "INVALID_INPUT",
+          error: "target 必填：便签 id 或 slot 1/2/3",
+        };
+      }
+      if (!Array.isArray(args.steps) || args.steps.length === 0) {
+        return {
+          ok: false,
+          status: 400,
+          code: "INVALID_INPUT",
+          error: "steps 必填：1..12 个微步骤字符串",
+        };
+      }
+      const payload = {
+        steps: args.steps,
+        projectTitle: args.projectTitle,
+        color: args.color,
+      };
+      return withFallback(
+        () =>
+          requestApi(
+            `/api/notes/${encodeURIComponent(String(args.target))}/slice`,
+            { method: "POST", body: payload },
+          ),
+        () => getStore().sliceNote(args.target, payload),
+      );
+    }
+
+    case "focus_project_archive": {
+      if (args.id === undefined || args.id === null || args.id === "") {
+        return {
+          ok: false,
+          status: 400,
+          code: "INVALID_INPUT",
+          error: "id 必填：项目隔板 id",
+        };
+      }
+      return withFallback(
+        () =>
+          requestApi(
+            `/api/projects/${encodeURIComponent(String(args.id))}/archive`,
+            { method: "POST" },
+          ),
+        () => getStore().archiveProject(args.id),
       );
     }
 

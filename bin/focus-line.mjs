@@ -45,6 +45,14 @@ const USAGE = `Focus-Line 晾衣绳专注便签 CLI
   daily undo <id>           撤销今天的状态
   daily hang <id>           把日课临时挂到晾衣绳空位
   daily remove <id>         删除日课模板
+  project [list]            查看长期主线隔板（项目纸匣）
+  project add <title>       新建一条长期主线隔板
+  project slice <title> <step1> [step2...]
+                            创建/复用主线隔板并批量拆入微步骤
+  project archive <id>      归档一条主线隔板
+  project remove <id>       删除一条主线隔板
+  slice <idOrSlot> <step1> [step2...]
+                            裁纸拆细：把粗便签拆成主线 + 微步骤
   peek                      触发桌面晾衣绳预览
   history                   查看最近的完成历史
   help                      显示本帮助
@@ -54,6 +62,7 @@ add 选项:
   --source <name>           来源（默认 manual）
   --color <color>           cream | sage | apricot
   --slot <1|2|3>            指定空位；已占用时自动选择最小空位
+  --project <projectId>     归入某条长期主线隔板（颜色会自动继承）
 
 park 选项:
   --reason <text>           暂存原因（最多 120 字）
@@ -62,6 +71,7 @@ drawer add 选项:
   --detail <text>           说明（最多 200 字）
   --source <name>           来源（默认 manual）
   --color <color>           cream | sage | apricot
+  --project <projectId>     归入某条长期主线隔板（颜色会自动继承）
 
 drawer pull 选项:
   --slot <1|2|3>            指定空位；已占用时自动选择最小空位
@@ -72,6 +82,14 @@ daily add 选项:
 
 daily hang 选项:
   --slot <1|2|3>            指定空位；已占用时自动选择最小空位
+
+project slice 选项:
+  --no-hang                 不把第一个微步骤挂上晾衣绳，全部进纸匣
+  --color <color>           cream | sage | apricot
+
+slice 选项:
+  --project <title>         归入/新建的主线隔板标题
+  --color <color>           cream | sage | apricot
 
 全局选项:
   --json                    输出结构化 JSON
@@ -178,6 +196,7 @@ function parseAddArgs(args) {
     source: undefined,
     color: undefined,
     slot: undefined,
+    project: undefined,
   };
   const positionals = [];
 
@@ -189,7 +208,7 @@ function parseAddArgs(args) {
         ? arg.slice(2, equalsIndex === -1 ? undefined : equalsIndex)
         : null;
 
-    if (key && ["detail", "source", "color", "slot"].includes(key)) {
+    if (key && ["detail", "source", "color", "slot", "project"].includes(key)) {
       const value =
         equalsIndex === -1
           ? readOptionValue(args, ++index, `--${key}`)
@@ -276,6 +295,7 @@ function parseDrawerAddArgs(args) {
     "detail",
     "source",
     "color",
+    "project",
   ]);
   const title = positionals.join(" ").trim();
 
@@ -291,6 +311,101 @@ function parseDrawerAddArgs(args) {
 
   return { title, ...parsed };
 }
+
+function parseProjectAddArgs(args) {
+  const { parsed, positionals } = parseKeyOptions(args, ["color"]);
+  const title = positionals.join(" ").trim();
+
+  if (!title) {
+    throw new CliError(
+      'project add 需要一个标题，例如：focus-line project add "小红书外发方案设计"',
+    );
+  }
+
+  if (parsed.color !== undefined && !VALID_COLORS.includes(parsed.color)) {
+    throw new CliError(`--color 必须是：${VALID_COLORS.join(" / ")}`);
+  }
+
+  return { title, color: parsed.color };
+}
+
+function parseProjectSliceArgs(args) {
+  const parsed = { color: undefined, noHang: false };
+  const positionals = [];
+
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index];
+    if (arg === "--no-hang") {
+      parsed.noHang = true;
+      continue;
+    }
+
+    const equalsIndex = arg.indexOf("=");
+    const key =
+      arg.startsWith("--") && arg.length > 2
+        ? arg.slice(2, equalsIndex === -1 ? undefined : equalsIndex)
+        : null;
+
+    if (key === "color") {
+      parsed.color =
+        equalsIndex === -1
+          ? readOptionValue(args, ++index, "--color")
+          : arg.slice(equalsIndex + 1);
+      continue;
+    }
+
+    if (arg.startsWith("--")) {
+      throw new CliError(`未知参数：${arg}`);
+    }
+
+    positionals.push(arg);
+  }
+
+  const [projectTitle, ...steps] = positionals;
+  if (!projectTitle) {
+    throw new CliError(
+      'project slice 需要一个主线标题，例如：focus-line project slice "小红书外发方案设计" "定选题" "写大纲"',
+    );
+  }
+  if (steps.length === 0) {
+    throw new CliError("project slice 至少需要一个微步骤");
+  }
+  if (parsed.color !== undefined && !VALID_COLORS.includes(parsed.color)) {
+    throw new CliError(`--color 必须是：${VALID_COLORS.join(" / ")}`);
+  }
+
+  return {
+    projectTitle,
+    steps,
+    color: parsed.color,
+    hangFirst: !parsed.noHang,
+  };
+}
+
+function parseSliceArgs(args) {
+  const { parsed, positionals } = parseKeyOptions(args, ["project", "color"]);
+  const [target, ...steps] = positionals;
+
+  if (!target) {
+    throw new CliError(
+      'slice 需要一个便签 id 或 slot，例如：focus-line slice 2 "定选题" "写大纲"',
+    );
+  }
+  if (steps.length === 0) {
+    throw new CliError("slice 至少需要一个微步骤");
+  }
+  if (parsed.color !== undefined && !VALID_COLORS.includes(parsed.color)) {
+    throw new CliError(`--color 必须是：${VALID_COLORS.join(" / ")}`);
+  }
+
+  return {
+    target,
+    steps,
+    projectTitle: parsed.project,
+    color: parsed.color,
+  };
+}
+
 
 function parseDrawerPullArgs(args) {
   const { parsed, positionals } = parseKeyOptions(args, ["slot"]);
@@ -668,6 +783,82 @@ function formatDailyRemoved(result) {
     .concat("\n");
 }
 
+function formatProjectList(result) {
+  if (!result.ok) return errorText(result);
+  const lines = [
+    `主线隔板（活跃 ${result.activeCount} · 空匣续弦 ${result.needsNextStepCount}）`,
+  ];
+
+  if (!result.projects || result.projects.length === 0) {
+    lines.push("  （还没有主线隔板）");
+  } else {
+    for (const project of result.projects) {
+      const tags = [];
+      if (project.activeNoteCount > 0) {
+        tags.push(`绳上 ${project.activeNoteCount}（${project.activeSlots.join("/")} 号位）`);
+      }
+      if (project.drawerCount > 0) tags.push(`纸匣 ${project.drawerCount}`);
+      if (project.needsNextStep) tags.push("空匣续弦：需要下一步");
+      if (project.status === "archived") tags.push("已归档");
+      lines.push(
+        `  ${project.id} · ${project.title} · ${project.color}${
+          tags.length > 0 ? ` · ${tags.join(" · ")}` : ""
+        }`,
+      );
+    }
+  }
+
+  return `${lines.join("\n")}\n`;
+}
+
+function formatProjectAdded(result) {
+  if (!result.ok) return errorText(result);
+  return [
+    result.code === "PROJECT_EXISTS"
+      ? `主线隔板「${result.project.title}」已经存在，直接复用。`
+      : `已新建主线隔板「${result.project.title}」（${result.project.color}）。`,
+    `项目 id：${result.project.id}`,
+  ]
+    .join("\n")
+    .concat("\n");
+}
+
+function formatProjectSliced(result) {
+  if (!result.ok) return errorText(result);
+  const lines = [result.agentMessage || `已拆细主线「${result.project.title}」。`];
+  lines.push(`主线：${result.project.title}  · ${result.project.color}`);
+  if (result.hungNote) {
+    lines.push(`[${result.hungNote.slot}] ${result.hungNote.title}（已挂绳）`);
+  } else if (result.clotheslineFull) {
+    lines.push("晾衣绳已满，所有微步骤都已安全收进项目纸匣。");
+  }
+  lines.push(
+    `晾衣绳 ${result.count}/${MAX_SLOTS}，纸匣里 ${result.drawerCount} 件。`,
+  );
+  return `${lines.join("\n")}\n`;
+}
+
+function formatNoteSliced(result) {
+  if (!result.ok) return errorText(result);
+  return [
+    result.agentMessage || `已把「${result.activeNote.title}」拆成微步骤。`,
+    `[${result.activeNote.slot}] ${result.activeNote.title}  · ${result.activeNote.color}`,
+    `主线：${result.project.title}，纸匣里还有 ${result.queuedItems.length} 个微步骤。`,
+  ]
+    .join("\n")
+    .concat("\n");
+}
+
+function formatProjectArchived(result) {
+  if (!result.ok) return errorText(result);
+  return `已归档主线隔板「${result.project.title}」。\n`;
+}
+
+function formatProjectRemoved(result) {
+  if (!result.ok) return errorText(result);
+  return `已删除主线隔板「${result.project.title}」，相关便签仍保留为无主线任务。\n`;
+}
+
 async function runList(options) {
   const result = await callWithFallback(
     options,
@@ -694,6 +885,7 @@ async function runAdd(options, args) {
     source: parsed.source,
     color: parsed.color,
     slot: parsed.slot,
+    projectId: parsed.project,
   };
 
   const result = await callWithFallback(
@@ -795,6 +987,7 @@ async function runDrawerAdd(options, args) {
     detail: parsed.detail,
     source: parsed.source,
     color: parsed.color,
+    projectId: parsed.project,
   };
 
   const result = await callWithFallback(
@@ -856,6 +1049,127 @@ async function runDrawer(options, args) {
     default:
       throw new CliError(`未知 drawer 子命令：${subcommand}`);
   }
+}
+
+async function runProjectList(options) {
+  const result = await callWithFallback(
+    options,
+    () => httpJson(options.port, "/api/projects"),
+    () => localStore(options).listProjects(),
+  );
+  return { result, human: formatProjectList(result) };
+}
+
+async function runProjectAdd(options, args) {
+  const parsed = parseProjectAddArgs(args);
+
+  const result = await callWithFallback(
+    options,
+    () =>
+      httpJson(options.port, "/api/projects", {
+        method: "POST",
+        body: parsed,
+      }),
+    () => localStore(options).addProject(parsed),
+  );
+
+  return { result, human: formatProjectAdded(result) };
+}
+
+async function runProjectSlice(options, args) {
+  const parsed = parseProjectSliceArgs(args);
+
+  const result = await callWithFallback(
+    options,
+    () =>
+      httpJson(options.port, "/api/projects/slice", {
+        method: "POST",
+        body: parsed,
+      }),
+    () => localStore(options).sliceProject(parsed),
+  );
+
+  return { result, human: formatProjectSliced(result) };
+}
+
+async function runProjectArchive(options, args) {
+  if (args.length !== 1) {
+    throw new CliError("project archive 需要一个项目 id");
+  }
+  const id = args[0];
+
+  const result = await callWithFallback(
+    options,
+    () =>
+      httpJson(
+        options.port,
+        `/api/projects/${encodeURIComponent(id)}/archive`,
+        { method: "POST" },
+      ),
+    () => localStore(options).archiveProject(id),
+  );
+
+  return { result, human: formatProjectArchived(result) };
+}
+
+async function runProjectRemove(options, args) {
+  if (args.length !== 1) {
+    throw new CliError("project remove 需要一个项目 id");
+  }
+  const id = args[0];
+
+  const result = await callWithFallback(
+    options,
+    () =>
+      httpJson(options.port, `/api/projects/${encodeURIComponent(id)}`, {
+        method: "DELETE",
+      }),
+    () => localStore(options).removeProject(id),
+  );
+
+  return { result, human: formatProjectRemoved(result) };
+}
+
+async function runProject(options, args) {
+  const subcommand = args[0] || "list";
+
+  switch (subcommand) {
+    case "list":
+      if (args.length > 1) throw new CliError("project list 不接受额外参数");
+      return runProjectList(options);
+    case "add":
+      return runProjectAdd(options, args.slice(1));
+    case "slice":
+      return runProjectSlice(options, args.slice(1));
+    case "archive":
+      return runProjectArchive(options, args.slice(1));
+    case "remove":
+      return runProjectRemove(options, args.slice(1));
+    default:
+      throw new CliError(`未知 project 子命令：${subcommand}`);
+  }
+}
+
+async function runSlice(options, args) {
+  const parsed = parseSliceArgs(args);
+  const payload = {
+    steps: parsed.steps,
+    projectTitle: parsed.projectTitle,
+    color: parsed.color,
+  };
+
+  const result = await callWithFallback(
+    options,
+    () =>
+      httpJson(
+        options.port,
+        `/api/notes/${encodeURIComponent(parsed.target)}/slice`,
+        { method: "POST", body: payload },
+      ),
+    () => localStore(options).sliceNote(parsed.target, payload),
+  );
+
+  return { result, human: formatNoteSliced(result) };
 }
 
 async function runDaily(options, args) {
@@ -1009,6 +1323,10 @@ async function dispatch(options) {
       return runDrawer(options, args);
     case "daily":
       return runDaily(options, args);
+    case "project":
+      return runProject(options, args);
+    case "slice":
+      return runSlice(options, args);
     case "history":
       return runHistory(options, args);
     case "peek":

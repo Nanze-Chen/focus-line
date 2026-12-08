@@ -172,6 +172,7 @@ export function buildCompletedWithAutoPullMessage({
   count = 0,
   maxSlots = DEFAULT_MAX_SLOTS,
   remainingSlots = Math.max(0, maxSlots - count),
+  exhaustedProject = null,
 } = {}) {
   const completedTitle =
     completedNote && completedNote.title ? completedNote.title : "这件任务";
@@ -188,17 +189,27 @@ export function buildCompletedWithAutoPullMessage({
   const safeDrawerCount = Math.max(0, Number(drawerCount) || 0);
   const safeRemaining = Math.max(0, Number(remainingSlots) || 0);
 
+  const exhaustedAgent = exhaustedProject
+    ? `另外，「${exhaustedProject.title}」这条长期主线刚完成了最后一张便签，纸匣里暂时没有下一步了（空匣续弦）。` +
+      "请温柔地邀请用户为这条线补一个新的、15-45 分钟就能推进的小步骤，让主线继续往下走，而不是让它悄悄断掉。"
+    : "";
+  const exhaustedSpoken = exhaustedProject
+    ? `还有，「${exhaustedProject.title}」这条主线也暂时走完了，下一步想先做哪件小事？`
+    : "";
+
   const agentMessage =
     `第 ${completedSlot} 号位的「${completedTitle}」已经完成，并从晾衣绳上取下。` +
     `暂存抽屉最前面的「${pulledTitle}」已经自动补到 ${pulledSlot} 号位，` +
     `当前 ${count}/${maxSlots}，还剩 ${safeRemaining} 个空位，抽屉里还有 ${safeDrawerCount} 件事。` +
     "请先肯定用户完成了这件事，再温和地提醒：现在只需专注补上来的这一件，不必因为抽屉里还有事情就一次全部取出；" +
-    "晾衣绳保持三件以内，节奏才不会乱。";
+    "晾衣绳保持三件以内，节奏才不会乱。" +
+    exhaustedAgent;
 
   const spokenText =
     `第${completedSlot}号位的${completedTitle}完成了，真棒。` +
     `暂存抽屉最前面的${pulledTitle}已经自动挂到第${pulledSlot}号位。` +
-    "先别急着把抽屉里的事都拿出来，现在只要专心做眼前这一件就好，一件一件来。";
+    "先别急着把抽屉里的事都拿出来，现在只要专心做眼前这一件就好，一件一件来。" +
+    exhaustedSpoken;
 
   return { agentMessage, spokenText };
 }
@@ -214,21 +225,33 @@ export function buildCompletedMessage({
   count = 0,
   maxSlots = DEFAULT_MAX_SLOTS,
   remainingSlots = Math.max(0, maxSlots - count),
+  exhaustedProject = null,
 } = {}) {
   const title = note && note.title ? note.title : "这件任务";
   const slot = note && note.slot != null ? note.slot : "?";
   const safeRemaining = Math.max(0, Number(remainingSlots) || 0);
 
+  const exhaustedAgent = exhaustedProject
+    ? `另外，「${exhaustedProject.title}」这条长期主线现在 0 张便签在绳上、0 件事在纸匣里（空匣续弦）。` +
+      "请温柔地邀请用户为它补一个新的、15-45 分钟就能推进的小步骤，让主线继续往下走。"
+    : "";
+  const exhaustedSpoken = exhaustedProject
+    ? `还有，「${exhaustedProject.title}」这条主线也暂时走完了，下一步想先做哪件小事？`
+    : "";
+
   const agentMessage =
     `第 ${slot} 号位的「${title}」已经完成，并从晾衣绳上取下。当前 ${count}/${maxSlots}，还剩 ${safeRemaining} 个空位。` +
     (safeRemaining === maxSlots
       ? "晾衣绳现在空了，可以挂下一件真正重要的事，但不必为了填满而添加。"
-      : "如果确实还有必须做的事，可以再挂一件；不要一次把空位全部填满。");
+      : "如果确实还有必须做的事，可以再挂一件；不要一次把空位全部填满。") +
+    exhaustedAgent;
 
-  const spokenText =
+  const spokenBase =
     safeRemaining === maxSlots
       ? `第${slot}号位的${title}完成了，真棒。晾衣绳现在空了，先歇一口气，只把下一件真正重要的事挂上去就好。`
       : `第${slot}号位的${title}完成了，真棒。现在还剩${safeRemaining}个空位，如果确实还有必须做的事，再挂一件就好，不用急着填满。`;
+
+  const spokenText = spokenBase + exhaustedSpoken;
 
   return { agentMessage, spokenText };
 }
@@ -425,4 +448,89 @@ export function buildDailyListSummary({
         : "") +
       "不用着急，今天做一件算一件，明天自动从零开始。",
   };
+}
+
+// ---------------------------------------------------------------------------
+// Project dividers + tear & slice (主线隔板 / 裁纸拆细)
+// ---------------------------------------------------------------------------
+
+/**
+ * Build the messages after tearing a coarse sticky note into a project divider
+ * plus 1..12 fine-grained micro-steps.
+ *
+ * @param {{ originalTitle?: string, project?: object, activeNote?: object, queuedCount?: number }} input
+ * @returns {{ agentMessage: string, spokenText: string }}
+ */
+export function buildNoteSlicedMessage({
+  originalTitle = "",
+  project = {},
+  activeNote = {},
+  queuedCount = 0,
+} = {}) {
+  const projectTitle =
+    project && project.title ? project.title : originalTitle || "这条主线";
+  const stepTitle =
+    activeNote && activeNote.title ? activeNote.title : "第一步";
+  const slot = activeNote && activeNote.slot != null ? activeNote.slot : "?";
+  const safeCount = Math.max(0, Number(queuedCount) || 0);
+  const original = cleanTask(originalTitle) || projectTitle;
+
+  const agentMessage =
+    `已经把粗便签「${original}」裁成细步骤，归到长期主线隔板「${projectTitle}」下面。` +
+    `现在 ${slot} 号位挂着第一步「${stepTitle}」，还有 ${safeCount} 个微步骤收在项目纸匣里。` +
+    "请提醒用户先只做眼前这一步（15-45 分钟就能推进的那种），做完再看下一条；不要一次把所有细步骤都翻出来。";
+
+  const spokenText =
+    `好，把「${original}」拆细了，归到「${projectTitle}」这条主线里。` +
+    `${slot}号位现在是第一步${stepTitle}，剩下${safeCount}个小步骤先收在纸匣里，先专心做眼前这一步就好。`;
+
+  return { agentMessage, spokenText };
+}
+
+/**
+ * Build the messages after slicing a project into micro-steps (Agent 陪拆).
+ *
+ * @param {{ project?: object, hungNote?: object|null, queuedCount?: number, clotheslineFull?: boolean }} input
+ * @returns {{ agentMessage: string, spokenText: string }}
+ */
+export function buildProjectSlicedMessage({
+  project = {},
+  hungNote = null,
+  queuedCount = 0,
+  clotheslineFull = false,
+} = {}) {
+  const projectTitle = project && project.title ? project.title : "这条主线";
+  const safeCount = Math.max(0, Number(queuedCount) || 0);
+
+  let placementAgent;
+  let placementSpoken;
+
+  if (hungNote && hungNote.slot != null) {
+    placementAgent =
+      `第一步「${hungNote.title}」已经挂到 ${hungNote.slot} 号位，其余 ${safeCount} 个微步骤收进「${projectTitle}」的项目纸匣。`;
+    placementSpoken =
+      `第一步${hungNote.title}已经挂到第${hungNote.slot}号位，剩下${safeCount}个小步骤收在「${projectTitle}」的纸匣里。`;
+  } else if (clotheslineFull) {
+    placementAgent =
+      `晾衣绳已经挂满 3 张，这次没有硬塞；${safeCount} 个微步骤都安全收进「${projectTitle}」的项目纸匣，等有空位再一条条取。`;
+    placementSpoken =
+      `晾衣绳已经满了，这次没有硬塞，${safeCount}个小步骤都收在「${projectTitle}」的纸匣里，等有空位再取。`;
+  } else {
+    placementAgent =
+      `这次没有挂到晾衣绳，${safeCount} 个微步骤都收进「${projectTitle}」的项目纸匣。`;
+    placementSpoken =
+      `这次没有挂到晾衣绳，${safeCount}个小步骤都收在「${projectTitle}」的纸匣里。`;
+  }
+
+  const agentMessage =
+    `长期主线隔板「${projectTitle}」已经建好/复用，并拆出了 ${safeCount + (hungNote ? 1 : 0)} 个可执行的微步骤。` +
+    placementAgent +
+    "请提醒用户：一次只从这条主线里取一步来做（15-45 分钟就能推进的那种），做完再回来取下一步；不要同时展开整条主线。";
+
+  const spokenText =
+    `「${projectTitle}」这条主线已经收好了。` +
+    placementSpoken +
+    "先专心做眼前这一小步，做完再取下一步就好。";
+
+  return { agentMessage, spokenText };
 }
