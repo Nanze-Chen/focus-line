@@ -102,6 +102,20 @@
         <div id="slots" class="slots" aria-live="polite"></div>
 
         <button
+          id="daily-trigger"
+          class="daily-trigger"
+          type="button"
+          aria-label="拉下今日日课"
+          aria-expanded="false"
+          aria-controls="daily-drawer"
+          title="今日日课"
+        >
+          <span class="drawer-trigger-grommet" aria-hidden="true"></span>
+          <span class="drawer-trigger-label">日课</span>
+          <span id="daily-badge" class="drawer-badge daily-badge" aria-label="今日日课进度" hidden>0/0</span>
+        </button>
+
+        <button
           id="drawer-trigger"
           class="drawer-trigger"
           type="button"
@@ -199,6 +213,84 @@
           </button>
         </aside>
 
+        <aside
+          id="daily-drawer"
+          class="holding-drawer daily-drawer"
+          aria-label="今日日课"
+          aria-hidden="true"
+        >
+          <div class="drawer-well">
+            <header class="drawer-head">
+              <div class="drawer-heading">
+                <div class="drawer-title-row">
+                  <span class="drawer-title">今日日课</span>
+                  <span id="daily-meta" class="drawer-meta">尚未立约</span>
+                </div>
+                <span class="drawer-subtitle">每日凌晨 04:00 清爽翻页 · 昨日未完不累加欠账</span>
+              </div>
+              <button
+                id="daily-close"
+                class="drawer-close"
+                type="button"
+                aria-label="推回日课匣"
+                title="推回日课匣 (Esc)"
+              >
+                <svg viewBox="0 0 14 14" width="13" height="13" fill="none" aria-hidden="true">
+                  <path
+                    d="M3.5 8.5L7 5l3.5 3.5"
+                    stroke="currentColor"
+                    stroke-width="1.4"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                  />
+                </svg>
+              </button>
+            </header>
+
+            <form id="daily-form" class="drawer-form daily-form" autocomplete="off">
+              <svg
+                class="drawer-pen-icon"
+                viewBox="0 0 16 16"
+                width="14"
+                height="14"
+                fill="none"
+                aria-hidden="true"
+              >
+                <circle cx="8" cy="8" r="5.5" stroke="currentColor" stroke-width="1.25" stroke-dasharray="2 1.6" />
+                <circle cx="8" cy="8" r="1.6" fill="currentColor" />
+              </svg>
+              <input
+                class="drawer-input"
+                name="title"
+                type="text"
+                maxlength="80"
+                autocomplete="off"
+                spellcheck="false"
+                placeholder="立一项每日固定日课，回车记入…"
+                aria-label="添加每日固定日课"
+              />
+              <button class="drawer-submit" type="submit" aria-label="立约记入" title="立约记入">
+                立约 ↵
+              </button>
+            </form>
+
+            <div id="daily-list" class="drawer-list daily-list" role="list"></div>
+            <div id="daily-empty" class="drawer-empty">
+              <span class="drawer-empty-mark" aria-hidden="true"></span>
+              <p class="drawer-empty-text">尚未立下每日日课 · 记入每天固定要做的小事</p>
+            </div>
+          </div>
+          <button
+            id="daily-lip"
+            class="drawer-lip"
+            type="button"
+            aria-label="推回今日日课"
+            title="点击推回日课匣"
+          >
+            <span class="drawer-brass-bar" aria-hidden="true"></span>
+          </button>
+        </aside>
+
         <div
           id="reminder-pill"
           class="reminder-pill"
@@ -249,6 +341,9 @@
         <button id="btn-refresh" class="studio-btn" type="button">刷新状态</button>
         <button id="btn-drawer-add" class="studio-btn" type="button">
           往抽屉存一条
+        </button>
+        <button id="btn-daily-open" class="studio-btn studio-btn--daily" type="button">
+          日课匣
         </button>
         <button
           id="btn-lanes-toggle"

@@ -53,6 +53,16 @@
   const drawerForm = document.getElementById("drawer-form");
   const drawerList = document.getElementById("drawer-list");
   const drawerEmpty = document.getElementById("drawer-empty");
+  const dailyTrigger = document.getElementById("daily-trigger");
+  const dailyBadge = document.getElementById("daily-badge");
+  const dailyDrawer = document.getElementById("daily-drawer");
+  const dailyClose = document.getElementById("daily-close");
+  const dailyLip = document.getElementById("daily-lip");
+  const dailyMeta = document.getElementById("daily-meta");
+  const dailyForm = document.getElementById("daily-form");
+  const dailyList = document.getElementById("daily-list");
+  const dailyEmpty = document.getElementById("daily-empty");
+  const dailyOpenButton = document.getElementById("btn-daily-open");
   const inspector = document.getElementById("inspector");
   const inspectorTitle = document.getElementById("inspector-title");
   const inspectorSpoken = document.getElementById("inspector-spoken");
@@ -129,6 +139,19 @@
   let showLanes = true;
   let isDrawerOpen = false;
   let drawerModel = { items: [], count: 0 };
+  let isDailyOpen = false;
+  let dailyModel = {
+    dateKey: "",
+    items: [],
+    totalCount: 0,
+    doneCount: 0,
+    skippedCount: 0,
+    settledCount: 0,
+    pendingCount: 0,
+    allSettled: false,
+  };
+  let lastDailyDateKey = "";
+  let lastDailyRolloverCheckAt = 0;
   let composerSlot = null;
   let editingNoteId = null;
   let quietSyncNoteId = null;
@@ -259,6 +282,7 @@
       previewHoverArmed = false;
       if (composerSlot !== null) closeComposer();
       if (isDrawerOpen) closeDrawer();
+      if (isDailyOpen) closeDaily();
       if (bridge) setInteractive(false, true);
     }
   }
@@ -274,6 +298,9 @@
     }
     if (state.payload?.drawer) {
       applyDrawerPayload(state.payload);
+    }
+    if (state.payload?.daily) {
+      applyDaily(state.payload.daily);
     }
     if (
       state.reason === "limit_rejected" &&
@@ -383,6 +410,9 @@
     ) {
       return { label: "手写", key: "manual" };
     }
+    if (normalized === "daily" || normalized === "ritual") {
+      return { label: "日课", key: "daily" };
+    }
     return {
       label: source.length > 8 ? source.slice(0, 8).toUpperCase() : source.toUpperCase(),
       key: "other",
@@ -391,6 +421,15 @@
 
   function pad(value) {
     return String(value).padStart(2, "0");
+  }
+
+  function escapeHtml(value) {
+    return String(value)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
   }
 
   function getNoteAgeInfo(createdAt, now = Date.now()) {
@@ -474,7 +513,10 @@
           <span class="slot-stamp">${pad(note.slot)}</span>
           <span class="lane-tag">/ ${slotLane(note.slot).lane}</span>
         </span>
-        <span class="source-pill"></span>
+        <span class="note-tags">
+          <span class="source-pill"></span>
+          <span class="note-daily-tag" hidden>日课</span>
+        </span>
       </header>
       <h2 class="note-title"></h2>
       <p class="note-detail"></p>
@@ -507,6 +549,8 @@
   }
 
   function updateNoteElement(element, note) {
+    const sourcePill = element.querySelector(".source-pill");
+    const dailyTag = element.querySelector(".note-daily-tag");
     const source = sourceMeta(note.source);
     element.dataset.color = VALID_COLORS.has(note.color) ? note.color : "cream";
     element.dataset.createdAt = note.createdAt || new Date().toISOString();
@@ -514,7 +558,6 @@
 
     const title = element.querySelector(".note-title");
     const detail = element.querySelector(".note-detail");
-    const sourcePill = element.querySelector(".source-pill");
     const time = element.querySelector(".note-time");
     const stamp = element.querySelector(".slot-stamp");
     const laneTag = element.querySelector(".lane-tag");
@@ -533,6 +576,11 @@
     if (sourcePill) {
       sourcePill.textContent = source.label;
       sourcePill.dataset.source = source.key;
+    }
+    if (dailyTag) {
+      const linked = Boolean(note.dailyId);
+      dailyTag.hidden = !linked;
+      dailyTag.title = linked ? "这项日课已挂到晾衣绳上" : "";
     }
 
     element.dataset.ageTier = ageInfo.tier;
@@ -1033,6 +1081,7 @@
         time.textContent = ageInfo.label || formatTimestamp(createdAt, now);
       }
     }
+    maybeRolloverDaily(now);
   }
 
   // ---------------------------------------------------------------------------
@@ -1057,6 +1106,7 @@
         detail: typeof raw.detail === "string" ? raw.detail : "",
         color: VALID_COLORS.has(raw.color) ? raw.color : SLOT_CONFIG[slot - 1].color,
         source: typeof raw.source === "string" ? raw.source : "manual",
+        dailyId: typeof raw.dailyId === "string" ? raw.dailyId : "",
         createdAt:
           typeof raw.createdAt === "string"
             ? raw.createdAt
@@ -1382,20 +1432,21 @@
       isDrawerOpen ? "收起暂存纸匣" : "拉下暂存纸匣",
     );
     holdingDrawer?.setAttribute("aria-hidden", isDrawerOpen ? "false" : "true");
+    drawerTrigger?.classList.toggle("is-dimmed", isDailyOpen);
+    dailyTrigger?.classList.toggle("is-dimmed", isDrawerOpen);
   }
 
   function openDrawer() {
     if (isDrawerOpen) return;
+    if (isDailyOpen) closeDaily();
     applyDrawerOpenState(true);
+    syncPanelBridgeState();
     setOpenState(true);
     if (!isElectron) {
       manualPreviewClosed = false;
       previewHoverArmed = true;
     }
-    if (bridge) {
-      bridge.setDrawerOpen(true);
-      setInteractive(true, true);
-    }
+    if (bridge) setInteractive(true, true);
     void refreshDrawer();
     window.requestAnimationFrame(() => {
       if (destroyed || !drawerList || !isDrawerOpen) return;
@@ -1407,10 +1458,8 @@
   function closeDrawer() {
     if (!isDrawerOpen) return;
     applyDrawerOpenState(false);
-    if (bridge) {
-      bridge.setDrawerOpen(false);
-      setInteractive(composerSlot !== null, true);
-    }
+    syncPanelBridgeState();
+    if (bridge) setInteractive(composerSlot !== null, true);
     announce("已收起暂存抽屉。");
   }
 
@@ -1525,6 +1574,492 @@
         delete button.dataset.busy;
         button.disabled = false;
       }
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Daily Rituals
+  // ---------------------------------------------------------------------------
+
+  const DAILY_STATUSES = new Set(["pending", "done", "skipped"]);
+  const DAILY_DOT_STATUSES = new Set(["done", "skipped", "missed", "pending"]);
+
+  function logicalDateKey(now = Date.now()) {
+    const date = new Date(now);
+    if (date.getHours() < 4) date.setDate(date.getDate() - 1);
+    return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+  }
+
+  function normalizeDailyItems(rawItems) {
+    if (!Array.isArray(rawItems)) return [];
+    const items = [];
+    for (const [index, raw] of rawItems.entries()) {
+      if (!raw || typeof raw !== "object") continue;
+      const todayStatus = DAILY_STATUSES.has(raw.todayStatus)
+        ? raw.todayStatus
+        : "pending";
+      const recent7 = Array.isArray(raw.recent7)
+        ? raw.recent7
+            .filter((day) => day && typeof day === "object")
+            .slice(-7)
+            .map((day) => ({
+              dateKey: typeof day.dateKey === "string" ? day.dateKey : "",
+              isToday: Boolean(day.isToday),
+              status: DAILY_DOT_STATUSES.has(day.status) ? day.status : "pending",
+            }))
+        : [];
+      items.push({
+        id: String(raw.id || `daily-${index}`),
+        title:
+          typeof raw.title === "string" && raw.title.trim()
+            ? raw.title
+            : "未命名的每日日课",
+        detail: typeof raw.detail === "string" ? raw.detail : "",
+        source: typeof raw.source === "string" ? raw.source : "manual",
+        todayStatus,
+        streak: Number.isFinite(raw.streak) ? Math.max(0, Number(raw.streak)) : 0,
+        recent7,
+        hungSlot:
+          raw.hungSlot !== null &&
+          raw.hungSlot !== undefined &&
+          raw.hungSlot !== "" &&
+          Number.isInteger(Number(raw.hungSlot))
+            ? Number(raw.hungSlot)
+            : null,
+      });
+    }
+    return items;
+  }
+
+  function updateDailyBadge() {
+    const total = dailyModel.totalCount;
+    const settled = dailyModel.settledCount;
+    if (dailyBadge) {
+      dailyBadge.hidden = total === 0;
+      dailyBadge.textContent = dailyModel.allSettled
+        ? "完"
+        : total > 0
+          ? `${settled}/${total}`
+          : "0/0";
+      dailyBadge.setAttribute(
+        "aria-label",
+        total > 0
+          ? `今日日课已落定 ${settled}/${total} 项`
+          : "今日尚未立约",
+      );
+    }
+    dailyTrigger?.classList.toggle("has-pending", dailyModel.pendingCount > 0);
+    dailyTrigger?.classList.toggle(
+      "all-settled",
+      dailyModel.allSettled && total > 0,
+    );
+    dailyTrigger?.classList.toggle("is-empty", total === 0);
+    dailyTrigger?.setAttribute(
+      "title",
+      total === 0
+        ? "今日日课 · 尚未立约"
+        : dailyModel.allSettled
+          ? "今日日课 · 全部落定"
+          : `今日日课 · 还剩 ${dailyModel.pendingCount} 项`,
+    );
+  }
+
+  function createDailyItemElement(item) {
+    const element = document.createElement("article");
+    element.className = "daily-item";
+    element.dataset.dailyId = item.id;
+    element.dataset.status = item.todayStatus;
+    element.setAttribute("role", "listitem");
+
+    const sealText =
+      item.todayStatus === "skipped" ? "休" : item.todayStatus === "done" ? "完" : "完";
+    const safeTitle = escapeHtml(item.title);
+    const sealLabel =
+      item.todayStatus === "done"
+        ? `撤销「${item.title}」今日完成`
+        : item.todayStatus === "skipped"
+          ? `撤销「${item.title}」今日免做`
+          : `把「${item.title}」盖上朱砂印`;
+
+    const restText = Number.isInteger(item.hungSlot)
+      ? `绳上 ${pad(item.hungSlot)}`
+      : item.todayStatus === "done"
+        ? "已毕"
+        : item.todayStatus === "skipped"
+          ? "免做"
+          : "待做";
+    const restClass =
+      Number.isInteger(item.hungSlot) || item.todayStatus === "done"
+        ? " is-hung"
+        : "";
+
+    const hangAction =
+      item.todayStatus === "pending" && !Number.isInteger(item.hungSlot)
+        ? `<button class="drawer-action daily-action daily-action--hang" type="button" data-daily-hang aria-label="把「${safeTitle}」挂上晾衣绳" title="挂上晾衣绳"><svg viewBox="0 0 11 11" width="11" height="11" fill="none" aria-hidden="true" focusable="false"><path d="M3 8L8 3M4 3h4v4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg><span>挂上</span></button>`
+        : "";
+    const skipAction =
+      item.todayStatus === "pending"
+        ? `<button class="drawer-action daily-action daily-action--skip" type="button" data-daily-skip aria-label="今天免做「${safeTitle}」" title="今天免做，不算欠账"><span>免做</span></button>`
+        : "";
+    const undoAction =
+      item.todayStatus !== "pending"
+        ? `<button class="drawer-action daily-action daily-action--undo" type="button" data-daily-undo aria-label="撤销「${safeTitle}」今天的状态" title="撤销今天的状态"><span>撤销</span></button>`
+        : "";
+    const removeAction = `<button class="drawer-action drawer-action--remove daily-action" type="button" data-daily-remove aria-label="删除日课「${safeTitle}」" title="删除这项日课"><svg viewBox="0 0 11 11" width="11" height="11" fill="none" aria-hidden="true" focusable="false"><path d="M2.6 2.6l5.8 5.8M8.4 2.6L2.6 8.4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg></button>`;
+
+    element.innerHTML = `
+      <button class="daily-seal" type="button" data-daily-seal aria-label="${escapeHtml(sealLabel)}" title="${escapeHtml(sealLabel)}">${sealText}</button>
+      <div class="daily-copy">
+        <p class="drawer-item-title"></p>
+        <p class="drawer-item-detail"></p>
+        <div class="daily-rhythm">
+          <span class="daily-dots" aria-hidden="true"></span>
+          <span class="daily-streak"></span>
+        </div>
+      </div>
+      <div class="daily-slot">
+        <span class="daily-rest-tag${restClass}">${escapeHtml(restText)}</span>
+        <div class="drawer-item-actions daily-item-actions">
+          ${hangAction}${skipAction}${undoAction}${removeAction}
+        </div>
+      </div>
+    `;
+
+    const title = element.querySelector(".drawer-item-title");
+    if (title) {
+      title.textContent = item.title;
+      title.title = item.title;
+    }
+    const detail = element.querySelector(".drawer-item-detail");
+    if (detail) {
+      detail.textContent = item.detail;
+      if (item.detail) detail.title = item.detail;
+    }
+
+    const dots = element.querySelector(".daily-dots");
+    if (dots) {
+      const days = item.recent7.slice(-7);
+      for (const day of days) {
+        const dot = document.createElement("span");
+        dot.className = "daily-dot";
+        dot.dataset.dot = day.status;
+        if (day.isToday) dot.dataset.today = "true";
+        if (day.dateKey) dot.title = `${day.dateKey} · ${day.status}`;
+        dots.appendChild(dot);
+      }
+    }
+
+    const streak = element.querySelector(".daily-streak");
+    if (streak) {
+      const showStreak =
+        item.streak >= 2 || (item.streak >= 1 && item.todayStatus === "done");
+      streak.textContent = showStreak ? `连续 ${item.streak} 日` : "";
+    }
+
+    return element;
+  }
+
+  function renderDaily() {
+    if (!dailyList) return;
+    const items = dailyModel.items;
+    dailyList.replaceChildren(...items.map(createDailyItemElement));
+    if (dailyEmpty) dailyEmpty.hidden = items.length > 0;
+    if (dailyMeta) {
+      if (dailyModel.totalCount === 0) {
+        dailyMeta.textContent = "尚未立约";
+      } else if (dailyModel.allSettled) {
+        dailyMeta.textContent = `今日已毕 · ${dailyModel.settledCount}/${dailyModel.totalCount}`;
+      } else {
+        dailyMeta.textContent = `${dailyModel.settledCount}/${dailyModel.totalCount} 已落定`;
+      }
+    }
+  }
+
+  function applyDaily(next) {
+    if (!next || typeof next !== "object") return false;
+    const rawItems = Array.isArray(next.items)
+      ? next.items
+      : Array.isArray(next.daily?.items)
+        ? next.daily.items
+        : null;
+    if (!rawItems) return false;
+
+    const items = normalizeDailyItems(rawItems);
+    const totalCount = Number.isInteger(next.totalCount)
+      ? next.totalCount
+      : items.length;
+    const doneCount = Number.isInteger(next.doneCount)
+      ? next.doneCount
+      : items.filter((item) => item.todayStatus === "done").length;
+    const skippedCount = Number.isInteger(next.skippedCount)
+      ? next.skippedCount
+      : items.filter((item) => item.todayStatus === "skipped").length;
+    const pendingCount = Number.isInteger(next.pendingCount)
+      ? next.pendingCount
+      : Math.max(0, totalCount - doneCount - skippedCount);
+    const settledCount = Number.isInteger(next.settledCount)
+      ? next.settledCount
+      : doneCount + skippedCount;
+    const allSettled =
+      typeof next.allSettled === "boolean"
+        ? next.allSettled
+        : totalCount > 0 && pendingCount === 0;
+
+    dailyModel = {
+      dateKey: typeof next.dateKey === "string" ? next.dateKey : "",
+      items,
+      totalCount,
+      doneCount,
+      skippedCount,
+      settledCount,
+      pendingCount,
+      allSettled,
+    };
+    if (dailyModel.dateKey) lastDailyDateKey = dailyModel.dateKey;
+
+    renderDaily();
+    updateDailyBadge();
+    return true;
+  }
+
+  async function refreshDaily({ quiet = true } = {}) {
+    try {
+      const result = await apiRequest("/api/daily");
+      if (
+        !result.response.ok ||
+        !result.data ||
+        !Array.isArray(result.data.items)
+      ) {
+        throw new Error(
+          result.data?.error || `今日日课返回了 HTTP ${result.status}`,
+        );
+      }
+      applyDaily(result.data);
+      return result.data;
+    } catch (error) {
+      if (!quiet) announce(`读取今日日课失败：${error.message}`);
+      return null;
+    }
+  }
+
+  function applyDailyOpenState(open) {
+    isDailyOpen = Boolean(open);
+    dailyDrawer?.classList.toggle("is-open", isDailyOpen);
+    dailyTrigger?.classList.toggle("is-open", isDailyOpen);
+    dailyTrigger?.setAttribute("aria-expanded", isDailyOpen ? "true" : "false");
+    dailyTrigger?.setAttribute(
+      "aria-label",
+      isDailyOpen ? "推回今日日课" : "拉下今日日课",
+    );
+    dailyDrawer?.setAttribute("aria-hidden", isDailyOpen ? "false" : "true");
+    dailyTrigger?.classList.toggle("is-dimmed", isDrawerOpen);
+    drawerTrigger?.classList.toggle("is-dimmed", isDailyOpen);
+  }
+
+  function syncPanelBridgeState() {
+    const anyOpen = isDrawerOpen || isDailyOpen;
+    stage?.classList.toggle("drawer-open", anyOpen);
+    app?.classList.toggle("drawer-open", anyOpen);
+    if (bridge) bridge.setDrawerOpen(anyOpen);
+  }
+
+  function openDaily() {
+    if (isDailyOpen) return;
+    if (isDrawerOpen) closeDrawer();
+    applyDailyOpenState(true);
+    syncPanelBridgeState();
+    setOpenState(true);
+    if (!isElectron) {
+      manualPreviewClosed = false;
+      previewHoverArmed = true;
+    }
+    if (bridge) setInteractive(true, true);
+    void refreshDaily();
+    window.requestAnimationFrame(() => {
+      if (destroyed || !dailyList || !isDailyOpen) return;
+      dailyList.scrollTop = 0;
+    });
+    announce("已拉下今日日课匣。");
+  }
+
+  function closeDaily() {
+    if (!isDailyOpen) return;
+    applyDailyOpenState(false);
+    syncPanelBridgeState();
+    if (bridge) setInteractive(composerSlot !== null, true);
+    announce("已推回今日日课匣。");
+  }
+
+  function toggleDaily() {
+    if (isDailyOpen) closeDaily();
+    else openDaily();
+  }
+
+  function setDailyButtonBusy(button, busy) {
+    if (!button) return;
+    if (busy) {
+      button.dataset.busy = "1";
+      button.disabled = true;
+    } else if (button.isConnected) {
+      delete button.dataset.busy;
+      button.disabled = false;
+    }
+  }
+
+  async function submitDailyForm(form) {
+    if (!form) return;
+    const input = form.querySelector('input[name="title"]');
+    const submit = form.querySelector(".drawer-submit");
+    const title = (input?.value || "").trim();
+    if (!title) {
+      input?.focus({ preventScroll: true });
+      return;
+    }
+
+    if (submit) submit.disabled = true;
+    try {
+      const result = await apiRequest("/api/daily", {
+        method: "POST",
+        body: { title, detail: "", source: "manual" },
+      });
+      if (!result.response.ok || !result.data.ok) {
+        throw new Error(result.data.error || `立约失败（HTTP ${result.status}）`);
+      }
+      if (input) input.value = "";
+      await refreshDaily();
+      if (dailyList) dailyList.scrollTop = dailyList.scrollHeight;
+      announce(`已立下每日日课「${title}」。`);
+    } catch (error) {
+      announce(`立下日课失败：${error.message}`);
+    } finally {
+      if (!destroyed && submit && submit.isConnected) {
+        submit.disabled = false;
+      }
+    }
+  }
+
+  async function checkDailyItem(item, status, button) {
+    if (!item || (button && button.dataset.busy === "1")) return;
+    setDailyButtonBusy(button, true);
+    try {
+      const result = await apiRequest(
+        `/api/daily/${encodeURIComponent(item.id)}/check`,
+        { method: "POST", body: { status } },
+      );
+      if (!result.response.ok || !result.data.ok) {
+        throw new Error(result.data.error || `落定失败（HTTP ${result.status}）`);
+      }
+      if (!applyDaily(result.data.daily)) await refreshDaily();
+      if (result.data.autoPulledNote) {
+        await refreshNotes();
+        await refreshDrawer();
+        showCalmReminder(
+          `日课「${item.title}」已完成 · 已从暂存抽屉拉出「${result.data.autoPulledNote.title}」补位`,
+          "晾衣绳仍然只挂三件事",
+          4200,
+        );
+      } else if (Number.isInteger(item.hungSlot)) {
+        await refreshNotes();
+        await refreshDrawer();
+        announce(
+          status === "done"
+            ? `已为日课「${item.title}」盖上朱砂印，晾衣绳轻了一点。`
+            : `今天免做「${item.title}」，晾衣绳上的那张已取下。`,
+        );
+      } else if (status === "done") {
+        announce(`已为日课「${item.title}」盖上朱砂印。`);
+      } else if (status === "skip") {
+        announce(`今天免做「${item.title}」，不算欠账。`);
+      } else {
+        announce(`已撤销「${item.title}」今天的状态。`);
+      }
+    } catch (error) {
+      announce(`落定日课失败：${error.message}`);
+      await refreshDaily();
+    } finally {
+      setDailyButtonBusy(button, false);
+    }
+  }
+
+  async function hangDailyItem(item, button) {
+    if (!item || (button && button.dataset.busy === "1")) return;
+    setDailyButtonBusy(button, true);
+    try {
+      const result = await apiRequest(
+        `/api/daily/${encodeURIComponent(item.id)}/hang`,
+        { method: "POST", body: {} },
+      );
+
+      if (
+        result.data.code === "CLOTHESLINE_FULL" ||
+        (result.response.status === 409 && !result.data.code)
+      ) {
+        closeDaily();
+        triggerFull(result.data);
+        return;
+      }
+
+      if (!result.response.ok || !result.data.ok) {
+        throw new Error(result.data.error || `挂上失败（HTTP ${result.status}）`);
+      }
+
+      await refreshNotes();
+      await refreshDaily();
+      await refreshDrawer();
+
+      const slot = Number.isInteger(result.data.note?.slot)
+        ? result.data.note.slot
+        : null;
+      closeDaily();
+      showCalmReminder(
+        slot
+          ? `已将日课「${item.title}」挂上 ${pad(slot)} 号夹`
+          : `已将日课「${item.title}」挂上晾衣绳`,
+        "专注结束后，回到日课匣盖上朱砂印「完」",
+        4200,
+      );
+      announce(`已将日课「${item.title}」挂上晾衣绳。`);
+    } catch (error) {
+      announce(`挂上日课失败：${error.message}`);
+      await refreshDaily();
+    } finally {
+      setDailyButtonBusy(button, false);
+    }
+  }
+
+  async function removeDailyItem(item, button) {
+    if (!item || (button && button.dataset.busy === "1")) return;
+    setDailyButtonBusy(button, true);
+    try {
+      const result = await apiRequest(
+        `/api/daily/${encodeURIComponent(item.id)}`,
+        { method: "DELETE" },
+      );
+      if (!result.response.ok || !result.data.ok) {
+        throw new Error(result.data.error || `删除失败（HTTP ${result.status}）`);
+      }
+      if (!applyDaily(result.data.daily)) await refreshDaily();
+      await refreshNotes();
+      announce(`已删除每日日课「${item.title}」。`);
+    } catch (error) {
+      announce(`删除日课失败：${error.message}`);
+      await refreshDaily();
+    } finally {
+      setDailyButtonBusy(button, false);
+    }
+  }
+
+  function maybeRolloverDaily(now = Date.now()) {
+    if (now - lastDailyRolloverCheckAt < 60_000) return;
+    lastDailyRolloverCheckAt = now;
+    const key = logicalDateKey(now);
+    if (!lastDailyDateKey) {
+      lastDailyDateKey = key;
+      return;
+    }
+    if (key !== lastDailyDateKey) {
+      lastDailyDateKey = key;
+      void refreshDaily();
     }
   }
 
@@ -2092,6 +2627,7 @@
       const [data] = await Promise.all([
         refreshNotes({ quiet: false }),
         refreshDrawer({ quiet: false }),
+        refreshDaily({ quiet: false }),
       ]);
       if (data) {
         announce(
@@ -2154,10 +2690,12 @@
 
   function interactiveTargetFor(target) {
     if (!(target instanceof Element)) return false;
-    if (isDrawerOpen && target.closest(".drawer-backdrop")) return true;
+    if ((isDrawerOpen || isDailyOpen) && target.closest(".drawer-backdrop")) {
+      return true;
+    }
     return Boolean(
       target.closest(
-        ".note, .ghost-slot, .composer, .top-handle, .composer-close, .composer-submit, .drawer-trigger, .holding-drawer, #rope-grip",
+        ".note, .ghost-slot, .composer, .top-handle, .composer-close, .composer-submit, .drawer-trigger, .holding-drawer, .daily-trigger, .daily-drawer, #rope-grip",
       ),
     );
   }
@@ -2196,7 +2734,7 @@
     const overUi = Boolean(
       event.target instanceof Element &&
         event.target.closest(
-          "#preview-bar, #inspector, .composer, .note, .ghost-slot, .top-handle, .drawer-trigger, .holding-drawer",
+          "#preview-bar, #inspector, .composer, .note, .ghost-slot, .top-handle, .drawer-trigger, .holding-drawer, .daily-trigger, .daily-drawer",
         ),
     );
     const insideDropZone =
@@ -2221,7 +2759,7 @@
     previewGraceTimer = window.setTimeout(() => {
       previewGraceTimer = null;
       if (destroyed || isElectron || manualPreviewClosed) return;
-      if (composerSlot !== null || isDrawerOpen) return;
+      if (composerSlot !== null || isDrawerOpen || isDailyOpen) return;
       setOpenState(false);
     }, 420);
   }
@@ -2231,7 +2769,8 @@
       if (
         composerSlot === null &&
         dragPointer === null &&
-        !isDrawerOpen
+        !isDrawerOpen &&
+        !isDailyOpen
       ) {
         setInteractive(false);
       }
@@ -2304,6 +2843,7 @@
       if (!data) return;
       applyModel(data);
       applyDrawerPayload(data);
+      if (data.daily) applyDaily(data.daily);
     });
 
     sse.addEventListener("note_added", (event) => {
@@ -2338,6 +2878,15 @@
     sse.addEventListener("drawer_updated", (event) => {
       const data = parseEventData(event);
       if (!applyDrawerPayload(data)) void refreshDrawer();
+    });
+
+    sse.addEventListener("daily_updated", (event) => {
+      const data = parseEventData(event);
+      if (data?.daily) {
+        applyDaily(data.daily);
+      } else if (!applyDaily(data)) {
+        void refreshDaily();
+      }
     });
 
     sse.addEventListener("limit_rejected", (event) => {
@@ -2395,16 +2944,29 @@
       toggleDrawer();
     });
 
+    dailyTrigger?.addEventListener("click", () => {
+      toggleDaily();
+    });
+
     drawerClose?.addEventListener("click", () => {
       closeDrawer();
+    });
+
+    dailyClose?.addEventListener("click", () => {
+      closeDaily();
     });
 
     drawerLip?.addEventListener("click", () => {
       closeDrawer();
     });
 
+    dailyLip?.addEventListener("click", () => {
+      closeDaily();
+    });
+
     drawerBackdrop?.addEventListener("click", () => {
-      closeDrawer();
+      if (isDailyOpen) closeDaily();
+      else if (isDrawerOpen) closeDrawer();
     });
 
     drawerForm?.addEventListener("submit", (event) => {
@@ -2442,6 +3004,63 @@
       const removeButton = target.closest("[data-drawer-remove]");
       if (removeButton) {
         void removeDrawerItem(item, removeButton);
+      }
+    });
+
+    dailyForm?.addEventListener("submit", (event) => {
+      event.preventDefault();
+      void submitDailyForm(dailyForm);
+    });
+
+    dailyForm?.addEventListener("focusin", (event) => {
+      if (!bridge) return;
+      if (
+        event.target instanceof Element &&
+        event.target.closest(".drawer-input")
+      ) {
+        setInteractive(true, true);
+        bridge.focusWindow();
+      }
+    });
+
+    dailyList?.addEventListener("click", (event) => {
+      const target = event.target instanceof Element ? event.target : null;
+      if (!target) return;
+      const itemElement = target.closest(".daily-item");
+      if (!itemElement) return;
+      const item = dailyModel.items.find(
+        (candidate) => candidate.id === itemElement.dataset.dailyId,
+      );
+      if (!item) return;
+
+      const sealButton = target.closest("[data-daily-seal]");
+      if (sealButton) {
+        const status = item.todayStatus === "done" ? "undo" : "done";
+        void checkDailyItem(item, status, sealButton);
+        return;
+      }
+
+      const hangButton = target.closest("[data-daily-hang]");
+      if (hangButton) {
+        void hangDailyItem(item, hangButton);
+        return;
+      }
+
+      const skipButton = target.closest("[data-daily-skip]");
+      if (skipButton) {
+        void checkDailyItem(item, "skip", skipButton);
+        return;
+      }
+
+      const undoButton = target.closest("[data-daily-undo]");
+      if (undoButton) {
+        void checkDailyItem(item, "undo", undoButton);
+        return;
+      }
+
+      const removeButton = target.closest("[data-daily-remove]");
+      if (removeButton) {
+        void removeDailyItem(item, removeButton);
       }
     });
 
@@ -2538,6 +3157,11 @@
         closeComposer();
         return;
       }
+      if (isDailyOpen) {
+        event.preventDefault();
+        closeDaily();
+        return;
+      }
       if (isDrawerOpen) {
         event.preventDefault();
         closeDrawer();
@@ -2583,6 +3207,10 @@
 
     drawerAddButton?.addEventListener("click", () => {
       void addDrawerSampleFromStudio();
+    });
+
+    dailyOpenButton?.addEventListener("click", () => {
+      toggleDaily();
     });
 
     lanesToggleButton?.addEventListener("click", () => {
@@ -2636,6 +3264,12 @@
     if (destroyed) return;
     await refreshDrawer();
     if (destroyed) return;
+    await refreshDaily();
+    if (destroyed) return;
+
+    lastDailyDateKey = dailyModel.dateKey || logicalDateKey();
+    lastDailyRolloverCheckAt = Date.now();
+    updateDailyBadge();
 
     timestampTimer = window.setInterval(refreshTimestamps, 30000);
   }

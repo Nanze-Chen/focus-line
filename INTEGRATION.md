@@ -440,7 +440,82 @@ events.addEventListener("note_completed", (event) => {
 
 ---
 
-## 3. 联调检查表
+## 3. 每日日课（Daily Rituals）
+
+日课是「每天固定要做的小事」模板：每天本地时间 **04:00** 翻页，00:00–03:59 仍算前一天；昨天没做完不会累加成今天的欠账。每项日课有 `todayStatus`（`pending | done | skipped`）、`streak` 连续天数与 `recent7` 最近 7 天节奏点。
+
+### 3.1 REST 端点
+
+| 方法 | 路径 | 用途 |
+| --- | --- | --- |
+| `GET` | `/api/daily` | 今日日课快照（含进度、连续天数、7 天微点） |
+| `POST` | `/api/daily` | 立一项日课模板（`{ title, detail?, source? }`，成功 `201 DAILY_ADDED`） |
+| `DELETE` | `/api/daily/:id` | 删除日课模板（`200 DAILY_REMOVED`） |
+| `POST` | `/api/daily/:id/check` | `{ status?: "done" \| "skip" \| "undo" }`；省略 `status` 时自动切换完成/撤销（`200 DAILY_CHECKED`） |
+| `POST` | `/api/daily/:id/hang` | `{ slot? }` 把日课临时挂上晾衣绳（`201 DAILY_HUNG`；满 3 张返回 `409 CLOTHESLINE_FULL`；已挂着返回 `409 DAILY_ALREADY_HUNG`） |
+
+`GET /api/daily` 快照：
+
+```json
+{
+  "ok": true,
+  "dateKey": "2026-02-14",
+  "rolloverHour": 4,
+  "items": [
+    {
+      "id": "daily_1a2b3c4d",
+      "title": "晨间冥想",
+      "detail": "十分钟，只数呼吸",
+      "source": "manual",
+      "todayStatus": "pending",
+      "streak": 3,
+      "recent7": [
+        { "dateKey": "2026-02-08", "isToday": false, "status": "done" },
+        { "dateKey": "2026-02-14", "isToday": true, "status": "pending" }
+      ],
+      "hungSlot": null
+    }
+  ],
+  "totalCount": 1,
+  "doneCount": 0,
+  "skippedCount": 0,
+  "settledCount": 0,
+  "pendingCount": 1,
+  "allSettled": false,
+  "summaryText": "今日日课 0/1 已落定",
+  "spokenText": "今天还有一项日课没落定：晨间冥想。"
+}
+```
+
+SSE `event: init` 的 payload 现在同时包含 `daily` 快照；任何日课变更还会广播 `event: daily_updated`，内容与 `GET /api/daily` 相同。标记 `done` / `skip` 会顺带取下该日课挂着的便签；`done` 时若暂存纸匣有候补，会自动补位（响应中的 `autoPulledNote`）。
+
+### 3.2 CLI
+
+```powershell
+node .\bin\focus-line.mjs daily
+node .\bin\focus-line.mjs daily add "晨间冥想" --detail "十分钟，只数呼吸"
+node .\bin\focus-line.mjs daily done daily_1a2b3c4d
+node .\bin\focus-line.mjs daily skip daily_1a2b3c4d
+node .\bin\focus-line.mjs daily undo daily_1a2b3c4d
+node .\bin\focus-line.mjs daily hang daily_1a2b3c4d --slot 1
+node .\bin\focus-line.mjs daily remove daily_1a2b3c4d
+```
+
+### 3.3 MCP 工具（Anti-Gravity / Moss）
+
+| 工具 | 用途 |
+| --- | --- |
+| `focus_daily_list` | 今日日课进度、连续天数、最近 7 天状态 |
+| `focus_daily_add` | 立一项每日固定日课 |
+| `focus_daily_check` | 标记 `done` / `skip` / `undo`（省略时默认 `done`） |
+| `focus_daily_hang` | 把未完成的日课临时挂到晾衣绳空位 |
+| `focus_daily_remove` | 删除日课模板 |
+
+调用 `focus_daily_hang` 时同样受 3 张上限约束：满额会返回完整 `CLOTHESLINE_FULL` 提醒，请直接播报 `reminder.spokenText`，不要重试或绕过。
+
+---
+
+## 4. 联调检查表
 
 - [ ] `GET /api/health` 返回 `maxSlots: 3`。
 - [ ] 连续挂 3 张后，第 4 张返回 `409 CLOTHESLINE_FULL`。
@@ -453,7 +528,7 @@ events.addEventListener("note_completed", (event) => {
 
 ---
 
-## 4. 一键 curl 验收
+## 5. 一键 curl 验收
 
 ```bash
 # 1) 查看当前状态
