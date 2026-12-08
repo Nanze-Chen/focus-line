@@ -38,6 +38,13 @@ const USAGE = `Focus-Line 晾衣绳专注便签 CLI
   drawer add <title>        往暂存抽屉添加一件以后要做的事
   drawer pull [id]          把抽屉最前面（或指定 id）的便签挂上晾衣绳
   drawer remove <id>        从暂存抽屉移除一件事
+  daily [list]              查看今日日课（04:00 翻篇）与完成进度
+  daily add <title>         添加一项每日固定任务
+  daily done <id>           把今天的日课标记为完成
+  daily skip <id>           把今天的日课标记为跳过（不算欠账）
+  daily undo <id>           撤销今天的状态
+  daily hang <id>           把日课临时挂到晾衣绳空位
+  daily remove <id>         删除日课模板
   peek                      触发桌面晾衣绳预览
   history                   查看最近的完成历史
   help                      显示本帮助
@@ -57,6 +64,13 @@ drawer add 选项:
   --color <color>           cream | sage | apricot
 
 drawer pull 选项:
+  --slot <1|2|3>            指定空位；已占用时自动选择最小空位
+
+daily add 选项:
+  --detail <text>           说明（最多 200 字）
+  --source <name>           来源（默认 manual）
+
+daily hang 选项:
   --slot <1|2|3>            指定空位；已占用时自动选择最小空位
 
 全局选项:
@@ -298,6 +312,48 @@ function parseDrawerPullArgs(args) {
   return { id, slot: parsed.slot };
 }
 
+function parseDailyAddArgs(args) {
+  const { parsed, positionals } = parseKeyOptions(args, ["detail", "source"]);
+  const title = positionals.join(" ").trim();
+
+  if (!title) {
+    throw new CliError(
+      'daily add 需要一个标题，例如：focus-line daily add "晨间冥想"',
+    );
+  }
+
+  return {
+    title,
+    detail: typeof parsed.detail === "string" ? parsed.detail : undefined,
+    source: typeof parsed.source === "string" ? parsed.source : undefined,
+  };
+}
+
+function parseDailyTargetArg(args, subcommand) {
+  if (args.length !== 1) {
+    throw new CliError(`daily ${subcommand} 需要一个日课 id`);
+  }
+  return args[0];
+}
+
+function parseDailyHangArgs(args) {
+  const { parsed, positionals } = parseKeyOptions(args, ["slot"]);
+
+  if (positionals.length !== 1) {
+    throw new CliError("daily hang 需要一个日课 id");
+  }
+
+  if (parsed.slot !== undefined) {
+    const slot = Number(parsed.slot);
+    if (!Number.isInteger(slot) || slot < 1 || slot > MAX_SLOTS) {
+      throw new CliError("--slot 必须是 1、2 或 3");
+    }
+    parsed.slot = slot;
+  }
+
+  return { id: positionals[0], slot: parsed.slot };
+}
+
 function parseHistoryArgs(args) {
   let limit = 20;
   for (let index = 0; index < args.length; index += 1) {
@@ -517,6 +573,101 @@ function formatDrawerRemoved(result) {
     .concat("\n");
 }
 
+function dailyStatusLabel(status) {
+  if (status === "done") return "已完成";
+  if (status === "skipped") return "今天跳过";
+  return "待完成";
+}
+
+function dailyDot(status) {
+  if (status === "done") return "●";
+  if (status === "skipped") return "○";
+  if (status === "pending") return "◐";
+  return "·";
+}
+
+function formatDailyList(result) {
+  if (!result.ok) return errorText(result);
+  const lines = [
+    `今日日课（${result.dateKey} · ${result.rolloverHour}:00 翻篇）`,
+  ];
+
+  if (!result.items || result.items.length === 0) {
+    lines.push("  （还没有日课）");
+  } else {
+    for (const item of result.items) {
+      const streak = item.streak > 0 ? ` · 连续 ${item.streak} 天` : "";
+      const hung = item.hungSlot ? ` · 挂在 ${item.hungSlot} 号位` : "";
+      lines.push(`  ${item.id}`);
+      lines.push(
+        `    ${item.title}  · ${dailyStatusLabel(item.todayStatus)}${streak}${hung}`,
+      );
+      if (item.detail) lines.push(`      ${item.detail}`);
+      if (Array.isArray(item.recent7) && item.recent7.length > 0) {
+        lines.push(
+          `      最近 7 天：${item.recent7.map((day) => dailyDot(day.status)).join("")}`,
+        );
+      }
+    }
+  }
+
+  lines.push(
+    `进度：完成 ${result.doneCount}，跳过 ${result.skippedCount}，待完成 ${result.pendingCount} / 共 ${result.totalCount}`,
+  );
+  if (result.summaryText) lines.push(result.summaryText);
+  return `${lines.join("\n")}\n`;
+}
+
+function formatDailyAdded(result) {
+  if (!result.ok) return errorText(result);
+  return [
+    result.agentMessage || `已添加日课「${result.item.title}」。`,
+    `今日日课共 ${result.daily.totalCount} 项。`,
+  ]
+    .join("\n")
+    .concat("\n");
+}
+
+function formatDailyChecked(result) {
+  if (!result.ok) return errorText(result);
+  const lines = [
+    result.agentMessage || `日课「${result.item.title}」已更新。`,
+  ];
+  if (result.autoPulledNote) {
+    lines.push(
+      `活动便签已同步取下，抽屉里的「${result.autoPulledNote.title}」已补到 ${result.autoPulledNote.slot} 号位。`,
+    );
+  } else if (result.item.hungNote) {
+    lines.push(`这张日课仍挂在 ${result.item.hungSlot} 号位。`);
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+function formatDailyHung(result) {
+  if (!result.ok && result.code !== "CLOTHESLINE_FULL") {
+    return errorText(result);
+  }
+  if (result.code === "CLOTHESLINE_FULL") {
+    return formatFullReminder(result.reminder, result.attemptedTask);
+  }
+  return [
+    result.agentMessage || `已把日课「${result.item.title}」挂到晾衣绳上。`,
+    `当前 ${result.count}/${result.maxSlots}，剩余空位：${result.remainingSlots}`,
+  ]
+    .join("\n")
+    .concat("\n");
+}
+
+function formatDailyRemoved(result) {
+  if (!result.ok) return errorText(result);
+  return [
+    `已删除日课模板「${result.item.title}」。`,
+    `今日日课还剩 ${result.daily.totalCount} 项。`,
+  ]
+    .join("\n")
+    .concat("\n");
+}
+
 async function runList(options) {
   const result = await callWithFallback(
     options,
@@ -707,6 +858,106 @@ async function runDrawer(options, args) {
   }
 }
 
+async function runDaily(options, args) {
+  const subcommand = args[0] || "list";
+
+  switch (subcommand) {
+    case "list":
+      if (args.length > 1) throw new CliError("daily list 不接受额外参数");
+      return runDailyList(options);
+    case "add":
+      return runDailyAdd(options, args.slice(1));
+    case "done":
+      return runDailyCheck(options, args.slice(1), "done");
+    case "skip":
+      return runDailyCheck(options, args.slice(1), "skip");
+    case "undo":
+      return runDailyCheck(options, args.slice(1), "undo");
+    case "hang":
+      return runDailyHang(options, args.slice(1));
+    case "remove":
+      return runDailyRemove(options, args.slice(1));
+    default:
+      throw new CliError(`未知 daily 子命令：${subcommand}`);
+  }
+}
+
+async function runDailyList(options) {
+  const result = await callWithFallback(
+    options,
+    () => httpJson(options.port, "/api/daily"),
+    () => localStore(options).listDaily(),
+  );
+  return { result, human: formatDailyList(result) };
+}
+
+async function runDailyAdd(options, args) {
+  const parsed = parseDailyAddArgs(args);
+  const payload = {
+    title: parsed.title,
+    detail: parsed.detail,
+    source: parsed.source,
+  };
+
+  const result = await callWithFallback(
+    options,
+    () => httpJson(options.port, "/api/daily", { method: "POST", body: payload }),
+    () => localStore(options).addDaily(payload),
+  );
+
+  return { result, human: formatDailyAdded(result) };
+}
+
+async function runDailyCheck(options, args, status) {
+  const id = parseDailyTargetArg(args, status);
+  const payload = { status };
+
+  const result = await callWithFallback(
+    options,
+    () =>
+      httpJson(
+        options.port,
+        `/api/daily/${encodeURIComponent(id)}/check`,
+        { method: "POST", body: payload },
+      ),
+    () => localStore(options).checkDaily(id, payload),
+  );
+
+  return { result, human: formatDailyChecked(result) };
+}
+
+async function runDailyHang(options, args) {
+  const { id, slot } = parseDailyHangArgs(args);
+  const payload = slot === undefined ? {} : { slot };
+
+  const result = await callWithFallback(
+    options,
+    () =>
+      httpJson(options.port, `/api/daily/${encodeURIComponent(id)}/hang`, {
+        method: "POST",
+        body: payload,
+      }),
+    () => localStore(options).hangDaily(id, payload),
+  );
+
+  return { result, human: formatDailyHung(result) };
+}
+
+async function runDailyRemove(options, args) {
+  const id = parseDailyTargetArg(args, "remove");
+
+  const result = await callWithFallback(
+    options,
+    () =>
+      httpJson(options.port, `/api/daily/${encodeURIComponent(id)}`, {
+        method: "DELETE",
+      }),
+    () => localStore(options).removeDaily(id),
+  );
+
+  return { result, human: formatDailyRemoved(result) };
+}
+
 async function runPeek(options, args) {
   if (args.length !== 0) {
     throw new CliError("peek 不接受额外参数");
@@ -756,6 +1007,8 @@ async function dispatch(options) {
       return runPark(options, args);
     case "drawer":
       return runDrawer(options, args);
+    case "daily":
+      return runDaily(options, args);
     case "history":
       return runHistory(options, args);
     case "peek":

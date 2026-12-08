@@ -35,6 +35,7 @@ const STORE_EVENTS = [
   "limit_rejected",
   "drawer_updated",
   "note_parked",
+  "daily_updated",
 ];
 
 const MIME_TYPES = {
@@ -210,6 +211,29 @@ function buildSchema({ host, port }) {
       reason: "暂时卡住，先腾出专注位",
     },
   ];
+
+  const sampleDaily = {
+    id: "daily_1a2b3c4d",
+    title: "晨间冥想",
+    detail: "十分钟，做完就收工",
+    source: "manual",
+    createdAt: "2025-01-01T09:00:00.000Z",
+    completedDates: [],
+    skippedDates: [],
+    todayStatus: "pending",
+    hungNote: null,
+    hungSlot: null,
+    streak: 0,
+    recent7: [
+      { dateKey: "2024-12-27", isToday: false, status: "missed" },
+      { dateKey: "2024-12-28", isToday: false, status: "missed" },
+      { dateKey: "2024-12-29", isToday: false, status: "missed" },
+      { dateKey: "2024-12-30", isToday: false, status: "missed" },
+      { dateKey: "2024-12-31", isToday: false, status: "missed" },
+      { dateKey: "2025-01-01", isToday: false, status: "missed" },
+      { dateKey: "2025-01-02", isToday: true, status: "pending" },
+    ],
+  };
 
   const limitRejection = {
     ok: false,
@@ -455,9 +479,98 @@ function buildSchema({ host, port }) {
       },
       {
         method: "GET",
+        path: "/api/daily",
+        description:
+          "列出今日日课（每日固定任务），包含 todayStatus、streak、recent7 七日渐微点与 04:00 逻辑日。",
+        response: {
+          ok: true,
+          dateKey: "2025-01-02",
+          rolloverHour: 4,
+          items: [sampleDaily],
+          totalCount: 1,
+          doneCount: 0,
+          skippedCount: 0,
+          settledCount: 0,
+          pendingCount: 1,
+          allSettled: false,
+          summaryText: "2025-01-02 共有 1 项日课……",
+          spokenText: "今天有1项日课……",
+        },
+      },
+      {
+        method: "POST",
+        path: "/api/daily",
+        description:
+          "新增一项每日固定任务。日课每天自动重置，不累积昨天的欠账。",
+        request: {
+          contentType: "application/json",
+          body: {
+            title: "晨间冥想",
+            detail: "十分钟",
+            source: "manual",
+          },
+          required: ["title"],
+        },
+        statuses: { 201: "DAILY_ADDED", 400: "INVALID_INPUT" },
+      },
+      {
+        method: "PATCH",
+        path: "/api/daily/:id",
+        description:
+          "更新日课的 title / detail；若该日课正挂在晾衣绳上，会同步更新对应便签。",
+        request: {
+          contentType: "application/json",
+          body: { title: "新的标题", detail: "新的说明" },
+        },
+        statuses: {
+          200: "DAILY_UPDATED",
+          400: "INVALID_INPUT",
+          404: "DAILY_NOT_FOUND",
+        },
+      },
+      {
+        method: "DELETE",
+        path: "/api/daily/:id",
+        description:
+          "删除日课模板；已挂在晾衣绳上的对应便签会保留，但解除日课联动。",
+        statuses: { 200: "DAILY_REMOVED", 404: "DAILY_NOT_FOUND" },
+      },
+      {
+        method: "POST",
+        path: "/api/daily/:id/check",
+        description:
+          "标记日课为 done / skip / undo（省略 status 时自动切换）。日课完成或跳过时，会同步取下挂在晾衣绳上的联动便签；done 时若抽屉非空还会自动补位。",
+        request: {
+          contentType: "application/json",
+          body: { status: "done" },
+          status: { enum: ["done", "skip", "undo"] },
+        },
+        statuses: {
+          200: "DAILY_CHECKED",
+          400: "INVALID_INPUT",
+          404: "DAILY_NOT_FOUND",
+        },
+      },
+      {
+        method: "POST",
+        path: "/api/daily/:id/hang",
+        description:
+          "把未完成的日课临时挂到晾衣绳的空位；仍严格限制最多 3 张便签。",
+        request: {
+          contentType: "application/json",
+          body: { slot: 1 },
+        },
+        statuses: {
+          201: "DAILY_HUNG",
+          404: "DAILY_NOT_FOUND",
+          409: "DAILY_ALREADY_HUNG | CLOTHESLINE_FULL",
+        },
+      },
+      {
+        method: "GET",
         path: "/api/events",
         description:
-          "SSE 事件流。连接后先收到 event: init（包含 notes 与 drawer），之后接收 note_added、note_completed、note_removed、note_updated、limit_rejected、drawer_updated、note_parked、ui_peek。",
+          "SSE 事件流。连接后先收到 event: init（包含 notes、drawer 与 daily），之后接收 note_added、note_completed、note_removed、note_updated、limit_rejected、drawer_updated、note_parked、daily_updated、ui_peek。",
         contentType: "text/event-stream; charset=utf-8",
       },
       {
@@ -491,6 +604,21 @@ function buildSchema({ host, port }) {
         source: "string (manual|antigravity|moss|...)",
         parkedAt: "ISO-8601 string",
         reason: "string, 0..120 chars after trim",
+      },
+      dailyItem: {
+        id: "string (daily_xxxxxxxx)",
+        title: "string, 1..80 chars after trim",
+        detail: "string, 0..200 chars after trim",
+        source: "string (manual|antigravity|moss|...)",
+        createdAt: "ISO-8601 string",
+        completedDates: "string[] local YYYY-MM-DD, capped to the latest 60",
+        skippedDates: "string[] local YYYY-MM-DD, capped to the latest 60",
+        todayStatus: "pending|done|skipped",
+        hungNote: "active note or null",
+        hungSlot: "1|2|3|null",
+        streak: "integer: consecutive done days, skipped days bridge without adding",
+        recent7:
+          "Array<{ dateKey, isToday, status: done|skipped|pending|missed }> (oldest -> today)",
       },
     },
     contracts: {
@@ -534,6 +662,16 @@ function buildSchema({ host, port }) {
         code: "DRAWER_EMPTY",
         description: "暂存抽屉为空，无法 pull。",
       },
+      DAILY_NOT_FOUND: {
+        httpStatus: 404,
+        code: "DAILY_NOT_FOUND",
+        description: "找不到对应 id 的日课。",
+      },
+      DAILY_ALREADY_HUNG: {
+        httpStatus: 409,
+        code: "DAILY_ALREADY_HUNG",
+        description: "这项日课已经挂在晾衣绳上了，不能重复挂。",
+      },
       CLOTHESLINE_FULL: {
         httpStatus: 409,
         code: "CLOTHESLINE_FULL",
@@ -549,6 +687,7 @@ function buildSchema({ host, port }) {
       "limit_rejected",
       "drawer_updated",
       "note_parked",
+      "daily_updated",
       "ui_peek",
     ],
   };
@@ -642,13 +781,14 @@ export function createApiServer({
     req.on("aborted", cleanup);
 
     try {
-      const [initial, drawer] = await Promise.all([
+      const [initial, drawer, daily] = await Promise.all([
         store.listNotes(),
         store.listDrawer(),
+        store.listDaily(),
       ]);
       if (!res.writableEnded && !res.destroyed) {
         res.write(
-          `event: init\ndata: ${JSON.stringify({ ...initial, drawer })}\n\n`,
+          `event: init\ndata: ${JSON.stringify({ ...initial, drawer, daily })}\n\n`,
         );
       }
     } catch (error) {
@@ -893,6 +1033,55 @@ export function createApiServer({
         }),
       );
       return;
+    }
+
+    if (pathname === "/api/daily") {
+      if (method === "GET") {
+        sendJson(res, 200, await store.listDaily());
+        return;
+      }
+      if (method === "POST") {
+        const body = await readJsonBody(req);
+        const result = await store.addDaily(body);
+        sendJson(res, result.status || (result.ok ? 201 : 400), result);
+        return;
+      }
+      return methodNotAllowed(res, "GET, POST");
+    }
+
+    const dailyCheckMatch = pathname.match(/^\/api\/daily\/([^/]+)\/check$/);
+    if (dailyCheckMatch) {
+      if (method !== "POST") return methodNotAllowed(res, "POST");
+      const body = await readJsonBody(req);
+      const result = await store.checkDaily(dailyCheckMatch[1], body);
+      sendJson(res, result.status || (result.ok ? 200 : 400), result);
+      return;
+    }
+
+    const dailyHangMatch = pathname.match(/^\/api\/daily\/([^/]+)\/hang$/);
+    if (dailyHangMatch) {
+      if (method !== "POST") return methodNotAllowed(res, "POST");
+      const body = await readJsonBody(req);
+      const result = await store.hangDaily(dailyHangMatch[1], body);
+      sendJson(res, result.status || (result.ok ? 201 : 400), result);
+      return;
+    }
+
+    const dailyItemMatch = pathname.match(/^\/api\/daily\/([^/]+)$/);
+    if (dailyItemMatch) {
+      const target = dailyItemMatch[1];
+      if (method === "PATCH") {
+        const body = await readJsonBody(req);
+        const result = await store.updateDaily(target, body);
+        sendJson(res, result.status || (result.ok ? 200 : 400), result);
+        return;
+      }
+      if (method === "DELETE") {
+        const result = await store.removeDaily(target);
+        sendJson(res, result.status || (result.ok ? 200 : 400), result);
+        return;
+      }
+      return methodNotAllowed(res, "PATCH, DELETE");
     }
 
     if (pathname === "/api/drawer") {

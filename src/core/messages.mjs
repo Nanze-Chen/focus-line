@@ -232,3 +232,197 @@ export function buildCompletedMessage({
 
   return { agentMessage, spokenText };
 }
+
+// ---------------------------------------------------------------------------
+// Daily rituals (今日日课)
+// ---------------------------------------------------------------------------
+
+function dailyTitle(item) {
+  return item && item.title ? item.title : "这项日课";
+}
+
+/**
+ * Build the confirmation messages after adding a daily ritual template.
+ *
+ * @param {{ item?: object, totalCount?: number }} input
+ * @returns {{ agentMessage: string, spokenText: string }}
+ */
+export function buildDailyAddedMessage({ item = {}, totalCount = 0 } = {}) {
+  const title = dailyTitle(item);
+  const safeCount = Math.max(0, Number(totalCount) || 0);
+
+  const agentMessage =
+    `已把「${title}」加入今日日课，现在一共有 ${safeCount} 项固定任务。` +
+    "日课是每天都会回来的小习惯，不做完也不欠账：每天凌晨 4 点自动翻篇，昨天没做不会滚成今天的负担。" +
+    "请提醒用户只把它当作今天的其中一件小事，完成一项算一项，不要为了全勤而一次塞进太多日课。";
+
+  const spokenText =
+    safeCount <= 1
+      ? `好，把${title}加进今日日课了。每天凌晨四点会自动翻篇，昨天没做也不会累到今天，今天做一件算一件。`
+      : `好，把${title}加进今日日课了。现在一共有${safeCount}项日课，每天凌晨四点自动翻篇，不用背昨天的债，今天做一件算一件。`;
+
+  return { agentMessage, spokenText };
+}
+
+/**
+ * Build the messages after marking a daily ritual done, skipped or undone.
+ *
+ * @param {{ item?: object, status?: "done"|"skip"|"undo", doneCount?: number, skippedCount?: number, totalCount?: number, pendingCount?: number, autoPulledNote?: object|null }} input
+ * @returns {{ agentMessage: string, spokenText: string }}
+ */
+export function buildDailyCheckedMessage({
+  item = {},
+  status = "done",
+  doneCount = 0,
+  skippedCount = 0,
+  totalCount = 0,
+  pendingCount = 0,
+  autoPulledNote = null,
+} = {}) {
+  const title = dailyTitle(item);
+  const safeDone = Math.max(0, Number(doneCount) || 0);
+  const safeSkipped = Math.max(0, Number(skippedCount) || 0);
+  const safeTotal = Math.max(0, Number(totalCount) || 0);
+  const safePending = Math.max(0, Number(pendingCount) || 0);
+  const settled = safeDone + safeSkipped;
+
+  let actionAgent;
+  let actionSpoken;
+  if (status === "skip") {
+    actionAgent = `「${title}」今天标记为跳过，不算欠账，也不会打断连续记录。`;
+    actionSpoken = `${title}今天就先跳过，没关系，这不算欠账，也不会把连续记录打断。`;
+  } else if (status === "undo") {
+    actionAgent = `「${title}」今天的状态已经撤销，重新回到待完成。`;
+    actionSpoken = `${title}今天的状态已经撤销了，重新放回待完成里，想做的时候再做。`;
+  } else {
+    actionAgent = `「${title}」今天已经完成，真棒。`;
+    actionSpoken = `${title}今天完成了，真棒。`;
+  }
+
+  const progressAgent =
+    safeTotal === 0
+      ? ""
+      : `今天的日课进度：已完成 ${safeDone} 项，跳过 ${safeSkipped} 项，已结算 ${settled}/${safeTotal}，还剩 ${safePending} 项待完成。`;
+  const progressSpoken =
+    safeTotal === 0
+      ? ""
+      : safePending === 0
+        ? `今天${safeTotal}项日课都已经有结果了，可以安心收工。`
+        : `今天已经完成${safeDone}项，跳过${safeSkipped}项，还剩${safePending}项，一件一件来就好。`;
+
+  const autoAgent = autoPulledNote
+    ? `晾衣绳上空出的位置已经自动补上「${autoPulledNote.title || "抽屉里的一件"}」。`
+    : "";
+  const autoSpoken = autoPulledNote
+    ? `晾衣绳空出来的位置，已经自动补上${autoPulledNote.title || "抽屉里的一件"}。`
+    : "";
+
+  const agentMessage =
+    `${actionAgent}${progressAgent}${autoAgent}` +
+    "请用温和的语气肯定用户：日课只看今天，不追昨天的债；今天没做完的，明天从零开始，不会越滚越多。";
+
+  const spokenText =
+    `${actionSpoken}${progressSpoken}${autoSpoken}` +
+    (safePending === 0 ? "" : "不用急着一次做完，今天做一件算一件。");
+
+  return { agentMessage, spokenText };
+}
+
+/**
+ * Build the confirmation messages after hanging a daily ritual onto the line.
+ *
+ * @param {{ item?: object, note?: object, count?: number, maxSlots?: number, remainingSlots?: number }} input
+ * @returns {{ agentMessage: string, spokenText: string }}
+ */
+export function buildDailyHungMessage({
+  item = {},
+  note = {},
+  count = 0,
+  maxSlots = DEFAULT_MAX_SLOTS,
+  remainingSlots = Math.max(0, maxSlots - count),
+} = {}) {
+  const title = dailyTitle(item);
+  const slot = note && note.slot != null ? note.slot : "?";
+  const safeRemaining = Math.max(0, Number(remainingSlots) || 0);
+
+  const agentMessage =
+    `已把今日日课「${title}」挂到 ${slot} 号位，作为一张临时的专注便签。` +
+    `晾衣绳当前 ${count}/${maxSlots}，还剩 ${safeRemaining} 个空位。` +
+    "这张便签和日课是双向联动的：完成便签会自动把今天的日课标记为完成；在日课里勾选完成或跳过，也会把这张便签取下来。" +
+    "请提醒用户现在只需专注这一件，不要因为它是日课就顺便把其他日课也一起挂上来。";
+
+  const spokenText =
+    `好，把今天的日课${title}挂到第${slot}号位了。` +
+    `现在晾衣绳上有${count}件，还剩${safeRemaining}个空位。` +
+    "完成这张便签，今天的日课就会自动记上一次；先专心做这一件就好。";
+
+  return { agentMessage, spokenText };
+}
+
+/**
+ * Build the natural summary shown/spoken when listing today's daily rituals.
+ *
+ * @param {{ dateKey?: string, items?: object[], totalCount?: number, doneCount?: number, skippedCount?: number, pendingCount?: number, allSettled?: boolean }} input
+ * @returns {{ summaryText: string, spokenText: string }}
+ */
+export function buildDailyListSummary({
+  dateKey = "",
+  items = [],
+  totalCount = 0,
+  doneCount = 0,
+  skippedCount = 0,
+  pendingCount = 0,
+  allSettled = false,
+} = {}) {
+  const label = dateKey || "今天";
+  const safeTotal = Math.max(0, Number(totalCount) || 0);
+  const safeDone = Math.max(0, Number(doneCount) || 0);
+  const safeSkipped = Math.max(0, Number(skippedCount) || 0);
+  const safePending = Math.max(0, Number(pendingCount) || 0);
+  const list = Array.isArray(items) ? items : [];
+
+  if (safeTotal === 0) {
+    return {
+      summaryText:
+        `${label} 还没有日课。日课是每天固定回来的小习惯，可以添加一两条真正重要的，不要一次塞满。` +
+        "凌晨 4 点之前都算前一天，所以现在看到的是同一个逻辑日。",
+      spokenText:
+        "今天还没有安排日课。日课不用多，挑一两件真正想每天坚持的小事就好，凌晨四点之前都还算前一天。",
+    };
+  }
+
+  if (allSettled) {
+    return {
+      summaryText:
+        `${label} 的 ${safeTotal} 项日课都已结算：完成 ${safeDone} 项，跳过 ${safeSkipped} 项，暂时没有待完成的了。` +
+        "日课只看今天，明天会从零开始，不会把今天的成绩或欠账滚到明天。",
+      spokenText:
+        `今天${safeTotal}项日课都已经有结果了，完成了${safeDone}项，跳过${safeSkipped}项。` +
+        "今天就算圆满了，明天会自动从零开始，不用背着今天的账。",
+    };
+  }
+
+  const pendingTitles = list
+    .filter((item) => item && item.todayStatus === "pending")
+    .map((item) => (item.title ? `「${item.title}」` : ""))
+    .filter(Boolean)
+    .slice(0, 3);
+
+  const pendingLabel =
+    pendingTitles.length > 0
+      ? `待完成的是${pendingTitles.join("、")}${safePending > pendingTitles.length ? " 等" : ""}。`
+      : "";
+
+  return {
+    summaryText:
+      `${label} 共有 ${safeTotal} 项日课：已完成 ${safeDone} 项，跳过 ${safeSkipped} 项，还剩 ${safePending} 项待完成。` +
+      pendingLabel +
+      "日课不追昨天的债，今天没做完的，明天会重新从零开始，不会越滚越多。",
+    spokenText:
+      `今天有${safeTotal}项日课，已经完成${safeDone}项，跳过${safeSkipped}项，还剩${safePending}项。` +
+      (pendingTitles.length > 0
+        ? `接下来可以做${pendingTitles.map((title) => title.replace(/[「」]/g, "")).join("、")}。`
+        : "") +
+      "不用着急，今天做一件算一件，明天自动从零开始。",
+  };
+}

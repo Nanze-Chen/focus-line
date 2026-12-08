@@ -18,6 +18,10 @@ import {
   buildAddedMessage,
   buildCompletedMessage,
   buildCompletedWithAutoPullMessage,
+  buildDailyAddedMessage,
+  buildDailyCheckedMessage,
+  buildDailyHungMessage,
+  buildDailyListSummary,
   buildDrawerAddedMessage,
   buildFullReminder,
   buildParkedMessage,
@@ -26,6 +30,9 @@ import {
 export const MAX_SLOTS = 3;
 export const VALID_COLORS = ["cream", "sage", "apricot"];
 export const DEFAULT_SLOT_COLORS = { 1: "cream", 2: "sage", 3: "apricot" };
+
+export const DAILY_ROLLOVER_HOUR = 4;
+export const DAILY_DATE_LIMIT = 60;
 
 const HISTORY_LIMIT = 100;
 const TITLE_MAX = 80;
@@ -68,6 +75,73 @@ function cloneNote(note) {
   return { ...note };
 }
 
+function toTimestamp(value) {
+  if (value instanceof Date) {
+    const time = value.getTime();
+    return Number.isFinite(time) ? time : Date.now();
+  }
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? value : Date.now();
+  }
+  if (typeof value === "string") {
+    const parsed = Date.parse(value);
+    return Number.isFinite(parsed) ? parsed : Date.now();
+  }
+  return Date.now();
+}
+
+function formatLocalDateKey(date) {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+}
+
+/**
+ * Compute the logical day for a timestamp using the 04:00 local rollover.
+ * 00:00 ~ 03:59 local time still belongs to the previous calendar day.
+ *
+ * @param {Date|string|number} [now]
+ * @param {number} [rolloverHour]
+ * @returns {string} local `YYYY-MM-DD`
+ */
+export function getLogicalDateKey(now = new Date(), rolloverHour = DAILY_ROLLOVER_HOUR) {
+  const numericHour = Number(rolloverHour);
+  const hour = Number.isFinite(numericHour) ? numericHour : DAILY_ROLLOVER_HOUR;
+  const shifted = new Date(toTimestamp(now) - hour * 3600_000);
+  return formatLocalDateKey(shifted);
+}
+
+/**
+ * Shift a local date key by whole calendar days. Using the local Date
+ * constructor keeps DST transitions from breaking 7-day and streak math.
+ *
+ * @param {string} dateKey
+ * @param {number} deltaDays
+ * @returns {string} local `YYYY-MM-DD`
+ */
+export function shiftDateKey(dateKey, deltaDays = 0) {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(dateKey));
+  if (!match) return String(dateKey);
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const numericDelta = Number(deltaDays);
+  const delta = Number.isFinite(numericDelta) ? numericDelta : 0;
+  return formatLocalDateKey(new Date(year, month - 1, day + delta));
+}
+
+function normalizeDateList(value) {
+  if (!Array.isArray(value)) return [];
+  const unique = new Set();
+  for (const entry of value) {
+    if (typeof entry === "string" && /^\d{4}-\d{2}-\d{2}$/.test(entry)) {
+      unique.add(entry);
+    }
+  }
+  return [...unique].sort().slice(-DAILY_DATE_LIMIT);
+}
+
 export class FocusStore extends EventEmitter {
   /**
    * @param {{ dataDir?: string }} [options]
@@ -83,10 +157,12 @@ export class FocusStore extends EventEmitter {
     this.notesFile = path.join(this.dataDir, "notes.json");
     this.historyFile = path.join(this.dataDir, "history.json");
     this.drawerFile = path.join(this.dataDir, "drawer.json");
+    this.dailyFile = path.join(this.dataDir, "daily.json");
 
     this.notes = [];
     this.history = [];
     this.drawer = [];
+    this.daily = [];
 
     this._queue = Promise.resolve();
     this._loadPromise = null;
@@ -120,6 +196,501 @@ export class FocusStore extends EventEmitter {
       return { ok: true, items: drawer.items, count: drawer.count };
     });
   }
+
+  // ---------------------------------------------------------------------------
+  // Daily rituals (今日日课)
+  // ---------------------------------------------------------------------------
+
+  async listDaily({ now } = {}) {
+    return this._withLock(async () => {
+      await this._ensureLoaded();
+      return this._dailySnapshot(getLogicalDateKey(now));
+    });
+  }
+
+  async addDaily(input = {}) {
+    return this._withLock(async () => {
+      await this._ensureLoaded();
+
+      const { title, detail = "", source = "manual", now } =
+        input && typeof input === "object" && !Array.isArray(input) ? input : {};
+
+      if (typeof title !== "string") {
+        return invalidInput("title 必须是非空字符串");
+      }
+      const cleanTitle = title.trim();
+      if (cleanTitle.length === 0) {
+        return invalidInput("title 不能为空");
+      }
+      if (cleanTitle.length > TITLE_MAX) {
+        return invalidInput(`title 最多 ${TITLE_MAX} 个字符`);
+      }
+
+      if (detail !== undefined && detail !== null && typeof detail !== "string") {
+        return invalidInput("detail 必须是字符串");
+      }
+      const cleanDetail = typeof detail === "string" ? detail.trim() : "";
+      if (cleanDetail.length > DETAIL_MAX) {
+        return invalidInput(`detail 最多 ${DETAIL_MAX} 个字符`);
+      }
+
+      const cleanSource =
+        typeof source === "string" && source.trim().length > 0
+          ? source.trim()
+          : "manual";
+
+      const item = {
+        id: this._newDailyId(),
+        title: cleanTitle,
+        detail: cleanDetail,
+        source: cleanSource,
+        createdAt: new Date().toISOString(),
+        completedDates: [],
+        skippedDates: [],
+      };
+
+      this.daily.push(item);
+
+      try {
+        await this._persistDaily();
+      } catch (error) {
+        this.daily = this.daily.filter((candidate) => candidate.id !== item.id);
+        throw error;
+      }
+
+      const snapshot = this._dailySnapshot(getLogicalDateKey(now));
+      const enriched = snapshot.items.find((entry) => entry.id === item.id);
+      const { agentMessage, spokenText } = buildDailyAddedMessage({
+        item: enriched,
+        totalCount: snapshot.totalCount,
+      });
+
+      this.emit("daily_updated", snapshot);
+
+      return {
+        ok: true,
+        status: 201,
+        code: "DAILY_ADDED",
+        item: enriched,
+        daily: snapshot,
+        agentMessage,
+        spokenText,
+      };
+    });
+  }
+
+  async updateDaily(id, input = {}) {
+    return this._withLock(async () => {
+      await this._ensureLoaded();
+
+      if (!input || typeof input !== "object" || Array.isArray(input)) {
+        return invalidInput("更新内容必须是一个对象");
+      }
+
+      const index = this._findDailyIndex(id);
+      if (index === -1) {
+        return this._dailyNotFound(id);
+      }
+
+      const current = this.daily[index];
+      const next = {
+        ...current,
+        completedDates: [...current.completedDates],
+        skippedDates: [...current.skippedDates],
+      };
+      const { title, detail, now } = input;
+
+      if (title !== undefined) {
+        if (typeof title !== "string") {
+          return invalidInput("title 必须是字符串");
+        }
+        const cleanTitle = title.trim();
+        if (cleanTitle.length === 0) {
+          return invalidInput("title 不能为空");
+        }
+        if (cleanTitle.length > TITLE_MAX) {
+          return invalidInput(`title 最多 ${TITLE_MAX} 个字符`);
+        }
+        next.title = cleanTitle;
+      }
+
+      if (detail !== undefined) {
+        if (detail !== null && typeof detail !== "string") {
+          return invalidInput("detail 必须是字符串");
+        }
+        const cleanDetail = typeof detail === "string" ? detail.trim() : "";
+        if (cleanDetail.length > DETAIL_MAX) {
+          return invalidInput(`detail 最多 ${DETAIL_MAX} 个字符`);
+        }
+        next.detail = cleanDetail;
+      }
+
+      this.daily[index] = next;
+
+      const linkedNotes = this.notes.filter((note) => note.dailyId === id);
+      const noteChanged = linkedNotes.length > 0 && (title !== undefined || detail !== undefined);
+      for (const note of linkedNotes) {
+        if (title !== undefined) note.title = next.title;
+        if (detail !== undefined) note.detail = next.detail;
+      }
+
+      try {
+        await this._persistDaily();
+        if (noteChanged) await this._persistNotes();
+      } catch (error) {
+        this.daily[index] = current;
+        throw error;
+      }
+
+      if (noteChanged) {
+        for (const note of linkedNotes) {
+          this.emit("note_updated", {
+            note: cloneNote(note),
+            state: this._state(),
+          });
+        }
+      }
+
+      const dateKey = getLogicalDateKey(now);
+      const snapshot = this._dailySnapshot(dateKey);
+      this.emit("daily_updated", snapshot);
+
+      return {
+        ok: true,
+        status: 200,
+        code: "DAILY_UPDATED",
+        item: snapshot.items.find((entry) => entry.id === id) || null,
+        daily: snapshot,
+      };
+    });
+  }
+
+  async removeDaily(id, { now } = {}) {
+    return this._withLock(async () => {
+      await this._ensureLoaded();
+
+      const index = this._findDailyIndex(id);
+      if (index === -1) {
+        return this._dailyNotFound(id);
+      }
+
+      const [removed] = this.daily.splice(index, 1);
+      const linkedNotes = this.notes.filter((note) => note.dailyId === id);
+      for (const note of linkedNotes) {
+        note.dailyId = null;
+      }
+
+      try {
+        await this._persistDaily();
+        if (linkedNotes.length > 0) await this._persistNotes();
+      } catch (error) {
+        this.daily.splice(index, 0, removed);
+        throw error;
+      }
+
+      for (const note of linkedNotes) {
+        this.emit("note_updated", {
+          note: cloneNote(note),
+          state: this._state(),
+        });
+      }
+
+      const snapshot = this._dailySnapshot(getLogicalDateKey(now));
+      this.emit("daily_updated", snapshot);
+
+      return {
+        ok: true,
+        status: 200,
+        code: "DAILY_REMOVED",
+        item: {
+          ...removed,
+          completedDates: [...removed.completedDates],
+          skippedDates: [...removed.skippedDates],
+        },
+        daily: snapshot,
+      };
+    });
+  }
+
+  async checkDaily(id, input = {}) {
+    return this._withLock(async () => {
+      await this._ensureLoaded();
+
+      const source =
+        input && typeof input === "object" && !Array.isArray(input) ? input : {};
+
+      const index = this._findDailyIndex(id);
+      if (index === -1) {
+        return this._dailyNotFound(id);
+      }
+
+      const item = this.daily[index];
+      const now = source.now;
+      const dateKey = getLogicalDateKey(now);
+      const completedSet = new Set(item.completedDates);
+      const skippedSet = new Set(item.skippedDates);
+
+      let status = source.status;
+      if (status === undefined || status === null || status === "") {
+        status =
+          completedSet.has(dateKey) || skippedSet.has(dateKey) ? "undo" : "done";
+      }
+
+      if (!["done", "skip", "undo"].includes(status)) {
+        return invalidInput("status 必须是 done、skip 或 undo");
+      }
+
+      const previousDaily = this.daily.map((entry) => ({
+        ...entry,
+        completedDates: [...entry.completedDates],
+        skippedDates: [...entry.skippedDates],
+      }));
+      const previousNotes = this.notes.map(cloneNote);
+      const previousHistory = this.history.map((entry) => ({ ...entry }));
+      const previousDrawer = this.drawer.map(cloneNote);
+
+      if (status === "done") {
+        completedSet.add(dateKey);
+        skippedSet.delete(dateKey);
+      } else if (status === "skip") {
+        skippedSet.add(dateKey);
+        completedSet.delete(dateKey);
+      } else {
+        completedSet.delete(dateKey);
+        skippedSet.delete(dateKey);
+      }
+      item.completedDates = normalizeDateList([...completedSet]);
+      item.skippedDates = normalizeDateList([...skippedSet]);
+
+      let hungNote = null;
+      let autoPulledNote = null;
+      let completedAt = null;
+
+      if (status === "done" || status === "skip") {
+        const hungIndex = this.notes.findIndex((note) => note.dailyId === id);
+        if (hungIndex !== -1) {
+          [hungNote] = this.notes.splice(hungIndex, 1);
+          const freedSlot = hungNote.slot;
+
+          if (status === "done") {
+            completedAt = new Date().toISOString();
+            this.history.push({ ...hungNote, completedAt });
+            if (this.history.length > HISTORY_LIMIT) {
+              this.history = this.history.slice(-HISTORY_LIMIT);
+            }
+
+            if (this.drawer.length > 0) {
+              const nextItem = this.drawer.shift();
+              autoPulledNote = {
+                id: this._newNoteId(),
+                slot: freedSlot,
+                title: nextItem.title,
+                detail: nextItem.detail,
+                color: VALID_COLORS.includes(nextItem.color)
+                  ? nextItem.color
+                  : DEFAULT_SLOT_COLORS[freedSlot],
+                source: nextItem.source,
+                dailyId: null,
+                createdAt: new Date().toISOString(),
+              };
+              this.notes.push(autoPulledNote);
+              this._sortNotes();
+            }
+          }
+        }
+      }
+
+      try {
+        await this._persistDaily();
+        if (hungNote) {
+          await this._persistNotes();
+          if (status === "done") {
+            await this._persistHistory();
+            if (autoPulledNote) await this._persistDrawer();
+          }
+        }
+      } catch (error) {
+        this.daily = previousDaily;
+        this.notes = previousNotes;
+        this.history = previousHistory;
+        this.drawer = previousDrawer;
+        throw error;
+      }
+
+      if (hungNote) {
+        if (status === "done") {
+          this.emit("note_completed", {
+            note: { ...hungNote, completedAt },
+            ...(autoPulledNote
+              ? { autoPulledNote: cloneNote(autoPulledNote) }
+              : {}),
+            state: this._state(),
+          });
+          if (autoPulledNote) {
+            this.emit("note_added", {
+              note: cloneNote(autoPulledNote),
+              state: this._state(),
+              autoPulled: true,
+            });
+            this.emit("drawer_updated", this._drawerState());
+          }
+        } else {
+          this.emit("note_removed", {
+            note: cloneNote(hungNote),
+            state: this._state(),
+          });
+        }
+      }
+
+      const snapshot = this._dailySnapshot(dateKey);
+      const enriched = snapshot.items.find((entry) => entry.id === id);
+      const { agentMessage, spokenText } = buildDailyCheckedMessage({
+        item: enriched,
+        status,
+        doneCount: snapshot.doneCount,
+        skippedCount: snapshot.skippedCount,
+        totalCount: snapshot.totalCount,
+        pendingCount: snapshot.pendingCount,
+        autoPulledNote,
+      });
+
+      this.emit("daily_updated", snapshot);
+
+      return {
+        ok: true,
+        status: 200,
+        code: "DAILY_CHECKED",
+        item: enriched,
+        autoPulledNote: autoPulledNote || null,
+        daily: snapshot,
+        agentMessage,
+        spokenText,
+      };
+    });
+  }
+
+  async hangDaily(id, input = {}) {
+    return this._withLock(async () => {
+      await this._ensureLoaded();
+
+      const source =
+        input && typeof input === "object" && !Array.isArray(input) ? input : {};
+
+      const index = this._findDailyIndex(id);
+      if (index === -1) {
+        return this._dailyNotFound(id);
+      }
+
+      const item = this.daily[index];
+      const now = source.now;
+      const dateKey = getLogicalDateKey(now);
+
+      const existingHungNote = this.notes.find((note) => note.dailyId === id);
+      if (existingHungNote) {
+        return {
+          ok: false,
+          status: 409,
+          code: "DAILY_ALREADY_HUNG",
+          error: "这项日课已经挂在晾衣绳上了。",
+          note: cloneNote(existingHungNote),
+        };
+      }
+
+      const notes = this._snapshotNotes();
+
+      if (notes.length >= MAX_SLOTS) {
+        const reminder = buildFullReminder({
+          attemptedTask: item.title,
+          currentNotes: notes,
+        });
+
+        const rejection = {
+          ok: false,
+          status: 409,
+          code: "CLOTHESLINE_FULL",
+          reason: "MAX_FOCUS_LIMIT_REACHED",
+          canAdd: false,
+          count: notes.length,
+          maxSlots: MAX_SLOTS,
+          remainingSlots: 0,
+          isFull: true,
+          attemptedTask: item.title,
+          currentNotes: notes,
+          shouldRemindUser: true,
+          reminder,
+        };
+
+        this.emit("limit_rejected", {
+          attemptedTask: item.title,
+          source: item.source || "daily",
+          currentNotes: notes,
+          reminder,
+          timestamp: new Date().toISOString(),
+        });
+
+        return rejection;
+      }
+
+      const usedSlots = new Set(notes.map((note) => note.slot));
+      const requestedSlot = normalizeSlot(source.slot);
+      const chosenSlot =
+        requestedSlot && !usedSlots.has(requestedSlot)
+          ? requestedSlot
+          : [1, 2, 3].find((candidate) => !usedSlots.has(candidate));
+
+      const note = {
+        id: this._newNoteId(),
+        slot: chosenSlot,
+        title: item.title,
+        detail: item.detail,
+        color: DEFAULT_SLOT_COLORS[chosenSlot],
+        source: item.source || "daily",
+        dailyId: item.id,
+        createdAt: new Date().toISOString(),
+      };
+
+      this.notes.push(note);
+      this._sortNotes();
+
+      try {
+        await this._persistNotes();
+      } catch (error) {
+        this.notes = this.notes.filter((candidate) => candidate.id !== note.id);
+        throw error;
+      }
+
+      const state = this._state();
+      const snapshot = this._dailySnapshot(dateKey);
+      const enriched = snapshot.items.find((entry) => entry.id === id);
+      const { agentMessage, spokenText } = buildDailyHungMessage({
+        item: enriched,
+        note: cloneNote(note),
+        count: state.count,
+        maxSlots: MAX_SLOTS,
+        remainingSlots: state.remainingSlots,
+      });
+
+      this.emit("note_added", { note: cloneNote(note), state: this._state() });
+      this.emit("daily_updated", snapshot);
+
+      return {
+        ok: true,
+        status: 201,
+        code: "DAILY_HUNG",
+        item: enriched,
+        note: cloneNote(note),
+        count: state.count,
+        maxSlots: MAX_SLOTS,
+        remainingSlots: state.remainingSlots,
+        isFull: state.isFull,
+        canAdd: state.canAdd,
+        daily: snapshot,
+        agentMessage,
+        spokenText,
+      };
+    });
+  }
+
 
   async addToDrawer(input = {}) {
     return this._withLock(async () => {
@@ -328,7 +899,7 @@ export class FocusStore extends EventEmitter {
     return this._withLock(async () => {
       await this._ensureLoaded();
 
-      const { title, detail = "", source = "manual", color, slot } =
+      const { title, detail = "", source = "manual", color, slot, dailyId } =
         input && typeof input === "object" && !Array.isArray(input) ? input : {};
 
       if (typeof title !== "string") {
@@ -413,6 +984,10 @@ export class FocusStore extends EventEmitter {
         detail: cleanDetail,
         color: chosenColor,
         source: cleanSource,
+        dailyId:
+          typeof dailyId === "string" && dailyId.trim().length > 0
+            ? dailyId.trim()
+            : null,
         createdAt: new Date().toISOString(),
       };
 
@@ -460,7 +1035,7 @@ export class FocusStore extends EventEmitter {
     });
   }
 
-  async completeNote(idOrSlot, { autoPull = true } = {}) {
+  async completeNote(idOrSlot, { autoPull = true, now } = {}) {
     return this._withLock(async () => {
       await this._ensureLoaded();
       const index = this._findIndex(idOrSlot);
@@ -471,12 +1046,30 @@ export class FocusStore extends EventEmitter {
       const previousNotes = this.notes.map(cloneNote);
       const previousHistory = this.history.map((entry) => ({ ...entry }));
       const previousDrawer = this.drawer.map(cloneNote);
+      const previousDaily = this.daily.map((item) => ({
+        ...item,
+        completedDates: [...item.completedDates],
+        skippedDates: [...item.skippedDates],
+      }));
 
       const [note] = this.notes.splice(index, 1);
       const completedAt = new Date().toISOString();
       this.history.push({ ...note, completedAt });
       if (this.history.length > HISTORY_LIMIT) {
         this.history = this.history.slice(-HISTORY_LIMIT);
+      }
+
+      const linkedDaily = note.dailyId
+        ? this.daily.find((item) => item.id === note.dailyId) || null
+        : null;
+      if (linkedDaily) {
+        const dateKey = getLogicalDateKey(now);
+        const completedDates = new Set(linkedDaily.completedDates);
+        const skippedDates = new Set(linkedDaily.skippedDates);
+        completedDates.add(dateKey);
+        skippedDates.delete(dateKey);
+        linkedDaily.completedDates = normalizeDateList([...completedDates]);
+        linkedDaily.skippedDates = normalizeDateList([...skippedDates]);
       }
 
       let autoPulledNote = null;
@@ -491,6 +1084,7 @@ export class FocusStore extends EventEmitter {
             ? nextItem.color
             : DEFAULT_SLOT_COLORS[note.slot],
           source: nextItem.source,
+          dailyId: null,
           createdAt: new Date().toISOString(),
         };
         this.notes.push(autoPulledNote);
@@ -503,11 +1097,19 @@ export class FocusStore extends EventEmitter {
         if (autoPulledNote) {
           await this._persistDrawer();
         }
+        if (linkedDaily) {
+          await this._persistDaily();
+        }
       } catch (error) {
         this.notes = previousNotes;
         this.history = previousHistory;
         this.drawer = previousDrawer;
+        this.daily = previousDaily;
         throw error;
+      }
+
+      if (linkedDaily) {
+        this.emit("daily_updated", this._dailySnapshot(getLogicalDateKey(now)));
       }
 
       const state = this._state();
@@ -735,6 +1337,7 @@ export class FocusStore extends EventEmitter {
         detail: item.detail,
         color: chosenColor,
         source: item.source,
+        dailyId: null,
         createdAt: new Date().toISOString(),
       };
 
@@ -943,6 +1546,22 @@ export class FocusStore extends EventEmitter {
     };
   }
 
+  _dailyNotFound(id) {
+    return {
+      ok: false,
+      status: 404,
+      code: "DAILY_NOT_FOUND",
+      error: `找不到日课：${String(id)}`,
+    };
+  }
+
+  _findDailyIndex(id) {
+    if (id === undefined || id === null) return -1;
+    const text = String(id).trim();
+    if (text.length === 0) return -1;
+    return this.daily.findIndex((item) => item.id === text);
+  }
+
   _findDrawerIndex(id) {
     if (id === undefined || id === null) return -1;
     const text = String(id).trim();
@@ -964,6 +1583,100 @@ export class FocusStore extends EventEmitter {
       id = `drawer_${randomBytes(4).toString("hex")}`;
     } while (this.drawer.some((item) => item.id === id));
     return id;
+  }
+
+  _newDailyId() {
+    let id;
+    do {
+      id = `daily_${randomBytes(4).toString("hex")}`;
+    } while (this.daily.some((item) => item.id === id));
+    return id;
+  }
+
+  _dailySnapshot(dateKey) {
+    const key = dateKey || getLogicalDateKey();
+    const items = this.daily.map((item) => this._enrichDailyItem(item, key));
+    const totalCount = items.length;
+    const doneCount = items.filter((item) => item.todayStatus === "done").length;
+    const skippedCount = items.filter(
+      (item) => item.todayStatus === "skipped",
+    ).length;
+    const settledCount = doneCount + skippedCount;
+    const pendingCount = Math.max(0, totalCount - settledCount);
+    const allSettled = totalCount > 0 && pendingCount === 0;
+
+    const { summaryText, spokenText } = buildDailyListSummary({
+      dateKey: key,
+      items,
+      totalCount,
+      doneCount,
+      skippedCount,
+      pendingCount,
+      allSettled,
+    });
+
+    return {
+      ok: true,
+      dateKey: key,
+      rolloverHour: DAILY_ROLLOVER_HOUR,
+      items,
+      totalCount,
+      doneCount,
+      skippedCount,
+      settledCount,
+      pendingCount,
+      allSettled,
+      summaryText,
+      spokenText,
+    };
+  }
+
+  _enrichDailyItem(item, dateKey) {
+    const key = dateKey || getLogicalDateKey();
+    const completedSet = new Set(item.completedDates);
+    const skippedSet = new Set(item.skippedDates);
+    const todayStatus = completedSet.has(key)
+      ? "done"
+      : skippedSet.has(key)
+        ? "skipped"
+        : "pending";
+
+    const hung = this.notes.find((note) => note.dailyId === item.id) || null;
+
+    const recent7 = [];
+    for (let offset = -6; offset <= 0; offset += 1) {
+      const day = shiftDateKey(key, offset);
+      const status = completedSet.has(day)
+        ? "done"
+        : skippedSet.has(day)
+          ? "skipped"
+          : day === key
+            ? "pending"
+            : "missed";
+      recent7.push({ dateKey: day, isToday: day === key, status });
+    }
+
+    let streak = 0;
+    let cursor = todayStatus === "done" ? key : shiftDateKey(key, -1);
+    for (let step = 0; step < DAILY_DATE_LIMIT; step += 1) {
+      if (completedSet.has(cursor)) {
+        streak += 1;
+      } else if (skippedSet.has(cursor)) {
+        // A skipped day bridges the streak without incrementing it.
+      } else {
+        break;
+      }
+      cursor = shiftDateKey(cursor, -1);
+    }
+
+    return {
+      ...item,
+      todayStatus,
+      hungNote: hung ? cloneNote(hung) : null,
+      hungSlot: hung ? hung.slot : null,
+      streak,
+      recent7,
+    };
   }
 
   _drawerState() {
@@ -1043,10 +1756,11 @@ export class FocusStore extends EventEmitter {
   async _load() {
     await fs.mkdir(this.dataDir, { recursive: true });
 
-    const [rawNotes, rawHistory, rawDrawer] = await Promise.all([
+    const [rawNotes, rawHistory, rawDrawer, rawDaily] = await Promise.all([
       this._readArray(this.notesFile, "notes"),
       this._readArray(this.historyFile, "history"),
       this._readArray(this.drawerFile, "drawer"),
+      this._readArray(this.dailyFile, "daily"),
     ]);
 
     const seenSlots = new Set();
@@ -1078,6 +1792,19 @@ export class FocusStore extends EventEmitter {
       drawer.push(item);
     }
     this.drawer = drawer;
+
+    const seenDailyIds = new Set();
+    const daily = [];
+    for (const raw of rawDaily) {
+      const item = this._normalizeDailyItem(raw);
+      if (!item) continue;
+      if (seenDailyIds.has(item.id)) {
+        item.id = `daily_${randomBytes(4).toString("hex")}`;
+      }
+      seenDailyIds.add(item.id);
+      daily.push(item);
+    }
+    this.daily = daily;
   }
 
   async _readArray(file, key) {
@@ -1120,10 +1847,41 @@ export class FocusStore extends EventEmitter {
         typeof raw.source === "string" && raw.source.length > 0
           ? raw.source
           : "manual",
+      dailyId:
+        typeof raw.dailyId === "string" && raw.dailyId ? raw.dailyId : null,
       createdAt:
         typeof raw.createdAt === "string"
           ? raw.createdAt
           : new Date().toISOString(),
+    };
+  }
+
+  _normalizeDailyItem(raw) {
+    if (!raw || typeof raw !== "object") return null;
+    if (typeof raw.title !== "string" || raw.title.trim().length === 0) {
+      return null;
+    }
+
+    return {
+      id:
+        typeof raw.id === "string" && raw.id.length > 0
+          ? raw.id
+          : `daily_${randomBytes(4).toString("hex")}`,
+      title: raw.title.trim().slice(0, TITLE_MAX),
+      detail:
+        typeof raw.detail === "string"
+          ? raw.detail.trim().slice(0, DETAIL_MAX)
+          : "",
+      source:
+        typeof raw.source === "string" && raw.source.length > 0
+          ? raw.source
+          : "manual",
+      createdAt:
+        typeof raw.createdAt === "string"
+          ? raw.createdAt
+          : new Date().toISOString(),
+      completedDates: normalizeDateList(raw.completedDates),
+      skippedDates: normalizeDateList(raw.skippedDates),
     };
   }
 
@@ -1175,6 +1933,13 @@ export class FocusStore extends EventEmitter {
     await this._atomicWrite(
       this.historyFile,
       `${JSON.stringify(this.history, null, 2)}\n`,
+    );
+  }
+
+  async _persistDaily() {
+    await this._atomicWrite(
+      this.dailyFile,
+      `${JSON.stringify(this.daily, null, 2)}\n`,
     );
   }
 

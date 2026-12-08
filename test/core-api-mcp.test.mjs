@@ -15,7 +15,12 @@ import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 
-import { FocusStore } from "../src/core/store.mjs";
+import {
+  FocusStore,
+  DAILY_ROLLOVER_HOUR,
+  getLogicalDateKey,
+  shiftDateKey,
+} from "../src/core/store.mjs";
 import { createApiServer } from "../src/server/api.mjs";
 
 const PROJECT_ROOT = path.resolve(
@@ -106,6 +111,10 @@ function patchJson(url, payload) {
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function atLocal(year, month, day, hour = 12, minute = 0) {
+  return new Date(year, month - 1, day, hour, minute, 0, 0);
 }
 
 function parseSseBlock(block) {
@@ -1048,13 +1057,18 @@ test("mcp: initialize, tools/list, 4th add reminder, complete and list", async (
 
   const listedTools = await mcp.request("tools/list");
   const tools = listedTools.result.tools;
-  assert.equal(tools.length, 10);
+  assert.equal(tools.length, 15);
   assert.deepEqual(
     tools.map((tool) => tool.name).sort(),
     [
       "focus_add_note",
       "focus_check_capacity",
       "focus_complete_note",
+      "focus_daily_add",
+      "focus_daily_check",
+      "focus_daily_hang",
+      "focus_daily_list",
+      "focus_daily_remove",
       "focus_drawer_add",
       "focus_drawer_list",
       "focus_drawer_pull",
@@ -1726,4 +1740,611 @@ test("cli: park and drawer add/list/pull/remove work offline", async (t) => {
   const removedBody = parseJsonOutput(removed, "drawer remove");
   assert.equal(removedBody.code, "DRAWER_REMOVED");
   assert.equal(removedBody.drawerCount, 0);
+});
+
+// ---------------------------------------------------------------------------
+// Daily rituals (今日日课)
+// ---------------------------------------------------------------------------
+
+test("daily: 04:00 rollover, zero-debt reset, skip-bridged streak and recent7", async (t) => {
+  assert.equal(DAILY_ROLLOVER_HOUR, 4);
+
+  const before = atLocal(2026, 12, 9, 3, 59);
+  const after = atLocal(2026, 12, 9, 4, 0);
+  assert.equal(getLogicalDateKey(before), "2026-12-08");
+  assert.equal(getLogicalDateKey(after), "2026-12-09");
+  assert.equal(getLogicalDateKey(before.toISOString()), "2026-12-08");
+  assert.equal(getLogicalDateKey(before.getTime()), "2026-12-08");
+
+  assert.equal(shiftDateKey("2026-12-09", -6), "2026-12-03");
+  assert.equal(shiftDateKey("2026-03-01", -1), "2026-02-28");
+  assert.equal(shiftDateKey("2024-03-01", -1), "2024-02-29");
+  assert.equal(shiftDateKey("2026-12-31", 1), "2027-01-01");
+
+  const { store } = await makeStore(t);
+  const dailyEvents = [];
+  store.on("daily_updated", (payload) => dailyEvents.push(payload));
+
+  const created = await store.addDaily({
+    title: "晨间冥想",
+    detail: "十分钟",
+    now: atLocal(2026, 12, 9, 10),
+  });
+  assert.equal(created.ok, true);
+  assert.equal(created.status, 201);
+  assert.equal(created.code, "DAILY_ADDED");
+  assert.match(created.item.id, /^daily_[0-9a-f]{8}$/);
+  assert.equal(created.daily.dateKey, "2026-12-09");
+  assert.equal(created.daily.totalCount, 1);
+  assert.equal(created.daily.pendingCount, 1);
+  assert.equal(created.daily.allSettled, false);
+  assert.equal(typeof created.daily.summaryText, "string");
+  assert.ok(created.agentMessage.length > 0);
+  assert.ok(created.spokenText.length > 0);
+  assert.ok(dailyEvents.length > 0);
+
+  const invalid = await store.addDaily({ title: "" });
+  assert.equal(invalid.ok, false);
+  assert.equal(invalid.status, 400);
+  assert.equal(invalid.code, "INVALID_INPUT");
+
+  const history = [
+    [5, "done"],
+    [6, "skip"],
+    [7, "done"],
+    [8, "done"],
+    [9, "done"],
+  ];
+  for (const [day, status] of history) {
+    const checked = await store.checkDaily(created.item.id, {
+      status,
+      now: atLocal(2026, 12, day, 10),
+    });
+    assert.equal(checked.ok, true);
+    assert.equal(checked.code, "DAILY_CHECKED");
+  }
+
+  const today = await store.listDaily({ now: atLocal(2026, 12, 9, 10) });
+  assert.equal(today.dateKey, "2026-12-09");
+  assert.equal(today.rolloverHour, 4);
+  assert.equal(today.totalCount, 1);
+  assert.equal(today.doneCount, 1);
+  assert.equal(today.skippedCount, 0);
+  assert.equal(today.settledCount, 1);
+  assert.equal(today.pendingCount, 0);
+  assert.equal(today.allSettled, true);
+
+  const item = today.items[0];
+  assert.equal(item.todayStatus, "done");
+  assert.equal(item.hungNote, null);
+  assert.equal(item.hungSlot, null);
+  // Dec 5 done, Dec 6 skipped (bridge), Dec 7/8/9 done => 4.
+  assert.equal(item.streak, 4);
+  assert.equal(item.recent7.length, 7);
+  assert.deepEqual(
+    item.recent7.map((day) => day.dateKey),
+    [
+      "2026-12-03",
+      "2026-12-04",
+      "2026-12-05",
+      "2026-12-06",
+      "2026-12-07",
+      "2026-12-08",
+      "2026-12-09",
+    ],
+  );
+  assert.deepEqual(
+    item.recent7.map((day) => day.status),
+    ["missed", "missed", "done", "skipped", "done", "done", "done"],
+  );
+  assert.equal(item.recent7[6].isToday, true);
+  assert.equal(item.recent7[5].isToday, false);
+
+  // Clean next-day reset: same one ritual, still pending, no debt snowball.
+  const nextDay = await store.listDaily({ now: atLocal(2026, 12, 10, 10) });
+  assert.equal(nextDay.dateKey, "2026-12-10");
+  assert.equal(nextDay.totalCount, 1);
+  assert.equal(nextDay.items[0].todayStatus, "pending");
+  assert.equal(nextDay.items[0].completedDates.length, 4);
+  assert.equal(nextDay.items[0].skippedDates.length, 1);
+  assert.equal(nextDay.pendingCount, 1);
+  assert.equal(nextDay.allSettled, false);
+  // Yesterday's run still counts toward the streak.
+  assert.equal(nextDay.items[0].streak, 4);
+
+  // Toggle semantics: a settled day toggles to undo, then back to done.
+  const undone = await store.checkDaily(created.item.id, {
+    now: atLocal(2026, 12, 9, 10),
+  });
+  assert.equal(undone.item.todayStatus, "pending");
+  const reDone = await store.checkDaily(created.item.id, {
+    now: atLocal(2026, 12, 9, 10),
+  });
+  assert.equal(reDone.item.todayStatus, "done");
+
+  const invalidStatus = await store.checkDaily(created.item.id, {
+    status: "nope",
+  });
+  assert.equal(invalidStatus.ok, false);
+  assert.equal(invalidStatus.status, 400);
+  assert.equal(invalidStatus.code, "INVALID_INPUT");
+
+  const missing = await store.checkDaily("daily_nope", {});
+  assert.equal(missing.ok, false);
+  assert.equal(missing.status, 404);
+  assert.equal(missing.code, "DAILY_NOT_FOUND");
+});
+
+test("daily: two-way clothesline linkage, auto-pull, duplicate hang and full rejection", async (t) => {
+  const { store } = await makeStore(t);
+  const noon = atLocal(2026, 12, 9, 12);
+
+  const first = await store.addDaily({
+    title: "晨间冥想",
+    detail: "十分钟",
+    now: noon,
+  });
+  const firstId = first.item.id;
+
+  const hung = await store.hangDaily(firstId, { now: noon });
+  assert.equal(hung.ok, true);
+  assert.equal(hung.status, 201);
+  assert.equal(hung.code, "DAILY_HUNG");
+  assert.equal(hung.note.slot, 1);
+  assert.equal(hung.note.dailyId, firstId);
+  assert.equal(hung.note.title, "晨间冥想");
+  assert.equal(hung.note.detail, "十分钟");
+  assert.equal(hung.note.color, "cream");
+  assert.equal(hung.count, 1);
+  assert.equal(hung.remainingSlots, 2);
+  assert.equal(hung.item.hungSlot, 1);
+  assert.equal(hung.item.hungNote.id, hung.note.id);
+  assert.equal(hung.daily.totalCount, 1);
+  assert.ok(hung.agentMessage.length > 0);
+  assert.ok(hung.spokenText.length > 0);
+
+  const duplicate = await store.hangDaily(firstId, { now: noon });
+  assert.equal(duplicate.ok, false);
+  assert.equal(duplicate.status, 409);
+  assert.equal(duplicate.code, "DAILY_ALREADY_HUNG");
+  assert.equal(duplicate.error, "这项日课已经挂在晾衣绳上了。");
+  assert.equal(duplicate.note.id, hung.note.id);
+
+  // Completing the linked active note marks the daily ritual done for today.
+  const completed = await store.completeNote(hung.note.id, { now: noon });
+  assert.equal(completed.ok, true);
+  assert.equal(completed.code, "NOTE_COMPLETED");
+
+  const afterComplete = await store.listDaily({ now: noon });
+  assert.equal(afterComplete.items[0].todayStatus, "done");
+  assert.equal(afterComplete.items[0].hungNote, null);
+  assert.equal(
+    afterComplete.items[0].completedDates.includes("2026-12-09"),
+    true,
+  );
+  assert.equal(afterComplete.doneCount, 1);
+  assert.equal((await store.listNotes()).count, 0);
+
+  // checkDaily("done") removes the linked note and auto-pulls the drawer.
+  const second = await store.addDaily({ title: "晚间复盘", now: noon });
+  const secondId = second.item.id;
+  const hungSecond = await store.hangDaily(secondId, { now: noon, slot: 2 });
+  assert.equal(hungSecond.note.slot, 2);
+  await store.addToDrawer({ title: "抽屉补位" });
+
+  const checked = await store.checkDaily(secondId, {
+    status: "done",
+    now: noon,
+  });
+  assert.equal(checked.ok, true);
+  assert.equal(checked.code, "DAILY_CHECKED");
+  assert.equal(checked.item.todayStatus, "done");
+  assert.equal(checked.item.hungNote, null);
+  assert.notEqual(checked.autoPulledNote, null);
+  assert.equal(checked.autoPulledNote.slot, 2);
+  assert.equal(checked.autoPulledNote.title, "抽屉补位");
+  assert.equal((await store.listDrawer()).count, 0);
+
+  const notesAfterPull = await store.listNotes();
+  assert.equal(notesAfterPull.count, 1);
+  assert.equal(notesAfterPull.notes[0].title, "抽屉补位");
+  assert.equal(notesAfterPull.notes[0].dailyId, null);
+
+  const afterDoneHistory = await store.getHistory();
+  assert.ok(afterDoneHistory.history.some((entry) => entry.title === "晚间复盘"));
+
+  // checkDaily("skip") removes the linked note without history or auto-pull.
+  const third = await store.addDaily({ title: "午间散步", now: noon });
+  const thirdId = third.item.id;
+  const hungThird = await store.hangDaily(thirdId, { now: noon });
+  assert.ok(hungThird.note.slot >= 1 && hungThird.note.slot <= 3);
+
+  const historyCountBefore = (await store.getHistory()).history.length;
+  const skipped = await store.checkDaily(thirdId, {
+    status: "skip",
+    now: noon,
+  });
+  assert.equal(skipped.ok, true);
+  assert.equal(skipped.item.todayStatus, "skipped");
+  assert.equal(skipped.item.hungNote, null);
+  assert.equal(skipped.autoPulledNote, null);
+
+  const notesAfterSkip = await store.listNotes();
+  assert.equal(
+    notesAfterSkip.notes.some((note) => note.dailyId === thirdId),
+    false,
+  );
+  const afterSkipHistory = await store.getHistory();
+  assert.equal(afterSkipHistory.history.length, historyCountBefore);
+  assert.equal(
+    afterSkipHistory.history.some((entry) => entry.title === "午间散步"),
+    false,
+  );
+
+  // The strict 3-note cap still applies when hanging a daily ritual.
+  await store.addNote({ title: "占位二" });
+  await store.addNote({ title: "占位三" });
+  assert.equal((await store.listNotes()).count, 3);
+
+  const fourth = await store.addDaily({ title: "阅读", now: noon });
+  const rejected = await store.hangDaily(fourth.item.id, { now: noon });
+  assert.equal(rejected.ok, false);
+  assert.equal(rejected.status, 409);
+  assert.equal(rejected.code, "CLOTHESLINE_FULL");
+  assert.equal(rejected.reason, "MAX_FOCUS_LIMIT_REACHED");
+  assert.equal(rejected.attemptedTask, "阅读");
+  assert.equal(rejected.currentNotes.length, 3);
+  assert.equal(rejected.remainingSlots, 0);
+  assert.ok(rejected.reminder.agentMessage.length > 0);
+  assert.ok(rejected.reminder.spokenText.length > 0);
+});
+
+test("http: daily routes, SSE init.daily and daily_updated events", async (t) => {
+  const { base } = await startTestApi(t);
+  const client = await openSse(`${base}/api/events`);
+
+  try {
+    const init = await waitForEvent(client, "init");
+    const initial = JSON.parse(init.data);
+    assert.equal(initial.daily.ok, true);
+    assert.equal(initial.daily.totalCount, 0);
+    assert.equal(initial.daily.rolloverHour, 4);
+    assert.equal(typeof initial.daily.dateKey, "string");
+    assert.equal(typeof initial.daily.summaryText, "string");
+    assert.equal(typeof initial.daily.spokenText, "string");
+
+    const created = await postJson(`${base}/api/daily`, {
+      title: "HTTP 日课",
+      detail: "十分钟",
+      source: "test",
+    });
+    assert.equal(created.status, 201);
+    assert.equal(created.body.code, "DAILY_ADDED");
+    const id = created.body.item.id;
+    assert.equal(created.body.item.todayStatus, "pending");
+    assert.equal(created.body.daily.totalCount, 1);
+
+    const list = await readJsonResponse(`${base}/api/daily`);
+    assert.equal(list.status, 200);
+    assert.equal(list.body.totalCount, 1);
+    assert.equal(list.body.items[0].recent7.length, 7);
+
+    const patched = await patchJson(`${base}/api/daily/${id}`, {
+      title: "HTTP 日课改",
+      detail: "十五分钟",
+    });
+    assert.equal(patched.status, 200);
+    assert.equal(patched.body.code, "DAILY_UPDATED");
+    assert.equal(patched.body.item.title, "HTTP 日课改");
+    assert.equal(patched.body.item.detail, "十五分钟");
+
+    const hung = await postJson(`${base}/api/daily/${id}/hang`, { slot: 2 });
+    assert.equal(hung.status, 201);
+    assert.equal(hung.body.code, "DAILY_HUNG");
+    assert.equal(hung.body.note.slot, 2);
+    assert.equal(hung.body.note.title, "HTTP 日课改");
+    assert.equal(hung.body.note.dailyId, id);
+
+    const checked = await postJson(`${base}/api/daily/${id}/check`, {
+      status: "done",
+    });
+    assert.equal(checked.status, 200);
+    assert.equal(checked.body.code, "DAILY_CHECKED");
+    assert.equal(checked.body.item.todayStatus, "done");
+    assert.equal(checked.body.item.hungNote, null);
+    assert.equal((await readJsonResponse(`${base}/api/notes`)).body.count, 0);
+
+    const undone = await postJson(`${base}/api/daily/${id}/check`, {
+      status: "undo",
+    });
+    assert.equal(undone.status, 200);
+    assert.equal(undone.body.item.todayStatus, "pending");
+
+    const invalid = await postJson(`${base}/api/daily`, { title: "" });
+    assert.equal(invalid.status, 400);
+    assert.equal(invalid.body.code, "INVALID_INPUT");
+
+    const missing = await postJson(`${base}/api/daily/daily_nope/check`, {
+      status: "done",
+    });
+    assert.equal(missing.status, 404);
+    assert.equal(missing.body.code, "DAILY_NOT_FOUND");
+
+    const missingPatch = await patchJson(`${base}/api/daily/daily_nope`, {
+      title: "x",
+    });
+    assert.equal(missingPatch.status, 404);
+    assert.equal(missingPatch.body.code, "DAILY_NOT_FOUND");
+
+    await waitForEvent(client, "daily_updated");
+    const dailyEvents = client.events.filter(
+      (event) => event.event === "daily_updated",
+    );
+    assert.ok(dailyEvents.length > 0);
+    const dailyPayload = JSON.parse(dailyEvents[dailyEvents.length - 1].data);
+    assert.equal(typeof dailyPayload.totalCount, "number");
+    assert.ok(Array.isArray(dailyPayload.items));
+    assert.equal(dailyPayload.rolloverHour, 4);
+
+    const removed = await readJsonResponse(`${base}/api/daily/${id}`, {
+      method: "DELETE",
+    });
+    assert.equal(removed.status, 200);
+    assert.equal(removed.body.code, "DAILY_REMOVED");
+    assert.equal(removed.body.daily.totalCount, 0);
+
+    const schema = await readJsonResponse(`${base}/api/schema`);
+    assert.ok(
+      schema.body.endpoints.some((endpoint) => endpoint.path === "/api/daily"),
+    );
+    assert.ok(
+      schema.body.endpoints.some(
+        (endpoint) => endpoint.path === "/api/daily/:id/check",
+      ),
+    );
+    assert.ok(
+      schema.body.endpoints.some(
+        (endpoint) => endpoint.path === "/api/daily/:id/hang",
+      ),
+    );
+    assert.ok(schema.body.sseEvents.includes("daily_updated"));
+    assert.ok(schema.body.models.dailyItem);
+  } finally {
+    await client.close();
+  }
+});
+
+test("cli: daily commands work offline and online, with 409 exit code 2", async (t) => {
+  const dir = await makeTempDir("focus-line-cli-daily-");
+  t.after(async () => {
+    await removeDir(dir);
+  });
+
+  const baseArgs = ["--json", "--port", "1", "--data-dir", dir];
+
+  const added = await spawnCli([
+    ...baseArgs,
+    "daily",
+    "add",
+    "CLI 日课",
+    "--detail",
+    "十分钟",
+    "--source",
+    "cli",
+  ]);
+  assert.equal(added.code, 0, added.stderr);
+  const addedBody = parseJsonOutput(added, "daily add");
+  assert.equal(addedBody.code, "DAILY_ADDED");
+  assert.equal(addedBody.item.title, "CLI 日课");
+  assert.equal(addedBody.item.source, "cli");
+  const id = addedBody.item.id;
+
+  const list = await spawnCli([...baseArgs, "daily", "list"]);
+  assert.equal(list.code, 0, list.stderr);
+  const listBody = parseJsonOutput(list, "daily list");
+  assert.equal(listBody.totalCount, 1);
+  assert.equal(listBody.items[0].todayStatus, "pending");
+  assert.equal(listBody.items[0].recent7.length, 7);
+
+  const hang = await spawnCli([...baseArgs, "daily", "hang", id]);
+  assert.equal(hang.code, 0, hang.stderr);
+  const hangBody = parseJsonOutput(hang, "daily hang");
+  assert.equal(hangBody.code, "DAILY_HUNG");
+  assert.equal(hangBody.note.dailyId, id);
+  assert.equal(hangBody.note.slot, 1);
+
+  const done = await spawnCli([...baseArgs, "daily", "done", id]);
+  assert.equal(done.code, 0, done.stderr);
+  const doneBody = parseJsonOutput(done, "daily done");
+  assert.equal(doneBody.code, "DAILY_CHECKED");
+  assert.equal(doneBody.item.todayStatus, "done");
+
+  const skip = await spawnCli([...baseArgs, "daily", "skip", id]);
+  assert.equal(skip.code, 0, skip.stderr);
+  const skipBody = parseJsonOutput(skip, "daily skip");
+  assert.equal(skipBody.item.todayStatus, "skipped");
+
+  const undo = await spawnCli([...baseArgs, "daily", "undo", id]);
+  assert.equal(undo.code, 0, undo.stderr);
+  const undoBody = parseJsonOutput(undo, "daily undo");
+  assert.equal(undoBody.item.todayStatus, "pending");
+
+  const secondAdd = await spawnCli([...baseArgs, "daily", "add", "CLI 日课二"]);
+  assert.equal(secondAdd.code, 0, secondAdd.stderr);
+  const secondId = parseJsonOutput(secondAdd, "daily add 2").item.id;
+
+  // The 3-note clothesline cap must still win over a daily hang.
+  for (let index = 0; index < 3; index += 1) {
+    const note = await spawnCli([
+      ...baseArgs,
+      "add",
+      `CLI 占位 ${index + 1}`,
+    ]);
+    assert.equal(note.code, 0, note.stderr);
+  }
+
+  const full = await spawnCli([...baseArgs, "daily", "hang", secondId]);
+  assert.equal(full.code, 2, full.stderr);
+  const fullBody = parseJsonOutput(full, "daily hang full");
+  assert.equal(fullBody.code, "CLOTHESLINE_FULL");
+  assert.equal(fullBody.attemptedTask, "CLI 日课二");
+  assert.ok(fullBody.reminder.agentMessage.length > 0);
+  assert.ok(fullBody.reminder.spokenText.length > 0);
+
+  const removed = await spawnCli([...baseArgs, "daily", "remove", secondId]);
+  assert.equal(removed.code, 0, removed.stderr);
+  const removedBody = parseJsonOutput(removed, "daily remove");
+  assert.equal(removedBody.code, "DAILY_REMOVED");
+  assert.equal(removedBody.daily.totalCount, 1);
+
+  // Online mode goes through the live API.
+  const { api, base } = await startTestApi(t);
+  const liveArgs = [
+    "--json",
+    "--port",
+    String(api.getPort()),
+    "--data-dir",
+    dir,
+  ];
+
+  const liveAdd = await spawnCli([...liveArgs, "daily", "add", "在线日课"]);
+  assert.equal(liveAdd.code, 0, liveAdd.stderr);
+  const liveAddBody = parseJsonOutput(liveAdd, "live daily add");
+  assert.equal(liveAddBody.code, "DAILY_ADDED");
+  const liveId = liveAddBody.item.id;
+
+  const liveHang = await spawnCli([
+    ...liveArgs,
+    "daily",
+    "hang",
+    liveId,
+    "--slot",
+    "3",
+  ]);
+  assert.equal(liveHang.code, 0, liveHang.stderr);
+  const liveHangBody = parseJsonOutput(liveHang, "live daily hang");
+  assert.equal(liveHangBody.code, "DAILY_HUNG");
+  assert.equal(liveHangBody.note.slot, 3);
+
+  const liveCheck = await spawnCli([...liveArgs, "daily", "done", liveId]);
+  assert.equal(liveCheck.code, 0, liveCheck.stderr);
+  assert.equal(
+    parseJsonOutput(liveCheck, "live daily done").item.todayStatus,
+    "done",
+  );
+
+  const serverDaily = await readJsonResponse(`${base}/api/daily`);
+  assert.equal(
+    serverDaily.body.items.some(
+      (item) => item.id === liveId && item.todayStatus === "done",
+    ),
+    true,
+  );
+});
+
+test("mcp: focus_daily_* tools list/add/check/hang/remove and CLOTHESLINE_FULL", async (t) => {
+  const dir = await makeTempDir("focus-line-mcp-daily-");
+  const mcp = spawnMcp({ dataDir: dir, port: 1 });
+
+  t.after(async () => {
+    await mcp.close();
+    await removeDir(dir);
+  });
+
+  await mcp.request("initialize", {
+    protocolVersion: "2025-03-26",
+    capabilities: {},
+    clientInfo: { name: "focus-line-daily-test", version: "1.0.0" },
+  });
+  mcp.notify("notifications/initialized");
+
+  const tools = (await mcp.request("tools/list")).result.tools;
+  const addTool = tools.find((tool) => tool.name === "focus_daily_add");
+  assert.deepEqual(addTool.inputSchema.required, ["title"]);
+  assert.equal(addTool.inputSchema.properties.source.default, "antigravity");
+
+  const checkTool = tools.find((tool) => tool.name === "focus_daily_check");
+  assert.deepEqual(checkTool.inputSchema.properties.status.enum, [
+    "done",
+    "skip",
+    "undo",
+  ]);
+  assert.equal(checkTool.inputSchema.properties.status.default, "done");
+
+  const hangTool = tools.find((tool) => tool.name === "focus_daily_hang");
+  assert.deepEqual(hangTool.inputSchema.properties.slot.enum, [1, 2, 3]);
+
+  const added = await mcp.request("tools/call", {
+    name: "focus_daily_add",
+    arguments: { title: "MCP 日课", detail: "十分钟" },
+  });
+  assert.equal(added.result.isError, false);
+  const addedBody = JSON.parse(added.result.content[0].text);
+  assert.equal(addedBody.code, "DAILY_ADDED");
+  assert.equal(addedBody.item.source, "antigravity");
+  const id = addedBody.item.id;
+
+  const listed = await mcp.request("tools/call", {
+    name: "focus_daily_list",
+    arguments: {},
+  });
+  const listedBody = JSON.parse(listed.result.content[0].text);
+  assert.equal(listedBody.totalCount, 1);
+  assert.equal(listedBody.items[0].todayStatus, "pending");
+
+  const hung = await mcp.request("tools/call", {
+    name: "focus_daily_hang",
+    arguments: { id },
+  });
+  const hungBody = JSON.parse(hung.result.content[0].text);
+  assert.equal(hungBody.code, "DAILY_HUNG");
+  assert.equal(hungBody.note.dailyId, id);
+
+  const checked = await mcp.request("tools/call", {
+    name: "focus_daily_check",
+    arguments: { id, status: "done" },
+  });
+  const checkedBody = JSON.parse(checked.result.content[0].text);
+  assert.equal(checkedBody.code, "DAILY_CHECKED");
+  assert.equal(checkedBody.item.todayStatus, "done");
+
+  const notesAfter = await mcp.request("tools/call", {
+    name: "focus_list_notes",
+    arguments: {},
+  });
+  assert.equal(JSON.parse(notesAfter.result.content[0].text).count, 0);
+
+  // 3-note cap still wins; the tool text must surface the full reminder.
+  for (let index = 0; index < 3; index += 1) {
+    await mcp.request("tools/call", {
+      name: "focus_add_note",
+      arguments: { title: `MCP 占位 ${index + 1}` },
+    });
+  }
+
+  const second = await mcp.request("tools/call", {
+    name: "focus_daily_add",
+    arguments: { title: "MCP 日课二" },
+  });
+  const secondBody = JSON.parse(second.result.content[0].text);
+
+  const full = await mcp.request("tools/call", {
+    name: "focus_daily_hang",
+    arguments: { id: secondBody.item.id },
+  });
+  assert.equal(full.result.isError, false);
+  const fullText = full.result.content[0].text;
+  assert.match(fullText, /CLOTHESLINE_FULL/);
+  assert.match(fullText, /agentMessage/);
+  assert.match(fullText, /不要再添加新任务/);
+
+  const removed = await mcp.request("tools/call", {
+    name: "focus_daily_remove",
+    arguments: { id },
+  });
+  const removedBody = JSON.parse(removed.result.content[0].text);
+  assert.equal(removedBody.code, "DAILY_REMOVED");
+  assert.equal(removedBody.daily.totalCount, 1);
+
+  assert.equal(mcp.badLines.length, 0, mcp.badLines.join("\n"));
 });

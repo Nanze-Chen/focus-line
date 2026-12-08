@@ -267,6 +267,108 @@ const TOOLS = [
       additionalProperties: false,
     },
   },
+  {
+    name: "focus_daily_list",
+    description:
+      "列出今日日课（每日固定任务）的完成进度、连续天数和最近 7 天状态。04:00 本地时间翻篇，00:00~03:59 仍算前一天。List today's daily rituals with completion progress, streaks and the 7-day status dots; the logical day rolls over at 04:00 local time.",
+    inputSchema: {
+      type: "object",
+      properties: {},
+      required: [],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "focus_daily_add",
+    description:
+      "添加一项每日固定任务（日课）。日课每天自动重置，不累积昨天的欠账。Add a fixed daily ritual template; missing yesterday never piles up debt today.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        title: {
+          type: "string",
+          minLength: 1,
+          maxLength: 80,
+          description: "日课标题，必填，最多 80 字。Required daily ritual title, up to 80 characters.",
+        },
+        detail: {
+          type: "string",
+          maxLength: 200,
+          default: "",
+          description: "可选说明，最多 200 字。Optional detail, up to 200 characters.",
+        },
+        source: {
+          type: "string",
+          default: "antigravity",
+          description: "来源，例如 antigravity、moss、manual。Origin of the ritual.",
+        },
+      },
+      required: ["title"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "focus_daily_check",
+    description:
+      "把今天的某一项日课标记为 done（完成）、skip（今天跳过，不算欠账）或 undo（撤销）。省略 status 时默认 done。Mark a daily ritual done, skipped for today, or undo today's status. Defaults to done.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        id: {
+          type: "string",
+          minLength: 1,
+          description: "日课 id（如 daily_ab12cd34）。Daily ritual id.",
+        },
+        status: {
+          type: "string",
+          enum: ["done", "skip", "undo"],
+          default: "done",
+          description: "done | skip | undo，默认 done。Defaults to done.",
+        },
+      },
+      required: ["id"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "focus_daily_hang",
+    description:
+      "把一项未完成的日课临时挂到晾衣绳空位，进行深度专注。晾衣绳仍严格限制最多 3 张；满 3 张时返回完整 CLOTHESLINE_FULL 提醒。Temporarily hang a daily ritual onto a free clothesline slot for deep focus; still capped at 3 notes and returns the full reminder when full.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        id: {
+          type: "string",
+          minLength: 1,
+          description: "日课 id（如 daily_ab12cd34）。Daily ritual id.",
+        },
+        slot: {
+          type: "integer",
+          enum: [1, 2, 3],
+          description: "希望使用的空位；已占用或省略时自动选择最小空位。Preferred free slot.",
+        },
+      },
+      required: ["id"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "focus_daily_remove",
+    description:
+      "删除一项日课模板。Delete a daily ritual template.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        id: {
+          type: "string",
+          minLength: 1,
+          description: "日课 id（如 daily_ab12cd34）。Daily ritual id.",
+        },
+      },
+      required: ["id"],
+      additionalProperties: false,
+    },
+  },
 ];
 
 function buildToolText(result) {
@@ -430,6 +532,82 @@ async function executeTool(name, args) {
       return withFallback(
         () => requestApi(pathname, { method: "POST", body: payload }),
         () => getStore().pullFromDrawer(id, payload),
+      );
+    }
+
+    case "focus_daily_list":
+      return withFallback(
+        () => requestApi("/api/daily"),
+        () => getStore().listDaily(),
+      );
+
+    case "focus_daily_add": {
+      const payload = {
+        title: args.title,
+        detail: args.detail,
+        source: args.source === undefined ? "antigravity" : args.source,
+      };
+      return withFallback(
+        () => requestApi("/api/daily", { method: "POST", body: payload }),
+        () => getStore().addDaily(payload),
+      );
+    }
+
+    case "focus_daily_check": {
+      if (args.id === undefined || args.id === null || args.id === "") {
+        return {
+          ok: false,
+          status: 400,
+          code: "INVALID_INPUT",
+          error: "id 必填：日课 id",
+        };
+      }
+      const status = args.status === undefined ? "done" : args.status;
+      return withFallback(
+        () =>
+          requestApi(`/api/daily/${encodeURIComponent(String(args.id))}/check`, {
+            method: "POST",
+            body: { status },
+          }),
+        () => getStore().checkDaily(args.id, { status }),
+      );
+    }
+
+    case "focus_daily_hang": {
+      if (args.id === undefined || args.id === null || args.id === "") {
+        return {
+          ok: false,
+          status: 400,
+          code: "INVALID_INPUT",
+          error: "id 必填：日课 id",
+        };
+      }
+      const payload = args.slot === undefined ? {} : { slot: args.slot };
+      return withFallback(
+        () =>
+          requestApi(`/api/daily/${encodeURIComponent(String(args.id))}/hang`, {
+            method: "POST",
+            body: payload,
+          }),
+        () => getStore().hangDaily(args.id, payload),
+      );
+    }
+
+    case "focus_daily_remove": {
+      if (args.id === undefined || args.id === null || args.id === "") {
+        return {
+          ok: false,
+          status: 400,
+          code: "INVALID_INPUT",
+          error: "id 必填：日课 id",
+        };
+      }
+      return withFallback(
+        () =>
+          requestApi(`/api/daily/${encodeURIComponent(String(args.id))}`, {
+            method: "DELETE",
+          }),
+        () => getStore().removeDaily(args.id),
       );
     }
 
