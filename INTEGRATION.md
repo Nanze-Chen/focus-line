@@ -152,7 +152,7 @@ node .\bin\focus-line.mjs peek
 | `GET` | `/api/schema` | 机器可读的接口清单与 409 契约 |
 | `POST` | `/api/notes/:idOrSlot/complete` | 完成一张 |
 | `DELETE` | `/api/notes/:idOrSlot` | 取下但不算完成 |
-| `GET` | `/api/events` | SSE：`init`、`note_added`、`note_completed`、`note_removed`、`note_updated`、`limit_rejected`、`ui_peek` |
+| `GET` | `/api/events` | SSE：`init`、`note_added`、`note_completed`、`note_removed`、`note_updated`、`note_parked`、`drawer_updated`、`daily_updated`、`projects_updated`、`limit_rejected`、`ui_peek` |
 | `POST` | `/api/ui/peek` | 广播一次短暂展示 |
 
 所有接口允许 CORS，本地语音服务可直接调用。
@@ -515,7 +515,176 @@ node .\bin\focus-line.mjs daily remove daily_1a2b3c4d
 
 ---
 
-## 4. 联调检查表
+## 4. 主线隔板与陪拆接口（Project Dividers & Tear-Slice）
+
+产品哲学是「主线住进木匣隔板，晾衣绳 3 夹平权只挂最细下一步」：长期目标不再占据绳上位置，而是收进暂存纸匣里的 **主线隔板（Project Divider）**；晾衣绳永远只挂 1–3 个 15–45 分钟能动手的微步骤。
+
+### 4.1 REST 端点
+
+| 方法 | 路径 | 用途 |
+| --- | --- | --- |
+| `GET` | `/api/projects` | 列出活跃主线隔板；`?includeArchived=1` 时含归档项。每条带 `drawerCount`、`activeNoteCount`、`activeSlots`、`needsNextStep` |
+| `POST` | `/api/projects` | 新建隔板 `{ title, color? }`；同名活跃主线幂等复用 |
+| `POST` | `/api/projects/slice` | Agent 陪拆：创建/复用主线并放入 1–12 个微步骤 `{ projectTitle, steps, color?, hangFirst?, source? }` |
+| `PATCH` | `/api/projects/:id` | 更新 `{ title?, color?, status? }`；改色会同步该主线的便签与纸匣条目 |
+| `POST` | `/api/projects/:id/archive` | 结项归档；从活跃标签页与空匣续弦提醒中移除，保留来源 |
+| `DELETE` | `/api/projects/:id` | 删除隔板，引用它的便签/纸匣条目回归为「散笺」 |
+| `POST` | `/api/notes/:idOrSlot/slice` | 裁纸拆细：把绳上粗便签拆成一条主线 + 1–12 个微步骤 |
+
+`GET /api/projects` 快照：
+
+```json
+{
+  "ok": true,
+  "projects": [
+    {
+      "id": "proj_1a2b3c4d",
+      "title": "奥德赛计划",
+      "color": "sage",
+      "status": "active",
+      "createdAt": "2025-01-01T09:00:00.000Z",
+      "archivedAt": null,
+      "drawerCount": 2,
+      "activeNoteCount": 1,
+      "activeSlots": [2],
+      "needsNextStep": false
+    }
+  ],
+  "activeCount": 1,
+  "needsNextStepCount": 0
+}
+```
+
+`needsNextStep === true` 表示这条活跃主线绳上 0 张、纸匣 0 件（空匣续弦）：Agent 应主动陪用户写下下一个最小问题，而不是催办或归档。
+
+新建隔板：
+
+```bash
+curl -sS -X POST http://127.0.0.1:17373/api/projects \
+  -H "Content-Type: application/json" \
+  -d '{"title":"奥德赛计划","color":"sage"}'
+```
+
+```json
+{
+  "ok": true,
+  "status": 201,
+  "code": "PROJECT_ADDED",
+  "project": {
+    "id": "proj_1a2b3c4d",
+    "title": "奥德赛计划",
+    "color": "sage",
+    "status": "active",
+    "drawerCount": 0,
+    "activeNoteCount": 0,
+    "activeSlots": [],
+    "needsNextStep": true
+  }
+}
+```
+
+同名活跃主线会返回 `200 PROJECT_EXISTS` 并复用现有 `project.id`。
+
+Agent 陪拆（推荐入口）：
+
+```bash
+curl -sS -X POST http://127.0.0.1:17373/api/projects/slice \
+  -H "Content-Type: application/json" \
+  -d '{
+    "projectTitle": "奥德赛计划",
+    "color": "sage",
+    "steps": [
+      "列出未来三年三个版本的身份关键词",
+      "给版本 A 找两位现实参考人物",
+      "写下本周能验证的一个 30 分钟微实验"
+    ],
+    "source": "antigravity"
+  }'
+```
+
+响应 `201 PROJECT_SLICED`，包含 `project`、`hungNote`（有空位时的第一步，否则 `null`）、`queuedItems`、`clotheslineFull`。`hangFirst` 默认 `true`；**晾衣绳满时不会返回 409**，所有步骤安全进纸匣。
+
+裁纸拆细已有便签：
+
+```bash
+curl -sS -X POST http://127.0.0.1:17373/api/notes/2/slice \
+  -H "Content-Type: application/json" \
+  -d '{
+    "projectTitle": "奥德赛计划",
+    "color": "sage",
+    "steps": ["先写下三个版本的名字", "为版本 A 找一位参考人物", "安排一个 30 分钟验证"]
+  }'
+```
+
+响应 `200 NOTE_SLICED`：`project`、`activeNote`（第一步原地替换原便签）、`queuedItems`（其余步骤进纸匣）、`drawerCount`。`projectTitle` 省略时沿用原便签标题。
+
+归档：
+
+```bash
+curl -sS -X POST http://127.0.0.1:17373/api/projects/proj_1a2b3c4d/archive
+```
+
+响应 `200 PROJECT_ARCHIVED`。归档不会删除任务；需要彻底删除隔板时用 `DELETE /api/projects/:id`。
+
+### 4.2 CLI
+
+```powershell
+node .\bin\focus-line.mjs project
+node .\bin\focus-line.mjs project add "奥德赛计划" --color sage
+node .\bin\focus-line.mjs project slice "奥德赛计划" "列出三个版本的身份关键词" "给版本 A 找两位参考人物" "安排一个 30 分钟微实验" --color sage
+node .\bin\focus-line.mjs project slice "奥德赛计划" "先写下三个版本的名字" --no-hang
+node .\bin\focus-line.mjs project archive proj_1a2b3c4d
+node .\bin\focus-line.mjs project remove proj_1a2b3c4d
+node .\bin\focus-line.mjs slice 2 "先写下三个版本的名字" "为版本 A 找一位参考人物" --project "奥德赛计划" --color sage
+```
+
+`project slice` 的 `--no-hang` 让所有步骤都留在纸匣；`slice` 的 `--project` 指定归入或新建的主线标题。
+
+### 4.3 MCP 工具
+
+| 工具 | 用途 |
+| --- | --- |
+| `focus_project_list` | 列出主线隔板、纸色、绳上/纸匣数量、`activeSlots` 与 `needsNextStep` |
+| `focus_project_slice` | Agent 陪拆：创建/复用主线并批量放入 1–12 个 15–45 分钟微步骤 |
+| `focus_note_slice` | 把绳上过粗的便签拆成一条主线 + 微步骤（第一步原地保留） |
+| `focus_project_archive` | 归档完成或暂停的主线隔板，保留来源 |
+
+`focus_project_slice` 参数：
+
+```json
+{
+  "projectTitle": "奥德赛计划",
+  "steps": [
+    "列出未来三年三个版本的身份关键词",
+    "给版本 A 找两位现实参考人物",
+    "写下本周能验证的一个 30 分钟微实验"
+  ],
+  "color": "sage",
+  "hangFirst": true
+}
+```
+
+`focus_note_slice` 参数：`target`（便签 id 或 slot 1/2/3）、`steps`（1–12 条）、可选 `projectTitle` / `color`。
+
+### 4.4 从模糊项目到具体微步骤的陪拆话术
+
+当用户说「我要做小红书」「准备一次旅行」「搞一下个人品牌」这类宽泛目标时：
+
+1. **不要**把整件事挂上晾衣绳，也不要连续挂多张「研究一下」「规划一下」。
+2. 先调用 `focus_project_slice`，用 1–3 个问题把目标收成一个主线名（例如「奥德赛计划」）。
+3. 每条 step 必须满足：**15–45 分钟能开始、能结束、有一个可见产出**。避免「研究」「思考」「推进」这类没有边界的动词。
+4. 优先拆出「第一个最小动作」，例如「列出三个版本的名字」而不是「确定人生方向」。
+5. 第一步上绳，其余进隔板；用户完成一步后，再陪他从隔板里取下一步，而不是一次把 12 步全倒出来。
+6. 当 `needsNextStep === true` 时，主动问：「这条主线眼下没有下一步了，要不要趁热写一个 30 分钟能验证的小问题？还是先结项归档？」
+7. 只有用户明确说这条主线完成或暂停时，才调用 `focus_project_archive`。
+
+### 4.5 SSE
+
+`event: init` 现在除 `notes`、`drawer`、`daily` 外还包含 `projects: <listProjects snapshot>`；任何主线变更会额外广播 `event: projects_updated`（payload 与 `GET /api/projects` 相同）。桌面端与语音端应同时消费 `projects_updated`，这样空匣续弦与项目标签页才能实时同步。
+
+---
+
+## 5. 联调检查表
 
 - [ ] `GET /api/health` 返回 `maxSlots: 3`。
 - [ ] 连续挂 3 张后，第 4 张返回 `409 CLOTHESLINE_FULL`。
@@ -524,11 +693,14 @@ node .\bin\focus-line.mjs daily remove daily_1a2b3c4d
 - [ ] Anti-Gravity 没有重试或拆任务绕过限制。
 - [ ] 完成一张后，`GET /api/guard` 的 `canAdd` 变回 `true`。
 - [ ] 桌面晾衣绳在 `note_added`、`limit_rejected`、`note_completed` 时会自动短暂展示。
+- [ ] `POST /api/projects/slice` 后，`GET /api/projects` 中该主线的 `drawerCount` / `activeSlots` 与纸匣一致。
+- [ ] `POST /api/notes/:idOrSlot/slice` 后，第一步仍留在原夹位，其余步骤进入该项目隔板。
+- [ ] 空匣续弦：`needsNextStep === true` 的主线在桌面显示暖琥珀色脉冲点与「续写下一步」卡片。
 - [ ] 如果端口被已有 Focus-Line 占用，Electron 仍能连接旧服务，且托盘数量会更新。
 
 ---
 
-## 5. 一键 curl 验收
+## 6. 一键 curl 验收
 
 ```bash
 # 1) 查看当前状态

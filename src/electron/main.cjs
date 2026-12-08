@@ -72,7 +72,7 @@ const overlayState = {
   isOpen: false,
   isPinned: false,
   showHandle: false,
-  showLanes: true,
+  showLanes: false,
   isComposing: false,
   isDrawerOpen: false,
   isInteractive: false,
@@ -308,13 +308,6 @@ function setShowHandle(nextShowHandle) {
   } else if (!overlayState.isOpen) {
     scheduleHideWindowIfIdle();
   }
-  sendState(true);
-  rebuildTrayMenu();
-}
-
-function setShowLanes(nextShowLanes) {
-  overlayState.showLanes = Boolean(nextShowLanes);
-  savePreferences();
   sendState(true);
   rebuildTrayMenu();
 }
@@ -1070,12 +1063,6 @@ function rebuildTrayMenu() {
       checked: overlayState.showHandle,
       click: (menuItem) => setShowHandle(menuItem.checked),
     },
-    {
-      label: "显示三车道角色标签（试行）",
-      type: "checkbox",
-      checked: overlayState.showLanes,
-      click: (menuItem) => setShowLanes(menuItem.checked),
-    },
     { type: "separator" },
     {
       label: "在浏览器打开预览页",
@@ -1201,7 +1188,7 @@ function registerAppLifecycle() {
 async function bootstrap() {
   const preferences = readPreferences();
   preferredDisplayId = preferences.displayId;
-  overlayState.showLanes = preferences.showLanes !== false;
+  overlayState.showLanes = false;
   app.setAppUserModelId("com.focusline.clothesline");
   registerIpc();
   registerAppLifecycle();

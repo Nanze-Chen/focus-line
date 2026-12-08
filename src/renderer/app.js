@@ -42,7 +42,7 @@
   const fullButton = document.getElementById("btn-full");
   const refreshButton = document.getElementById("btn-refresh");
   const drawerAddButton = document.getElementById("btn-drawer-add");
-  const lanesToggleButton = document.getElementById("btn-lanes-toggle");
+  const projectSliceButton = document.getElementById("btn-project-slice");
   const drawerTrigger = document.getElementById("drawer-trigger");
   const drawerBadge = document.getElementById("drawer-badge");
   const holdingDrawer = document.getElementById("holding-drawer");
@@ -50,6 +50,8 @@
   const drawerLip = document.getElementById("drawer-lip");
   const drawerBackdrop = document.getElementById("drawer-backdrop");
   const drawerMeta = document.getElementById("drawer-meta");
+  const projectTabs = document.getElementById("project-tabs");
+  const projectCreateForm = document.getElementById("project-create-form");
   const drawerForm = document.getElementById("drawer-form");
   const drawerList = document.getElementById("drawer-list");
   const drawerEmpty = document.getElementById("drawer-empty");
@@ -96,24 +98,18 @@
       t: 0.23,
       restTilt: -2.2,
       color: "cream",
-      lane: "主线",
-      laneHint: "放今天最需要心流的一件事",
     },
     {
       slot: 2,
       t: 0.5,
       restTilt: 0.6,
       color: "sage",
-      lane: "推进",
-      laneHint: "放需要跟进或衔接的事",
     },
     {
       slot: 3,
       t: 0.77,
       restTilt: 2.1,
       color: "apricot",
-      lane: "轻事",
-      laneHint: "放 15 分钟能顺手清掉的小事",
     },
   ];
 
@@ -136,9 +132,12 @@
   let overlayOpen = !isElectron;
   let overlayPinned = false;
   let showHandle = true;
-  let showLanes = true;
   let isDrawerOpen = false;
   let drawerModel = { items: [], count: 0 };
+  let projectsModel = { projects: [], activeCount: 0, needsNextStepCount: 0 };
+  let selectedDrawerTab = "all";
+  let isCreatingProject = false;
+  let projectCreateColor = "sage";
   let isDailyOpen = false;
   let dailyModel = {
     dateKey: "",
@@ -154,6 +153,7 @@
   let lastDailyRolloverCheckAt = 0;
   let composerSlot = null;
   let editingNoteId = null;
+  let composerMode = "create";
   let quietSyncNoteId = null;
   let composerPosting = false;
   let lastInteractive = null;
@@ -229,27 +229,9 @@
   // Mode / fabric of the stage
   // ---------------------------------------------------------------------------
 
-  function slotLane(slot) {
-    return SLOT_CONFIG[slot - 1] || SLOT_CONFIG[0];
-  }
-
-  function applyLaneVisibility() {
-    document.body.classList.toggle("lanes-enabled", showLanes);
-    if (lanesToggleButton) {
-      lanesToggleButton.textContent = showLanes ? "三车道标签：开" : "三车道标签：关";
-      lanesToggleButton.setAttribute("aria-pressed", showLanes ? "true" : "false");
-    }
-  }
-
-  function setShowLanes(next) {
-    showLanes = Boolean(next);
-    applyLaneVisibility();
-  }
-
   function applyMode() {
     document.body.classList.toggle("overlay-mode", isElectron);
     document.body.classList.toggle("preview-mode", !isElectron);
-    applyLaneVisibility();
 
     if (isElectron) {
       overlayOpen = false;
@@ -355,7 +337,6 @@
     overlayPinned = Boolean(state.isPinned);
     showHandle = state.showHandle !== false;
     app.classList.toggle("show-handle", showHandle);
-    if (typeof state.showLanes === "boolean") setShowLanes(state.showLanes);
     if (state.payload?.state && Array.isArray(state.payload.state.notes)) {
       applyModel(state.payload.state);
     }
@@ -574,7 +555,7 @@
       <header class="note-head">
         <span class="note-lane">
           <span class="slot-stamp">${pad(note.slot)}</span>
-          <span class="lane-tag">/ ${slotLane(note.slot).lane}</span>
+          <span class="project-crumb" hidden></span>
         </span>
         <span class="note-tags">
           <span class="source-pill"></span>
@@ -588,6 +569,10 @@
         <button class="note-action note-action--complete" type="button" data-action="complete" aria-label="完成这张便签">
           <svg viewBox="0 0 12 12" width="11" height="11" fill="none" aria-hidden="true" focusable="false"><path d="M2.4 6.3l2.4 2.4 4.8-5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
           <span>完成</span>
+        </button>
+        <button class="note-action note-action--slice" type="button" data-action="slice" title="把粗任务拆成主线与最细下一步" aria-label="把这张便签裁纸拆细">
+          <svg viewBox="0 0 12 12" width="11" height="11" fill="none" aria-hidden="true" focusable="false"><circle cx="3.2" cy="8.8" r="1.55" stroke="currentColor" stroke-width="1.25"/><circle cx="8.8" cy="8.8" r="1.55" stroke="currentColor" stroke-width="1.25"/><path d="M2.1 7.7L9.4 1.3M9.9 7.7L2.6 1.3" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/></svg>
+          <span>拆细</span>
         </button>
         <button class="note-action note-action--edit" type="button" data-action="edit" aria-label="编辑这张便签">
           <svg viewBox="0 0 12 12" width="11" height="11" fill="none" aria-hidden="true" focusable="false"><path d="M8.6 1.9a1.2 1.2 0 0 1 1.7 1.7L4.2 9.7l-2.3.6.6-2.3 6.1-6.1Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>
@@ -623,12 +608,18 @@
     const detail = element.querySelector(".note-detail");
     const time = element.querySelector(".note-time");
     const stamp = element.querySelector(".slot-stamp");
-    const laneTag = element.querySelector(".lane-tag");
+    const projectCrumb = element.querySelector(".project-crumb");
     const iso = note.createdAt || new Date().toISOString();
     const ageInfo = getNoteAgeInfo(iso);
 
     if (stamp) stamp.textContent = pad(note.slot);
-    if (laneTag) laneTag.textContent = `/ ${slotLane(note.slot).lane}`;
+    if (projectCrumb) {
+      const projectTitle =
+        typeof note.projectTitle === "string" ? note.projectTitle.trim() : "";
+      projectCrumb.textContent = projectTitle ? `· ${projectTitle}` : "";
+      projectCrumb.title = projectTitle;
+      projectCrumb.hidden = !projectTitle;
+    }
     if (title) {
       title.textContent = note.title || "未命名专注便签";
       title.title = note.title || "";
@@ -656,11 +647,18 @@
     }
 
     const completeButton = element.querySelector('[data-action="complete"]');
+    const sliceButton = element.querySelector('[data-action="slice"]');
     const editButton = element.querySelector('[data-action="edit"]');
     const parkButton = element.querySelector('[data-action="park"]');
     const removeButton = element.querySelector('[data-action="remove"]');
     if (completeButton) {
       completeButton.setAttribute("aria-label", `完成「${note.title || "这张便签"}」`);
+    }
+    if (sliceButton) {
+      sliceButton.setAttribute(
+        "aria-label",
+        `把「${note.title || "这张便签"}」裁纸拆细`,
+      );
     }
     if (editButton) {
       editButton.setAttribute("aria-label", `编辑「${note.title || "这张便签"}」`);
@@ -686,12 +684,9 @@
       `第 ${record.slot} 号空位，夹上一张专注便签`,
     );
     ghost.innerHTML = `
-      <span class="ghost-label">
-        <span class="ghost-index">${pad(record.slot)} · 空位</span>
-        <span class="lane-tag">/ ${slotLane(record.slot).lane}</span>
-      </span>
-      <span class="ghost-hint">+ 夹上一张专注便签</span>
-      <span class="ghost-whisper lane-hint">${slotLane(record.slot).laneHint}</span>
+      <span class="ghost-label">${pad(record.slot)} · 空位</span>
+      <span class="ghost-hint">+ 夹上一张最细的下一步</span>
+      <span class="ghost-whisper">坐下就能动手的具体小事</span>
     `;
     return ghost;
   }
@@ -739,8 +734,8 @@
       <div class="composer-head">
         <span class="composer-lane">
           <span>${pad(slot)} · ${isEdit ? "编辑" : "手写"}</span>
-          <span class="lane-tag">/ ${slotLane(slot).lane}</span>
         </span>
+        ${isEdit ? `<button class="composer-slice-switch" type="button" data-composer-switch-slice title="把粗任务拆成主线与最细下一步">拆细</button>` : ""}
         ${swatchMarkup}
         <button class="composer-close" type="button" data-composer-close aria-label="${isEdit ? "取消编辑" : "收起手写便签"}">×</button>
       </div>
@@ -764,6 +759,86 @@
       const detailInput = form.querySelector('input[name="detail"]');
       if (titleInput) titleInput.value = existingNote.title || "";
       if (detailInput) detailInput.value = existingNote.detail || "";
+    }
+
+    return form;
+  }
+
+  function buildSlicer(slot, note) {
+    const form = document.createElement("form");
+    form.className = "composer composer--slice";
+    form.dataset.slot = String(slot);
+    form.dataset.mode = "slice";
+    form.dataset.noteId = note.id;
+    form.dataset.color = VALID_COLORS.has(note.color) ? note.color : "cream";
+    form.setAttribute("novalidate", "novalidate");
+
+    const color = form.dataset.color;
+    const swatchMarkup = [
+      ["cream", "奶油和纸"],
+      ["sage", "鼠尾草和纸"],
+      ["apricot", "杏色和纸"],
+    ]
+      .map(
+        ([value, label]) => `
+          <button
+            class="composer-swatch${color === value ? " is-active" : ""}"
+            type="button"
+            data-color-choice="${value}"
+            data-color="${value}"
+            aria-label="${label}"
+            aria-pressed="${color === value ? "true" : "false"}"
+            title="${label}"
+          ></button>`,
+      )
+      .join("");
+
+    form.innerHTML = `
+      <div class="composer-head composer-slice-head">
+        <span class="composer-lane"><span>${pad(slot)} · 裁纸拆细</span></span>
+        <div class="composer-swatches" role="group" aria-label="选择纸张颜色">
+          ${swatchMarkup}
+        </div>
+        <button class="composer-close" type="button" data-composer-close aria-label="取消裁纸拆细">×</button>
+      </div>
+      <label class="composer-field composer-slice-project">
+        <span>归入长期主线（纸匣隔板）</span>
+        <input class="composer-input" name="projectTitle" type="text" maxlength="60" autocomplete="off" spellcheck="false" placeholder="例如：奥德赛计划" />
+      </label>
+      <div class="slice-tear-line" aria-hidden="true"><span>沿虚线裁成极细下一步</span></div>
+      <label class="composer-field composer-slice-steps">
+        <span>一行一个 15–45 分钟就能动手的微步骤</span>
+        <textarea
+          class="composer-textarea"
+          name="steps"
+          rows="3"
+          maxlength="600"
+          spellcheck="false"
+          placeholder="第 1 行：留绳上立刻做&#10;第 2 行：自动收入纸匣候补&#10;第 3 行：更多下一步…"
+        ></textarea>
+      </label>
+      <div class="composer-foot">
+        <span class="composer-hint">Ctrl+Enter 裁开 · Esc 取消</span>
+        <button class="composer-submit" type="submit">裁开</button>
+      </div>
+      <p class="composer-error" role="alert"></p>
+    `;
+
+    const projectInput = form.querySelector('input[name="projectTitle"]');
+    if (projectInput) {
+      projectInput.value =
+        (typeof note.projectTitle === "string" && note.projectTitle.trim()) ||
+        note.title ||
+        "";
+    }
+
+    const textarea = form.querySelector('textarea[name="steps"]');
+    if (textarea) {
+      if (typeof note.projectTitle === "string" && note.projectTitle.trim()) {
+        textarea.value = note.title || "";
+      } else if (note.detail) {
+        textarea.placeholder = `${textarea.placeholder}\n（原便签备注：${note.detail}）`;
+      }
     }
 
     return form;
@@ -806,7 +881,10 @@
       const editingNote = editingNoteId
         ? model.notes.find((candidate) => candidate.id === editingNoteId) || null
         : null;
-      const composer = buildComposer(record.slot, editingNote);
+      const composer =
+        composerMode === "slice" && editingNote
+          ? buildSlicer(record.slot, editingNote)
+          : buildComposer(record.slot, editingNote);
       record.composerEl = composer;
       record.noteEl = null;
       record.ghostEl = null;
@@ -876,6 +954,7 @@
 
     composerSlot = record.slot;
     editingNoteId = null;
+    composerMode = "create";
     if (bridge) {
       setInteractive(true, true);
       bridge.setComposing(true);
@@ -904,6 +983,7 @@
 
     composerSlot = record.slot;
     editingNoteId = note.id;
+    composerMode = "edit";
     if (bridge) {
       setInteractive(true, true);
       bridge.setComposing(true);
@@ -929,12 +1009,52 @@
     window.requestAnimationFrame(focusTitleInput);
   }
 
+  function openSlicer(record, note) {
+    if (!record || !note) return;
+    if (composerSlot !== null) closeComposer();
+
+    if (!isElectron) {
+      setOpenState(true);
+      manualPreviewClosed = false;
+    }
+
+    composerSlot = record.slot;
+    editingNoteId = note.id;
+    composerMode = "slice";
+    if (bridge) {
+      setInteractive(true, true);
+      bridge.setComposing(true);
+      bridge.focusWindow();
+    }
+
+    syncSlot(record);
+    announce(`正在把「${note.title || "这张便签"}」裁纸拆细。`);
+
+    const focusSteps = () => {
+      const textarea = record.mount.querySelector(
+        '.composer--slice textarea[name="steps"]',
+      );
+      if (!textarea || destroyed) return;
+      textarea.focus({ preventScroll: true });
+      const length = textarea.value.length;
+      try {
+        textarea.setSelectionRange(length, length);
+      } catch {
+        // Some textarea implementations do not support selection ranges.
+      }
+    };
+
+    focusSteps();
+    window.requestAnimationFrame(focusSteps);
+  }
+
   function closeComposer() {
     if (composerSlot === null) return;
     const slot = composerSlot;
     const editedId = editingNoteId;
     composerSlot = null;
     editingNoteId = null;
+    composerMode = "create";
     composerPosting = false;
     if (preservedInputState?.input?.closest(".composer")) {
       preservedInputState = null;
@@ -960,18 +1080,24 @@
 
   function setComposerBusy(form, busy) {
     if (!form) return;
-    const isEdit = form.dataset.mode === "edit";
+    const mode = form.dataset.mode;
+    const isEdit = mode === "edit";
+    const isSlice = mode === "slice";
     const submit = form.querySelector(".composer-submit");
-    const inputs = form.querySelectorAll(".composer-input");
+    const inputs = form.querySelectorAll(".composer-input, .composer-textarea");
     if (submit) {
       submit.disabled = busy;
       submit.textContent = busy
-        ? isEdit
-          ? "正在保存…"
-          : "正在夹上…"
-        : isEdit
-          ? "保存"
-          : "夹上";
+        ? isSlice
+          ? "正在裁开…"
+          : isEdit
+            ? "正在保存…"
+            : "正在夹上…"
+        : isSlice
+          ? "裁开"
+          : isEdit
+            ? "保存"
+            : "夹上";
     }
     for (const input of inputs) input.disabled = busy;
   }
@@ -1173,6 +1299,14 @@
         color: VALID_COLORS.has(raw.color) ? raw.color : SLOT_CONFIG[slot - 1].color,
         source: typeof raw.source === "string" ? raw.source : "manual",
         dailyId: typeof raw.dailyId === "string" ? raw.dailyId : "",
+        projectId: typeof raw.projectId === "string" ? raw.projectId : "",
+        projectTitle:
+          typeof raw.projectTitle === "string" ? raw.projectTitle : "",
+        projectColor: VALID_COLORS.has(raw.projectColor)
+          ? raw.projectColor
+          : VALID_COLORS.has(raw.color)
+            ? raw.color
+            : "",
         createdAt:
           typeof raw.createdAt === "string"
             ? raw.createdAt
@@ -1337,6 +1471,12 @@
         source: typeof raw.source === "string" ? raw.source : "manual",
         parkedAt: typeof raw.parkedAt === "string" ? raw.parkedAt : "",
         reason: typeof raw.reason === "string" ? raw.reason : "",
+        projectId: typeof raw.projectId === "string" ? raw.projectId : "",
+        projectTitle:
+          typeof raw.projectTitle === "string" ? raw.projectTitle : "",
+        projectColor: VALID_COLORS.has(raw.projectColor)
+          ? raw.projectColor
+          : "",
       });
     }
     return items;
@@ -1387,6 +1527,13 @@
     const title = document.createElement("p");
     title.className = "drawer-item-title";
     title.textContent = item.title;
+    if (item.projectTitle) {
+      const project = document.createElement("span");
+      project.className = "drawer-item-project";
+      project.textContent = `· ${item.projectTitle}`;
+      project.title = item.projectTitle;
+      title.append(project);
+    }
 
     const detail = document.createElement("p");
     detail.className = "drawer-item-detail";
@@ -1427,15 +1574,325 @@
     return element;
   }
 
+  // ---------------------------------------------------------------------------
+  // Project dividers (长期主线隔板)
+  // ---------------------------------------------------------------------------
+
+  function normalizeProjects(rawProjects) {
+    if (!Array.isArray(rawProjects)) return [];
+    const projects = [];
+    for (const [index, raw] of rawProjects.entries()) {
+      if (!raw || typeof raw !== "object") continue;
+      const drawerCount = Number.isInteger(raw.drawerCount)
+        ? Math.max(0, raw.drawerCount)
+        : 0;
+      const activeNoteCount = Number.isInteger(raw.activeNoteCount)
+        ? Math.max(0, raw.activeNoteCount)
+        : 0;
+      const activeSlots = Array.isArray(raw.activeSlots)
+        ? raw.activeSlots
+            .map((slot) => Number(slot))
+            .filter((slot) => Number.isInteger(slot) && slot >= 1 && slot <= MAX_SLOTS)
+            .sort((a, b) => a - b)
+        : [];
+      projects.push({
+        id: String(raw.id || `project-${index}`),
+        title:
+          typeof raw.title === "string" && raw.title.trim()
+            ? raw.title
+            : "未命名主线",
+        color: VALID_COLORS.has(raw.color) ? raw.color : "cream",
+        status: raw.status === "archived" ? "archived" : "active",
+        drawerCount,
+        activeNoteCount,
+        activeSlots,
+        needsNextStep:
+          typeof raw.needsNextStep === "boolean"
+            ? raw.needsNextStep
+            : raw.status !== "archived" &&
+              drawerCount === 0 &&
+              activeNoteCount === 0,
+      });
+    }
+    return projects;
+  }
+
+  function activeProjects() {
+    return projectsModel.projects.filter((project) => project.status === "active");
+  }
+
+  function selectedProject() {
+    if (selectedDrawerTab === "all" || selectedDrawerTab === "loose") return null;
+    return (
+      projectsModel.projects.find(
+        (project) =>
+          project.id === selectedDrawerTab && project.status === "active",
+      ) || null
+    );
+  }
+
+  function ensureValidDrawerTab() {
+    if (selectedDrawerTab === "all" || selectedDrawerTab === "loose") return;
+    const stillActive = projectsModel.projects.some(
+      (project) =>
+        project.id === selectedDrawerTab && project.status === "active",
+    );
+    if (!stillActive) selectedDrawerTab = "all";
+  }
+
+  function applyProjects(next) {
+    const rawProjects = Array.isArray(next)
+      ? next
+      : Array.isArray(next?.projects)
+        ? next.projects
+        : null;
+    if (!rawProjects) return false;
+
+    const projects = normalizeProjects(rawProjects);
+    projectsModel = {
+      projects,
+      activeCount: Number.isInteger(next?.activeCount)
+        ? next.activeCount
+        : projects.filter((project) => project.status === "active").length,
+      needsNextStepCount: Number.isInteger(next?.needsNextStepCount)
+        ? next.needsNextStepCount
+        : projects.filter((project) => project.needsNextStep).length,
+    };
+    ensureValidDrawerTab();
+    renderProjectTabs();
+    renderDrawer();
+    return true;
+  }
+
+  async function refreshProjects({ quiet = true } = {}) {
+    try {
+      const result = await apiRequest("/api/projects");
+      if (
+        !result.response.ok ||
+        !result.data ||
+        !Array.isArray(result.data.projects)
+      ) {
+        throw new Error(
+          result.data?.error || `主线隔板返回了 HTTP ${result.status}`,
+        );
+      }
+      applyProjects(result.data);
+      return result.data;
+    } catch (error) {
+      if (!quiet) announce(`读取主线隔板失败：${error.message}`);
+      return null;
+    }
+  }
+
+  function createProjectTab(tab, label, options = {}) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "project-tab";
+    button.dataset.projectTab = tab;
+    if (options.extraClass) button.classList.add(options.extraClass);
+    if (options.active) {
+      button.classList.add("is-active");
+      button.setAttribute("aria-pressed", "true");
+    } else {
+      button.setAttribute("aria-pressed", "false");
+    }
+
+    if (options.color) {
+      const dot = document.createElement("span");
+      dot.className = "tab-color-dot";
+      dot.dataset.color = options.color;
+      dot.setAttribute("aria-hidden", "true");
+      button.append(dot);
+    }
+
+    const text = document.createElement("span");
+    text.className = "project-tab-label";
+    text.textContent = label;
+    text.title = label;
+    button.append(text);
+
+    if (options.pulse) {
+      const pulse = document.createElement("span");
+      pulse.className = "tab-pulse-dot";
+      pulse.title = "待续下一步";
+      pulse.setAttribute("aria-label", "待续下一步");
+      button.append(pulse);
+    } else if (options.count !== null && options.count !== undefined) {
+      const count = document.createElement("span");
+      count.className = "project-tab-count";
+      count.textContent = String(options.count);
+      button.append(count);
+    }
+
+    return button;
+  }
+
+  function updateDrawerFormContext() {
+    const input = drawerForm?.querySelector('input[name="title"]');
+    if (!input) return;
+    const project = selectedProject();
+    input.placeholder = project
+      ? `往「${project.title}」添一个最细下一步，回车收入…`
+      : "记下一件稍后再做的最细小步，回车收入木匣…";
+  }
+
+  function renderProjectTabs() {
+    if (!projectTabs) return;
+
+    const tabs = [
+      createProjectTab("all", "全部", {
+        active: selectedDrawerTab === "all",
+        count: drawerModel.count,
+      }),
+    ];
+
+    for (const project of activeProjects()) {
+      tabs.push(
+        createProjectTab(project.id, project.title, {
+          active: selectedDrawerTab === project.id,
+          color: project.color,
+          count: project.needsNextStep ? null : project.drawerCount,
+          pulse: project.needsNextStep,
+        }),
+      );
+    }
+
+    const hasLoose = drawerModel.items.some((item) => !item.projectId);
+    if (hasLoose || selectedDrawerTab === "loose") {
+      tabs.push(
+        createProjectTab("loose", "散笺", {
+          active: selectedDrawerTab === "loose",
+        }),
+      );
+    }
+
+    const createTab = createProjectTab("new", "+ 主线", {
+      active: isCreatingProject,
+      extraClass: "project-tab--new",
+    });
+    createTab.dataset.projectNew = "1";
+    delete createTab.dataset.projectTab;
+    createTab.setAttribute("aria-expanded", isCreatingProject ? "true" : "false");
+    createTab.setAttribute(
+      "aria-label",
+      isCreatingProject ? "收起新建主线隔板" : "新建长期主线隔板",
+    );
+    tabs.push(createTab);
+
+    projectTabs.replaceChildren(...tabs);
+
+    if (projectCreateForm) {
+      projectCreateForm.hidden = !isCreatingProject;
+    }
+    updateDrawerFormContext();
+  }
+
+  function createDrawerPulseBanner(project) {
+    const banner = document.createElement("button");
+    banner.type = "button";
+    banner.className = "drawer-pulse-banner";
+    banner.dataset.projectPulseJump = project.id;
+    banner.setAttribute(
+      "aria-label",
+      `「${project.title}」已走完当前微步，点此续写下一步`,
+    );
+
+    const dot = document.createElement("span");
+    dot.className = "drawer-pulse-dot";
+    dot.setAttribute("aria-hidden", "true");
+
+    const text = document.createElement("span");
+    text.className = "drawer-pulse-text";
+    text.textContent = `「${project.title}」等主线已走完当前微步 · 点此续写下一步 →`;
+
+    banner.append(dot, text);
+    return banner;
+  }
+
+  function createProjectPulseCard(project) {
+    const card = document.createElement("section");
+    card.className = "project-pulse-card";
+    card.dataset.projectId = project.id;
+    if (project.needsNextStep) card.classList.add("is-exhausted");
+
+    const seal = document.createElement("span");
+    seal.className = "project-pulse-seal";
+    seal.setAttribute("aria-hidden", "true");
+
+    const copy = document.createElement("div");
+    copy.className = "project-pulse-copy";
+
+    const title = document.createElement("p");
+    title.className = "project-pulse-title";
+    title.textContent = project.needsNextStep
+      ? `「${project.title}」眼下已无下一步`
+      : `「${project.title}」纸匣暂时空着`;
+
+    const text = document.createElement("p");
+    text.className = "project-pulse-text";
+    text.textContent = project.needsNextStep
+      ? "刚才的步骤已走完。趁热在上方记下下一个最小问题，或将此主线结项归档。"
+      : `绳上正挂着「${project.title}」的微步（${pad(
+          project.activeSlots[0] || 1,
+        )} 号夹）· 可在上方提前备好下一步`;
+
+    const actions = document.createElement("div");
+    actions.className = "project-pulse-actions";
+
+    if (project.needsNextStep) {
+      const write = document.createElement("button");
+      write.type = "button";
+      write.className = "project-pulse-action";
+      write.dataset.pulseWrite = project.id;
+      write.textContent = "续写下一步";
+      actions.append(write);
+    }
+
+    const archive = document.createElement("button");
+    archive.type = "button";
+    archive.className = "project-pulse-action project-pulse-action--quiet";
+    archive.dataset.projectArchive = project.id;
+    archive.textContent = "结项归档";
+    actions.append(archive);
+
+    copy.append(title, text, actions);
+    card.append(seal, copy);
+    return card;
+  }
+
   function renderDrawer() {
     if (!drawerList) return;
-    const items = drawerModel.items;
-    const count = drawerModel.count;
-    drawerList.replaceChildren(...items.map(createDrawerItemElement));
-    if (drawerEmpty) drawerEmpty.hidden = items.length > 0;
-    if (drawerMeta) {
-      drawerMeta.textContent = count > 0 ? `${pad(count)} 张候补` : "空匣";
+    const project = selectedProject();
+    let items = drawerModel.items;
+    if (project) {
+      items = items.filter((item) => item.projectId === project.id);
+    } else if (selectedDrawerTab === "loose") {
+      items = items.filter((item) => !item.projectId);
     }
+
+    const nodes = items.map(createDrawerItemElement);
+
+    if (selectedDrawerTab === "all") {
+      const exhausted = activeProjects().find((project) => project.needsNextStep);
+      if (exhausted) nodes.unshift(createDrawerPulseBanner(exhausted));
+    }
+
+    if (project && items.length === 0) {
+      nodes.push(createProjectPulseCard(project));
+    }
+
+    drawerList.replaceChildren(...nodes);
+    if (drawerEmpty) drawerEmpty.hidden = project ? true : items.length > 0;
+    if (drawerMeta) {
+      if (project) {
+        drawerMeta.textContent =
+          items.length > 0 ? `${pad(items.length)} 步候补` : "空匣";
+      } else {
+        drawerMeta.textContent =
+          drawerModel.count > 0 ? `${pad(drawerModel.count)} 张候补` : "空匣";
+      }
+    }
+    updateDrawerFormContext();
   }
 
   function applyDrawer(next) {
@@ -1453,6 +1910,7 @@
         ? next.count
         : items.length;
     drawerModel = { items, count };
+    renderProjectTabs();
     renderDrawer();
     updateDrawerBadge();
     return true;
@@ -1514,6 +1972,7 @@
     }
     if (bridge) setInteractive(true, true);
     void refreshDrawer();
+    void refreshProjects();
     window.requestAnimationFrame(() => {
       if (destroyed || !drawerList || !isDrawerOpen) return;
       drawerList.scrollTop = 0;
@@ -1552,17 +2011,24 @@
 
     if (submit) submit.disabled = true;
     try {
+      const project = selectedProject();
+      const body = { title, source: "manual" };
+      if (project) body.projectId = project.id;
       const result = await apiRequest("/api/drawer", {
         method: "POST",
-        body: { title, source: "manual" },
+        body,
       });
       if (!result.response.ok || !result.data.ok) {
         throw new Error(result.data.error || `放入失败（HTTP ${result.status}）`);
       }
       if (input) input.value = "";
-      await refreshDrawer();
+      await Promise.all([refreshDrawer(), refreshProjects()]);
       if (drawerList) drawerList.scrollTop = drawerList.scrollHeight;
-      announce(`已把「${title}」放进暂存抽屉。`);
+      announce(
+        project
+          ? `已把「${title}」放进「${project.title}」的纸匣隔板。`
+          : `已把「${title}」放进暂存抽屉。`,
+      );
     } catch (error) {
       announce(`放入暂存抽屉失败：${error.message}`);
     } finally {
@@ -1599,6 +2065,7 @@
 
       await refreshNotes();
       await refreshDrawer();
+      await refreshProjects();
 
       const pulledTitle = result.data.note?.title || item.title;
       const remaining = Number.isInteger(result.data.drawerCount)
@@ -1637,10 +2104,118 @@
         throw new Error(result.data.error || `移除失败（HTTP ${result.status}）`);
       }
       await refreshDrawer();
+      await refreshProjects();
       announce(`已从暂存抽屉移除「${item.title}」。`);
     } catch (error) {
       announce(`从暂存抽屉移除失败：${error.message}`);
       await refreshDrawer();
+    } finally {
+      if (!destroyed && button && button.isConnected) {
+        delete button.dataset.busy;
+        button.disabled = false;
+      }
+    }
+  }
+
+  function focusDrawerInput() {
+    const input = drawerForm?.querySelector('input[name="title"]');
+    if (!input || destroyed) return;
+    if (bridge) {
+      setInteractive(true, true);
+      bridge.focusWindow();
+    }
+    input.focus({ preventScroll: true });
+  }
+
+  function toggleProjectCreateForm(force) {
+    isCreatingProject =
+      typeof force === "boolean" ? force : !isCreatingProject;
+    renderProjectTabs();
+    if (!isCreatingProject) return;
+    window.requestAnimationFrame(() => {
+      if (destroyed || !projectCreateForm || projectCreateForm.hidden) return;
+      projectCreateForm
+        .querySelector(".project-create-input")
+        ?.focus({ preventScroll: true });
+    });
+  }
+
+  async function submitProjectCreateForm(form) {
+    if (!form) return;
+    const input = form.querySelector(".project-create-input");
+    const submit = form.querySelector(".drawer-submit");
+    const title = (input?.value || "").trim();
+    if (!title) {
+      input?.focus({ preventScroll: true });
+      return;
+    }
+    if (submit) submit.disabled = true;
+
+    try {
+      const result = await apiRequest("/api/projects", {
+        method: "POST",
+        body: { title, color: projectCreateColor },
+      });
+      if (!result.response.ok || !result.data.ok) {
+        throw new Error(
+          result.data.error || `建立主线隔板失败（HTTP ${result.status}）`,
+        );
+      }
+
+      const project = result.data.project || null;
+      isCreatingProject = false;
+      if (projectCreateForm) projectCreateForm.hidden = true;
+      if (input) input.value = "";
+
+      await refreshProjects();
+      if (project?.id) selectedDrawerTab = project.id;
+      ensureValidDrawerTab();
+      renderProjectTabs();
+      renderDrawer();
+
+      window.requestAnimationFrame(focusDrawerInput);
+      showCalmReminder(
+        `已建好主线隔板「${project?.title || title}」`,
+        "现在直接写下这张隔板里的第一个最细下一步",
+        4200,
+      );
+      announce(`已新建长期主线隔板「${project?.title || title}」。`);
+    } catch (error) {
+      announce(`建立主线隔板失败：${error.message}`);
+    } finally {
+      if (!destroyed && submit && submit.isConnected) {
+        submit.disabled = false;
+      }
+    }
+  }
+
+  async function archiveProject(project, button) {
+    if (!project || (button && button.dataset.busy === "1")) return;
+    if (button) {
+      button.dataset.busy = "1";
+      button.disabled = true;
+    }
+    try {
+      const result = await apiRequest(
+        `/api/projects/${encodeURIComponent(project.id)}/archive`,
+        { method: "POST", body: {} },
+      );
+      if (!result.response.ok || !result.data.ok) {
+        throw new Error(
+          result.data.error || `归档失败（HTTP ${result.status}）`,
+        );
+      }
+      if (selectedDrawerTab === project.id) selectedDrawerTab = "all";
+      await Promise.all([refreshProjects(), refreshDrawer()]);
+      showCalmReminder(
+        `已把「${project.title}」结项归档`,
+        "这条主线的来源仍保留在已完成的便签里",
+        4200,
+      );
+      announce(`已归档长期主线「${project.title}」。`);
+    } catch (error) {
+      announce(`归档主线失败：${error.message}`);
+      await refreshProjects();
     } finally {
       if (!destroyed && button && button.isConnected) {
         delete button.dataset.busy;
@@ -2166,25 +2741,38 @@
       }
 
       const autoPulledNote = result.data.autoPulledNote || null;
+      const exhaustedProject = result.data.exhaustedProject || null;
       const drawerCount = Number.isInteger(result.data.drawerCount)
         ? result.data.drawerCount
         : null;
 
-      await refreshNotes();
-      await refreshDrawer();
+      await Promise.all([
+        refreshNotes(),
+        refreshDrawer(),
+        refreshProjects(),
+      ]);
 
       if (autoPulledNote) {
         showCalmReminder(
           `已完成「${note.title}」· 已从暂存抽屉拉出「${autoPulledNote.title}」补位`,
-          drawerCount && drawerCount > 0
-            ? `抽屉里还剩 ${drawerCount} 条待办`
-            : "暂存抽屉已清空",
-          4200,
+          exhaustedProject
+            ? `「${exhaustedProject.title}」已走完当前微步 · 稍后可在纸匣续上下一步`
+            : drawerCount && drawerCount > 0
+              ? `抽屉里还剩 ${drawerCount} 条待办`
+              : "暂存抽屉已清空",
+          4400,
         );
         announce(
           `「${note.title}」已完成，已从暂存抽屉拉出「${autoPulledNote.title}」补位。`,
         );
       } else {
+        if (exhaustedProject) {
+          showCalmReminder(
+            `已完成「${note.title}」`,
+            `「${exhaustedProject.title}」已走完当前微步 · 稍后可在纸匣续上下一步`,
+            4400,
+          );
+        }
         announce(`「${note.title}」已完成，晾衣绳轻了一点。`);
       }
     } catch (error) {
@@ -2212,6 +2800,7 @@
         throw new Error(result.data.error || `移除失败（HTTP ${result.status}）`);
       }
       await refreshNotes();
+      await refreshProjects();
       announce(`已从晾衣绳取下「${note.title}」。`);
     } catch (error) {
       noteElement.classList.remove("is-removing");
@@ -2247,6 +2836,7 @@
 
       await refreshNotes();
       await refreshDrawer();
+      await refreshProjects();
 
       showCalmReminder(
         `已将「${note.title}」先收进暂存抽屉，腾出空位`,
@@ -2339,6 +2929,95 @@
       setComposerError(
         form,
         result.data.error || `保存失败（HTTP ${result.status}）`,
+      );
+    } catch (error) {
+      setComposerError(form, `无法连接本地服务：${error.message}`);
+    } finally {
+      if (!destroyed && form.isConnected) {
+        composerPosting = false;
+        setComposerBusy(form, false);
+      }
+    }
+  }
+
+  function parseSliceSteps(raw) {
+    return String(raw || "")
+      .split(/\r?\n/)
+      .map((line) =>
+        line
+          .replace(/^\s*(?:\d+[\.\)、]\s*|[-*•]\s*)/, "")
+          .trim(),
+      )
+      .filter(Boolean)
+      .slice(0, 12);
+  }
+
+  async function submitSlicer(form) {
+    if (!form || composerPosting) return;
+    const noteId = form.dataset.noteId || "";
+    const projectInput = form.querySelector('input[name="projectTitle"]');
+    const textarea = form.querySelector('textarea[name="steps"]');
+    const projectTitle = (projectInput?.value || "").trim();
+    const color = VALID_COLORS.has(form.dataset.color)
+      ? form.dataset.color
+      : "cream";
+    const steps = parseSliceSteps(textarea?.value || "");
+
+    setComposerError(form, "");
+    if (steps.length === 0) {
+      setComposerError(form, "至少写下第 1 个最细下一步，才能动手。");
+      textarea?.focus({ preventScroll: true });
+      return;
+    }
+    if (!noteId) {
+      setComposerError(form, "这张便签已经不在了，先刷新晾衣绳。");
+      return;
+    }
+
+    composerPosting = true;
+    setComposerBusy(form, true);
+
+    try {
+      const result = await apiRequest(
+        `/api/notes/${encodeURIComponent(noteId)}/slice`,
+        {
+          method: "POST",
+          body: {
+            projectTitle: projectTitle || undefined,
+            color,
+            steps,
+          },
+        },
+      );
+
+      if (!result.response.ok || !result.data.ok) {
+        setComposerError(
+          form,
+          result.data.error || `裁开失败（HTTP ${result.status}）`,
+        );
+        return;
+      }
+
+      const project = result.data.project || { title: projectTitle || "这条主线" };
+      const queuedCount = Array.isArray(result.data.queuedItems)
+        ? result.data.queuedItems.length
+        : Math.max(0, steps.length - 1);
+
+      quietSyncNoteId = noteId;
+      closeComposer();
+      await Promise.all([
+        refreshNotes(),
+        refreshDrawer(),
+        refreshProjects(),
+      ]);
+
+      showCalmReminder(
+        `已裁开「${project.title}」`,
+        `第 1 步留绳上，其余 ${queuedCount} 步已入纸匣隔板`,
+        4400,
+      );
+      announce(
+        `已把「${project.title}」裁开：第 1 步留在绳上，其余 ${queuedCount} 步收进纸匣隔板。`,
       );
     } catch (error) {
       setComposerError(form, `无法连接本地服务：${error.message}`);
@@ -2706,6 +3385,7 @@
         refreshNotes({ quiet: false }),
         refreshDrawer({ quiet: false }),
         refreshDaily({ quiet: false }),
+        refreshProjects({ quiet: false }),
       ]);
       if (data) {
         announce(
@@ -2732,7 +3412,7 @@
       });
 
       if (result.response.ok && result.data.ok) {
-        await refreshDrawer();
+        await Promise.all([refreshDrawer(), refreshProjects()]);
         openDrawer();
         announce(`已往暂存抽屉放入「${sample.title}」。`);
       } else {
@@ -2750,6 +3430,73 @@
       );
     } finally {
       setButtonBusy(drawerAddButton, false);
+    }
+  }
+
+  async function simulateProjectSlice() {
+    if (!projectSliceButton || projectSliceButton.dataset.busy === "1") return;
+    setButtonBusy(projectSliceButton, true);
+    setOpenState(true);
+    manualPreviewClosed = false;
+    previewHoverArmed = true;
+
+    try {
+      const result = await apiRequest("/api/projects/slice", {
+        method: "POST",
+        body: {
+          projectTitle: "奥德赛计划",
+          color: "sage",
+          steps: [
+            "列出未来三年三个版本的身份关键词",
+            "给版本 A 找两位现实参考人物",
+            "写下本周能验证的一个 30 分钟微实验",
+          ],
+          source: "antigravity",
+        },
+      });
+
+      if (!result.response.ok || !result.data.ok) {
+        showInspector(result.data, `请求失败 · HTTP ${result.status}`);
+        return;
+      }
+
+      const project = result.data.project || null;
+      const queuedCount = Array.isArray(result.data.queuedItems)
+        ? result.data.queuedItems.length
+        : 0;
+
+      await Promise.all([
+        refreshNotes(),
+        refreshDrawer(),
+        refreshProjects(),
+      ]);
+
+      if (project?.id) selectedDrawerTab = project.id;
+      ensureValidDrawerTab();
+      renderProjectTabs();
+      renderDrawer();
+      openDrawer();
+
+      showCalmReminder(
+        `已拆出主线「${project?.title || "奥德赛计划"}」`,
+        result.data.hungNote
+          ? `第 1 步已挂上绳，其余 ${queuedCount} 步在纸匣隔板候补`
+          : `晾衣绳满了，${queuedCount} 步都安全收进纸匣隔板`,
+        4400,
+      );
+      announce(`已模拟主线拆步并拉下暂存纸匣。`);
+    } catch (error) {
+      showInspector(
+        {
+          ok: false,
+          code: "API_UNAVAILABLE",
+          error: error.message,
+          hint: `请确认 http://127.0.0.1:${configPort} 正在运行。`,
+        },
+        "LOCAL API · 连接失败",
+      );
+    } finally {
+      setButtonBusy(projectSliceButton, false);
     }
   }
 
@@ -2915,6 +3662,7 @@
       if (!data) return;
       applyModel(data);
       applyDrawerPayload(data);
+      if (Array.isArray(data.projects)) applyProjects(data);
       if (data.daily) applyDaily(data.daily);
     });
 
@@ -2950,6 +3698,11 @@
     sse.addEventListener("drawer_updated", (event) => {
       const data = parseEventData(event);
       if (!applyDrawerPayload(data)) void refreshDrawer();
+    });
+
+    sse.addEventListener("projects_updated", (event) => {
+      const data = parseEventData(event);
+      if (!applyProjects(data)) void refreshProjects();
     });
 
     sse.addEventListener("daily_updated", (event) => {
@@ -3041,6 +3794,65 @@
       else if (isDrawerOpen) closeDrawer();
     });
 
+    projectTabs?.addEventListener("click", (event) => {
+      const target = event.target instanceof Element ? event.target : null;
+      if (!target) return;
+
+      const newTab = target.closest("[data-project-new]");
+      if (newTab) {
+        toggleProjectCreateForm();
+        return;
+      }
+
+      const tab = target.closest("[data-project-tab]");
+      if (!tab) return;
+      const nextTab = tab.dataset.projectTab;
+      if (nextTab !== "all" && nextTab !== "loose") {
+        const exists = projectsModel.projects.some(
+          (project) => project.id === nextTab && project.status === "active",
+        );
+        if (!exists) return;
+      }
+      selectedDrawerTab = nextTab;
+      isCreatingProject = false;
+      renderProjectTabs();
+      renderDrawer();
+      if (drawerList) drawerList.scrollTop = 0;
+      const project = selectedProject();
+      announce(
+        project ? `正在查看主线「${project.title}」的纸匣隔板。` : "正在查看全部纸匣。",
+      );
+    });
+
+    projectCreateForm?.addEventListener("submit", (event) => {
+      event.preventDefault();
+      void submitProjectCreateForm(projectCreateForm);
+    });
+
+    projectCreateForm?.addEventListener("click", (event) => {
+      const target = event.target instanceof Element ? event.target : null;
+      const swatch = target?.closest("[data-project-color]");
+      if (!swatch) return;
+      const chosen = swatch.dataset.projectColor;
+      if (!VALID_COLORS.has(chosen)) return;
+      projectCreateColor = chosen;
+      for (const option of projectCreateForm.querySelectorAll(
+        "[data-project-color]",
+      )) {
+        const active = option === swatch;
+        option.classList.toggle("is-active", active);
+        option.setAttribute("aria-pressed", active ? "true" : "false");
+      }
+    });
+
+    projectCreateForm?.addEventListener("focusin", (event) => {
+      if (!bridge) return;
+      if (event.target instanceof Element) {
+        setInteractive(true, true);
+        bridge.focusWindow();
+      }
+    });
+
     drawerForm?.addEventListener("submit", (event) => {
       event.preventDefault();
       void submitDrawerForm(drawerForm);
@@ -3060,6 +3872,34 @@
     drawerList?.addEventListener("click", (event) => {
       const target = event.target instanceof Element ? event.target : null;
       if (!target) return;
+
+      const jump = target.closest("[data-project-pulse-jump]");
+      if (jump) {
+        const projectId = jump.dataset.projectPulseJump;
+        if (projectId) {
+          selectedDrawerTab = projectId;
+          renderProjectTabs();
+          renderDrawer();
+          focusDrawerInput();
+        }
+        return;
+      }
+
+      const write = target.closest("[data-pulse-write]");
+      if (write) {
+        focusDrawerInput();
+        return;
+      }
+
+      const archiveButton = target.closest("[data-project-archive]");
+      if (archiveButton) {
+        const project = projectsModel.projects.find(
+          (candidate) => candidate.id === archiveButton.dataset.projectArchive,
+        );
+        if (project) void archiveProject(project, archiveButton);
+        return;
+      }
+
       const itemElement = target.closest(".drawer-item");
       if (!itemElement) return;
       const item = drawerModel.items.find(
@@ -3145,6 +3985,18 @@
         return;
       }
 
+      if (target.closest("[data-composer-switch-slice]")) {
+        const form = target.closest(".composer");
+        const noteId = form?.dataset.noteId;
+        const note = noteId
+          ? model.notes.find((candidate) => candidate.id === noteId)
+          : null;
+        if (note) {
+          openSlicer(slotRecords.get(note.slot), note);
+        }
+        return;
+      }
+
       const swatch = target.closest("[data-color-choice]");
       if (swatch) {
         const form = swatch.closest(".composer");
@@ -3170,6 +4022,8 @@
         if (!note) return;
         if (action.dataset.action === "complete") {
           void completeNote(note, noteElement);
+        } else if (action.dataset.action === "slice") {
+          openSlicer(slotRecords.get(note.slot), note);
         } else if (action.dataset.action === "edit") {
           openEditor(slotRecords.get(note.slot), note);
         } else if (action.dataset.action === "park") {
@@ -3208,14 +4062,29 @@
       if (!(form instanceof HTMLFormElement)) return;
       if (!form.classList.contains("composer")) return;
       event.preventDefault();
-      void submitComposer(form);
+      if (form.dataset.mode === "slice") {
+        void submitSlicer(form);
+      } else {
+        void submitComposer(form);
+      }
+    });
+
+    slotsRoot.addEventListener("keydown", (event) => {
+      if (event.key !== "Enter" || !(event.ctrlKey || event.metaKey)) return;
+      const target = event.target;
+      if (!(target instanceof HTMLTextAreaElement)) return;
+      if (!target.closest(".composer--slice")) return;
+      const form = target.closest("form");
+      if (!form) return;
+      event.preventDefault();
+      form.requestSubmit();
     });
 
     slotsRoot.addEventListener("focusin", (event) => {
       if (!bridge) return;
       if (
         event.target instanceof Element &&
-        event.target.closest(".composer-input")
+        event.target.closest(".composer-input, .composer-textarea")
       ) {
         setInteractive(true, true);
         bridge.focusWindow();
@@ -3285,9 +4154,8 @@
       toggleDaily();
     });
 
-    lanesToggleButton?.addEventListener("click", () => {
-      setShowLanes(!showLanes);
-      announce(showLanes ? "三车道角色标签已打开。" : "三车道角色标签已收起。");
+    projectSliceButton?.addEventListener("click", () => {
+      void simulateProjectSlice();
     });
 
     inspectorClose?.addEventListener("click", hideInspector);
@@ -3335,6 +4203,8 @@
     await refreshNotes();
     if (destroyed) return;
     await refreshDrawer();
+    if (destroyed) return;
+    await refreshProjects();
     if (destroyed) return;
     await refreshDaily();
     if (destroyed) return;
