@@ -166,6 +166,7 @@
   let previewGraceTimer = null;
   let manualPreviewClosed = false;
   let previewHoverArmed = false;
+  let preservedInputState = null;
   let sampleIndex = 0;
   let drawerSampleIndex = 0;
   let lastFullKey = "";
@@ -262,6 +263,49 @@
     }
   }
 
+  function rememberPreservedInputState() {
+    const active = document.activeElement;
+    const isTextField =
+      active instanceof HTMLInputElement ||
+      active instanceof HTMLTextAreaElement;
+    if (isTextField) {
+      const insideDraftSurface =
+        Boolean(active.closest(".composer")) ||
+        Boolean(holdingDrawer && holdingDrawer.contains(active)) ||
+        Boolean(dailyDrawer && dailyDrawer.contains(active));
+      if (insideDraftSurface) {
+        preservedInputState = {
+          input: active,
+          start: active.selectionStart,
+          end: active.selectionEnd,
+        };
+        active.blur();
+        return;
+      }
+    }
+
+    const surfaces = [];
+    if (isDrawerOpen && holdingDrawer) surfaces.push(holdingDrawer);
+    if (isDailyOpen && dailyDrawer) surfaces.push(dailyDrawer);
+    if (composerSlot !== null) {
+      const composer = document.querySelector(".composer");
+      if (composer) surfaces.push(composer);
+    }
+    for (const surface of surfaces) {
+      for (const input of surface.querySelectorAll("input, textarea")) {
+        if (input.value) {
+          preservedInputState = {
+            input,
+            start: input.value.length,
+            end: input.value.length,
+          };
+          return;
+        }
+      }
+    }
+    preservedInputState = null;
+  }
+
   function setOpenState(open) {
     const next = Boolean(open);
     const wasOpen = overlayOpen;
@@ -276,13 +320,32 @@
         manualPreviewClosed = false;
         previewHoverArmed = true;
       }
+      if (isDrawerOpen || isDailyOpen || composerSlot !== null) {
+        if (bridge) setInteractive(true, true);
+        const saved = preservedInputState;
+        if (saved && saved.input && saved.input.isConnected) {
+          window.requestAnimationFrame(() => {
+            if (destroyed || !overlayOpen || !saved.input.isConnected) return;
+            if (bridge) bridge.focusWindow();
+            saved.input.focus({ preventScroll: true });
+            if (
+              typeof saved.start === "number" &&
+              typeof saved.end === "number"
+            ) {
+              try {
+                saved.input.setSelectionRange(saved.start, saved.end);
+              } catch {
+                // Some input types do not support selection ranges.
+              }
+            }
+          });
+        }
+      }
     }
 
     if (!next) {
       previewHoverArmed = false;
-      if (composerSlot !== null) closeComposer();
-      if (isDrawerOpen) closeDrawer();
-      if (isDailyOpen) closeDaily();
+      rememberPreservedInputState();
       if (bridge) setInteractive(false, true);
     }
   }
@@ -873,6 +936,9 @@
     composerSlot = null;
     editingNoteId = null;
     composerPosting = false;
+    if (preservedInputState?.input?.closest(".composer")) {
+      preservedInputState = null;
+    }
     if (editedId && quietSyncNoteId === null) quietSyncNoteId = editedId;
 
     if (bridge) {
@@ -1457,6 +1523,12 @@
 
   function closeDrawer() {
     if (!isDrawerOpen) return;
+    if (
+      preservedInputState?.input &&
+      holdingDrawer?.contains(preservedInputState.input)
+    ) {
+      preservedInputState = null;
+    }
     applyDrawerOpenState(false);
     syncPanelBridgeState();
     if (bridge) setInteractive(composerSlot !== null, true);
@@ -1884,6 +1956,12 @@
 
   function closeDaily() {
     if (!isDailyOpen) return;
+    if (
+      preservedInputState?.input &&
+      dailyDrawer?.contains(preservedInputState.input)
+    ) {
+      preservedInputState = null;
+    }
     applyDailyOpenState(false);
     syncPanelBridgeState();
     if (bridge) setInteractive(composerSlot !== null, true);
@@ -2703,7 +2781,9 @@
   function handlePointerMove(event) {
     if (isElectron) {
       const hovered = interactiveTargetFor(event.target);
-      setInteractive(dragPointer !== null || hovered || composerSlot !== null);
+      setInteractive(
+        overlayOpen && (dragPointer !== null || hovered || composerSlot !== null),
+      );
       return;
     }
 
@@ -2738,7 +2818,7 @@
         ),
     );
     const insideDropZone =
-      event.clientY <= 385 &&
+      event.clientY <= 408 &&
       event.clientX >= stageRect.left &&
       event.clientX <= stageRect.right;
 
@@ -2759,21 +2839,13 @@
     previewGraceTimer = window.setTimeout(() => {
       previewGraceTimer = null;
       if (destroyed || isElectron || manualPreviewClosed) return;
-      if (composerSlot !== null || isDrawerOpen || isDailyOpen) return;
       setOpenState(false);
     }, 420);
   }
 
   function handlePointerLeave() {
     if (bridge) {
-      if (
-        composerSlot === null &&
-        dragPointer === null &&
-        !isDrawerOpen &&
-        !isDailyOpen
-      ) {
-        setInteractive(false);
-      }
+      if (!overlayOpen) setInteractive(false);
       return;
     }
     if (overlayOpen && !manualPreviewClosed && previewHoverArmed) {

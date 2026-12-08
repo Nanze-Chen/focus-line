@@ -32,7 +32,7 @@ const DEFAULT_PORT = 17373;
 const WINDOW_HEIGHT = 436;
 const CURSOR_POLL_MS = 40;
 const EDGE_DWELL_MS = 95;
-const DROP_ZONE_HEIGHT = 385;
+const DROP_ZONE_HEIGHT = 408;
 const EDGE_INSET = 48;
 const RETRACT_GRACE_MS = 420;
 const HIDE_AFTER_RETRACT_MS = 520;
@@ -202,9 +202,7 @@ function scheduleHideWindowIfIdle() {
   if (
     !overlayState.isOpen &&
     !overlayState.showHandle &&
-    !overlayState.isPinned &&
-    !overlayState.isComposing &&
-    !overlayState.isDrawerOpen
+    !overlayState.isPinned
   ) {
     hideWindowTimer = setTimeout(() => {
       hideWindowTimer = null;
@@ -212,9 +210,7 @@ function scheduleHideWindowIfIdle() {
         isWindowUsable() &&
         !overlayState.isOpen &&
         !overlayState.showHandle &&
-        !overlayState.isPinned &&
-        !overlayState.isComposing &&
-        !overlayState.isDrawerOpen
+        !overlayState.isPinned
       ) {
         mainWindow.hide();
       }
@@ -270,17 +266,12 @@ function showClothesline(reason = "manual", payload = null, durationMs = 0) {
   overlayState.payload = payload ?? null;
   graceDeadline = 0;
   ensureWindowVisible();
+  applyMouseInteractivity();
   sendState(true);
 }
 
 function retractClothesline(reason = "leave", { force = false } = {}) {
-  if (
-    !force &&
-    (overlayState.isPinned || overlayState.isComposing || overlayState.isDrawerOpen)
-  ) {
-    return;
-  }
-  if (force) overlayState.isDrawerOpen = false;
+  if (!force && overlayState.isPinned) return;
   if (!overlayState.isOpen) {
     overlayState.peekUntil = 0;
     overlayState.payload = null;
@@ -548,11 +539,7 @@ function registerIpc() {
   ipcMain.on("overlay:set-interactive", (_event, interactive) => {
     if (!isWindowUsable()) return;
     overlayState.isInteractive = Boolean(interactive);
-    const effective =
-      Boolean(interactive) ||
-      overlayState.isComposing ||
-      overlayState.isDrawerOpen;
-    mainWindow.setIgnoreMouseEvents(!effective, { forward: true });
+    applyMouseInteractivity();
   });
 
   ipcMain.on("overlay:focus-window", () => {
@@ -566,13 +553,13 @@ function registerIpc() {
     const next = Boolean(open);
     const wasOpen = overlayState.isDrawerOpen;
     overlayState.isDrawerOpen = next;
-    if (next) {
-      overlayState.isOpen = true;
-      overlayState.peekUntil = 0;
-      graceDeadline = 0;
-      ensureWindowVisible();
-    } else if (wasOpen) {
-      graceDeadline = Date.now() + RETRACT_GRACE_MS;
+    if (overlayState.isOpen) {
+      if (next) {
+        overlayState.peekUntil = 0;
+        graceDeadline = 0;
+      } else if (wasOpen) {
+        graceDeadline = Date.now() + RETRACT_GRACE_MS;
+      }
     }
     applyMouseInteractivity();
     sendState(true);
@@ -581,8 +568,7 @@ function registerIpc() {
 
   ipcMain.on("overlay:set-composing", (_event, composing) => {
     overlayState.isComposing = Boolean(composing);
-    if (overlayState.isComposing) {
-      overlayState.isOpen = true;
+    if (overlayState.isComposing && overlayState.isOpen) {
       overlayState.reason = "composing";
       overlayState.peekUntil = 0;
       graceDeadline = 0;
@@ -830,10 +816,7 @@ function pollCursor() {
     point.x <= winBounds.x + winBounds.width;
 
   const heldOpen =
-    overlayState.isPinned ||
-    overlayState.isComposing ||
-    overlayState.isDrawerOpen ||
-    now < overlayState.peekUntil;
+    overlayState.isPinned || now < overlayState.peekUntil;
 
   if (!overlayState.isOpen) {
     graceDeadline = 0;
