@@ -2492,6 +2492,96 @@ test("store: project CRUD, color inheritance, idempotent add, archive and remove
   assert.equal(missingRemove.code, "PROJECT_NOT_FOUND");
 });
 
+test("http: PATCH note joins, creates and detaches project threads", async (t) => {
+  const { base } = await startTestApi(t);
+
+  const createdProject = await postJson(`${base}/api/projects`, {
+    title: "既有主线",
+    color: "sage",
+  });
+  assert.equal(createdProject.status, 201);
+  const existingProj = createdProject.body.project;
+
+  const added = await postJson(`${base}/api/notes`, {
+    title: "散笺上的便签",
+    color: "cream",
+    projectId: null,
+  });
+  assert.equal(added.status, 201);
+  assert.equal(added.body.note.projectId, null);
+  const noteId = added.body.note.id;
+  const notePath = `${base}/api/notes/${encodeURIComponent(noteId)}`;
+
+  // Join an existing project by id and inherit its washi paper color.
+  const joined = await patchJson(notePath, { projectId: existingProj.id });
+  assert.equal(joined.status, 200);
+  assert.equal(joined.body.ok, true);
+  assert.equal(joined.body.note.projectId, existingProj.id);
+  assert.equal(joined.body.note.projectTitle, "既有主线");
+  assert.equal(joined.body.note.projectColor, existingProj.color);
+  assert.equal(joined.body.note.color, existingProj.color);
+
+  const notesAfterJoin = await readJsonResponse(`${base}/api/notes`);
+  assert.equal(notesAfterJoin.body.notes[0].projectId, existingProj.id);
+  assert.equal(notesAfterJoin.body.notes[0].projectTitle, "既有主线");
+
+  const projectsAfterJoin = await readJsonResponse(`${base}/api/projects`);
+  const joinedProject = projectsAfterJoin.body.projects.find(
+    (project) => project.id === existingProj.id,
+  );
+  assert.equal(joinedProject.activeNoteCount, 1);
+  assert.equal(joinedProject.needsNextStep, false);
+
+  // A brand-new projectTitle creates and joins a new active thread on the fly.
+  const createdThread = await patchJson(notePath, {
+    projectTitle: "全新主线",
+  });
+  assert.equal(createdThread.status, 200);
+  assert.equal(createdThread.body.ok, true);
+  assert.equal(createdThread.body.note.projectTitle, "全新主线");
+  assert.ok(createdThread.body.note.projectId);
+  assert.notEqual(createdThread.body.note.projectId, existingProj.id);
+
+  const notesAfterCreate = await readJsonResponse(`${base}/api/notes`);
+  assert.equal(notesAfterCreate.body.notes[0].projectTitle, "全新主线");
+  assert.equal(
+    notesAfterCreate.body.notes[0].projectId,
+    createdThread.body.note.projectId,
+  );
+
+  const projectsAfterCreate = await readJsonResponse(`${base}/api/projects`);
+  const newProject = projectsAfterCreate.body.projects.find(
+    (project) => project.id === createdThread.body.note.projectId,
+  );
+  assert.ok(newProject);
+  assert.equal(newProject.title, "全新主线");
+  assert.equal(newProject.activeNoteCount, 1);
+  assert.equal(newProject.needsNextStep, false);
+  const previousProject = projectsAfterCreate.body.projects.find(
+    (project) => project.id === existingProj.id,
+  );
+  assert.equal(previousProject.activeNoteCount, 0);
+  assert.equal(previousProject.needsNextStep, true);
+
+  // Detach back to 散笺.
+  const detached = await patchJson(notePath, { projectId: null });
+  assert.equal(detached.status, 200);
+  assert.equal(detached.body.ok, true);
+  assert.equal(detached.body.note.projectId, null);
+  assert.equal(detached.body.note.projectTitle, undefined);
+
+  const notesAfterDetach = await readJsonResponse(`${base}/api/notes`);
+  assert.equal(notesAfterDetach.body.notes[0].projectId, null);
+  assert.equal(notesAfterDetach.body.notes[0].projectTitle, undefined);
+
+  const projectsAfterDetach = await readJsonResponse(`${base}/api/projects`);
+  const detachedProject = projectsAfterDetach.body.projects.find(
+    (project) => project.id === createdThread.body.note.projectId,
+  );
+  assert.equal(detachedProject.activeNoteCount, 0);
+  assert.equal(detachedProject.needsNextStep, true);
+});
+
 test("store: sliceNote tears a coarse note into a project divider and micro-steps", async (t) => {
   const { store } = await makeStore(t);
 

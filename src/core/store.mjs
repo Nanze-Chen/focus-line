@@ -1447,7 +1447,7 @@ export class FocusStore extends EventEmitter {
 
       const current = this.drawer[index];
       const next = cloneNote(current);
-      const { title, detail, color } = input;
+      const { title, detail, color, projectId } = input;
 
       if (title !== undefined) {
         if (typeof title !== "string") {
@@ -1481,6 +1481,32 @@ export class FocusStore extends EventEmitter {
         next.color = color === null ? null : color;
       }
 
+      if (projectId !== undefined) {
+        if (projectId === null || projectId === "") {
+          next.projectId = null;
+        } else if (typeof projectId === "string") {
+          const cleanProjectId = projectId.trim();
+          if (cleanProjectId.length === 0) {
+            next.projectId = null;
+          } else {
+            const project =
+              this.projects.find(
+                (candidate) => candidate.id === cleanProjectId,
+              ) || null;
+            if (!project) {
+              return this._projectNotFound(projectId);
+            }
+            next.projectId = project.id;
+            if (color === undefined) next.color = project.color;
+          }
+        } else {
+          return invalidInput("projectId 必须是字符串或 null");
+        }
+      }
+
+      const projectChanged =
+        (next.projectId ?? null) !== (current.projectId ?? null);
+
       this.drawer[index] = next;
 
       try {
@@ -1491,6 +1517,9 @@ export class FocusStore extends EventEmitter {
       }
 
       this.emit("drawer_updated", this._drawerState());
+      if (projectChanged) {
+        this.emit("projects_updated", this._projectListState(false));
+      }
 
       return {
         ok: true,
@@ -2222,19 +2251,85 @@ export class FocusStore extends EventEmitter {
         next.color = color;
       }
 
+      let resolvedProject = null;
+      let projectCreated = false;
+
+      // Case A: join (or create & join) a project by title.
+      if (
+        typeof input.projectTitle === "string" &&
+        input.projectTitle.trim().length > 0
+      ) {
+        const cleanProjTitle = input.projectTitle.trim();
+        if (cleanProjTitle.length > PROJECT_TITLE_MAX) {
+          return invalidInput(`projectTitle 最多 ${PROJECT_TITLE_MAX} 个字符`);
+        }
+
+        resolvedProject = this._findActiveProjectByTitle(cleanProjTitle);
+        if (!resolvedProject) {
+          resolvedProject = {
+            id: this._newProjectId(),
+            title: cleanProjTitle,
+            color: VALID_COLORS.includes(color) ? color : current.color,
+            status: "active",
+            createdAt: new Date().toISOString(),
+            archivedAt: null,
+          };
+          this.projects.push(resolvedProject);
+          projectCreated = true;
+        }
+
+        next.projectId = resolvedProject.id;
+        if (color === undefined) next.color = resolvedProject.color;
+      } else if (input.projectId !== undefined) {
+        // Case B: join by id, or detach back to 散笺 with null / "".
+        if (input.projectId === null || input.projectId === "") {
+          next.projectId = null;
+        } else if (typeof input.projectId === "string") {
+          const cleanProjectId = input.projectId.trim();
+          if (cleanProjectId.length === 0) {
+            next.projectId = null;
+          } else {
+            resolvedProject =
+              this.projects.find(
+                (candidate) => candidate.id === cleanProjectId,
+              ) || null;
+            if (!resolvedProject) {
+              return this._projectNotFound(input.projectId);
+            }
+            next.projectId = resolvedProject.id;
+            if (color === undefined) next.color = resolvedProject.color;
+          }
+        } else {
+          return invalidInput("projectId 必须是字符串或 null");
+        }
+      }
+
       this.notes[index] = next;
       this._sortNotes();
 
       try {
         await this._persistNotes();
+        if (projectCreated) await this._persistProjects();
       } catch (error) {
         this.notes[index] = current;
         this._sortNotes();
+        if (projectCreated && resolvedProject) {
+          this.projects = this.projects.filter(
+            (candidate) => candidate.id !== resolvedProject.id,
+          );
+        }
         throw error;
       }
 
       const enrichedNext = this._enrichNote(next);
       this.emit("note_updated", { note: enrichedNext, state: this._state() });
+
+      const projectChanged =
+        projectCreated ||
+        (next.projectId ?? null) !== (current.projectId ?? null);
+      if (projectChanged) {
+        this.emit("projects_updated", this._projectListState(false));
+      }
 
       return {
         ok: true,

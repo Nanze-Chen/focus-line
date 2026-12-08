@@ -271,7 +271,24 @@
     if (isDailyOpen && dailyDrawer) surfaces.push(dailyDrawer);
     if (composerSlot !== null) {
       const composer = document.querySelector(".composer");
-      if (composer) surfaces.push(composer);
+      if (composer) {
+        const newProjectInput = composer.querySelector(
+          'input[name="newProjectTitle"]',
+        );
+        if (
+          newProjectInput &&
+          !newProjectInput.hidden &&
+          newProjectInput.value
+        ) {
+          preservedInputState = {
+            input: newProjectInput,
+            start: newProjectInput.value.length,
+            end: newProjectInput.value.length,
+          };
+          return;
+        }
+        surfaces.push(composer);
+      }
     }
     for (const surface of surfaces) {
       for (const input of surface.querySelectorAll("input, textarea")) {
@@ -691,12 +708,85 @@
     return ghost;
   }
 
+  function composerProjectChoices(form, existingNote = null) {
+    const note =
+      existingNote ||
+      (form.dataset.noteId
+        ? model.notes.find(
+            (candidate) => candidate.id === form.dataset.noteId,
+          ) || null
+        : null);
+    const choices = activeProjects().map((project) => ({
+      id: project.id,
+      title: project.title,
+      color: project.color,
+    }));
+
+    const noteProjectId = note?.projectId || "";
+    if (
+      noteProjectId &&
+      !choices.some((project) => project.id === noteProjectId)
+    ) {
+      const known = projectsModel.projects.find(
+        (project) => project.id === noteProjectId,
+      );
+      choices.push(
+        known
+          ? { id: known.id, title: known.title, color: known.color }
+          : {
+              id: noteProjectId,
+              title: note.projectTitle || "原主线",
+              color: VALID_COLORS.has(note.projectColor)
+                ? note.projectColor
+                : form.dataset.color,
+            },
+      );
+    }
+    return choices;
+  }
+
+  function syncComposerProjectChips(form, existingNote = null) {
+    if (!form) return;
+    const strip = form.querySelector(".composer-project-chips");
+    if (!strip) return;
+
+    const selected = form.dataset.projectId || "";
+    const chips = [
+      `<button type="button" class="composer-project-chip${selected === "" ? " is-active" : ""}" data-select-project="" aria-pressed="${selected === "" ? "true" : "false"}">散笺</button>`,
+    ];
+
+    for (const project of composerProjectChoices(form, existingNote)) {
+      const active = selected === project.id;
+      chips.push(
+        `<button type="button" class="composer-project-chip${active ? " is-active" : ""}" data-select-project="${escapeHtml(project.id)}" data-project-color="${escapeHtml(project.color)}" aria-pressed="${active ? "true" : "false"}"><span class="tab-color-dot" data-color="${escapeHtml(project.color)}"></span><span class="chip-label">${escapeHtml(project.title)}</span></button>`,
+      );
+    }
+
+    const isNew = selected === "__new__";
+    chips.push(
+      `<button type="button" class="composer-project-chip composer-project-chip--new${isNew ? " is-active" : ""}" data-select-project="__new__" aria-pressed="${isNew ? "true" : "false"}">+ 新主线</button>`,
+    );
+    strip.innerHTML = chips.join("");
+
+    const newInput = form.querySelector('input[name="newProjectTitle"]');
+    if (newInput) newInput.hidden = !isNew;
+  }
+
+  function syncOpenComposerProjects() {
+    for (const record of slotRecords.values()) {
+      if (!record.composerEl) continue;
+      if (record.composerEl.dataset.mode === "slice") continue;
+      syncComposerProjectChips(record.composerEl);
+    }
+  }
+
   function buildComposer(slot, existingNote = null) {
     const isEdit = Boolean(existingNote);
     const form = document.createElement("form");
     form.className = "composer";
     form.dataset.slot = String(slot);
     form.dataset.mode = isEdit ? "edit" : "create";
+    form.dataset.projectId = isEdit ? existingNote.projectId || "" : "";
     form.dataset.color = isEdit
       ? VALID_COLORS.has(existingNote.color)
         ? existingNote.color
@@ -747,6 +837,11 @@
         <span>留一句给自己的说明（可选）</span>
         <input class="composer-input" name="detail" type="text" maxlength="200" autocomplete="off" spellcheck="false" placeholder="例如：只做 25 分钟" />
       </label>
+      <div class="composer-projects">
+        <span class="composer-projects-label">归入主线</span>
+        <div class="composer-project-chips" role="group" aria-label="归入主线"></div>
+        <input class="composer-input composer-new-project-input" name="newProjectTitle" type="text" maxlength="60" autocomplete="off" spellcheck="false" placeholder="输入新主线名（如：奥德赛计划）…" hidden />
+      </div>
       <div class="composer-foot">
         <span class="composer-hint">${isEdit ? "Enter 保存 · Esc 取消" : "Enter 挂上 · Esc 收起"}</span>
         <button class="composer-submit" type="submit">${isEdit ? "保存" : "夹上"}</button>
@@ -760,6 +855,8 @@
       if (titleInput) titleInput.value = existingNote.title || "";
       if (detailInput) detailInput.value = existingNote.detail || "";
     }
+
+    syncComposerProjectChips(form, existingNote);
 
     return form;
   }
@@ -1661,6 +1758,7 @@
     ensureValidDrawerTab();
     renderProjectTabs();
     renderDrawer();
+    syncOpenComposerProjects();
     return true;
   }
 
@@ -2866,12 +2964,29 @@
     const color = VALID_COLORS.has(form.dataset.color)
       ? form.dataset.color
       : "cream";
+    const selectedProj = form.dataset.projectId || "";
+    let newProjTitle = "";
 
     setComposerError(form, "");
     if (!title) {
       setComposerError(form, "先写下一件真正要紧的事。");
       titleInput?.focus({ preventScroll: true });
       return;
+    }
+
+    if (selectedProj === "__new__") {
+      const newProjectInput = form.querySelector(
+        'input[name="newProjectTitle"]',
+      );
+      newProjTitle = (newProjectInput?.value || "").trim();
+      if (!newProjTitle) {
+        setComposerError(
+          form,
+          "请输入新主线名称，或改选已有主线 / 散笺。",
+        );
+        newProjectInput?.focus({ preventScroll: true });
+        return;
+      }
     }
 
     composerPosting = true;
@@ -2881,7 +2996,17 @@
       if (isEdit && noteId) {
         const result = await apiRequest(
           `/api/notes/${encodeURIComponent(noteId)}`,
-          { method: "PATCH", body: { title, detail, color } },
+          {
+            method: "PATCH",
+            body: {
+              title,
+              detail,
+              color: form.dataset.color,
+              ...(selectedProj === "__new__"
+                ? { projectTitle: newProjTitle }
+                : { projectId: selectedProj || null }),
+            },
+          },
         );
 
         if (result.response.ok && result.data.ok) {
@@ -2889,7 +3014,11 @@
           // heavy drop-in animation, then let the model refresh settle it.
           quietSyncNoteId = noteId;
           closeComposer();
-          await refreshNotes();
+          await Promise.all([
+            refreshNotes(),
+            refreshProjects(),
+            refreshDrawer(),
+          ]);
           announce(`已更新「${title}」。`);
           return;
         }
@@ -2901,16 +3030,42 @@
         return;
       }
 
+      let projectId =
+        selectedProj && selectedProj !== "__new__" ? selectedProj : undefined;
+
+      if (selectedProj === "__new__") {
+        const projectResult = await apiRequest("/api/projects", {
+          method: "POST",
+          body: { title: newProjTitle, color: form.dataset.color },
+        });
+        if (
+          !projectResult.response.ok ||
+          !projectResult.data.ok ||
+          !projectResult.data.project
+        ) {
+          setComposerError(
+            form,
+            projectResult.data.error ||
+              `新建主线失败（HTTP ${projectResult.status}）`,
+          );
+          return;
+        }
+        projectId = projectResult.data.project.id;
+        await refreshProjects();
+      }
+
       const result = await postNote({
         title,
         detail,
         source: "manual",
+        color,
         slot: Number.isInteger(slot) ? slot : undefined,
+        projectId,
       });
 
       if (result.response.ok && result.data.ok) {
         closeComposer();
-        await refreshNotes();
+        await Promise.all([refreshNotes(), refreshProjects()]);
         announce(`已把「${title}」夹上晾衣绳。`);
         return;
       }
@@ -4008,6 +4163,41 @@
           const active = option === swatch;
           option.classList.toggle("is-active", active);
           option.setAttribute("aria-pressed", active ? "true" : "false");
+        }
+        return;
+      }
+
+      const projectChip = target.closest("[data-select-project]");
+      if (projectChip) {
+        const form = projectChip.closest(".composer");
+        if (!form) return;
+        const choice = projectChip.dataset.selectProject || "";
+        form.dataset.projectId = choice;
+
+        const newInput = form.querySelector(
+          'input[name="newProjectTitle"]',
+        );
+        if (newInput) {
+          newInput.hidden = choice !== "__new__";
+          if (!newInput.hidden) {
+            newInput.focus({ preventScroll: true });
+          }
+        }
+
+        for (const chip of form.querySelectorAll("[data-select-project]")) {
+          const active = chip === projectChip;
+          chip.classList.toggle("is-active", active);
+          chip.setAttribute("aria-pressed", active ? "true" : "false");
+        }
+
+        const chipColor = projectChip.dataset.projectColor || "";
+        if (choice !== "__new__" && VALID_COLORS.has(chipColor)) {
+          form.dataset.color = chipColor;
+          for (const swatch of form.querySelectorAll("[data-color-choice]")) {
+            const active = swatch.dataset.colorChoice === chipColor;
+            swatch.classList.toggle("is-active", active);
+            swatch.setAttribute("aria-pressed", active ? "true" : "false");
+          }
         }
         return;
       }
