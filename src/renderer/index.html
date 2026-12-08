@@ -133,102 +133,32 @@
 
         <aside
           id="holding-drawer"
-          class="holding-drawer"
-          aria-label="暂存纸匣"
+          class="holding-drawer holding-drawer--case"
+          aria-label="五格主线木匣"
           aria-hidden="true"
         >
-          <div class="drawer-well">
-            <header class="drawer-head">
-              <div class="drawer-heading">
-                <div class="drawer-title-row">
-                  <span class="drawer-title">暂存纸匣</span>
-                  <span id="drawer-meta" class="drawer-meta">00 · 空匣</span>
-                </div>
-                <span class="drawer-subtitle">勾掉晾衣绳上的便签时，首张纸笺会自动挂上补位</span>
-              </div>
-              <button
-                id="drawer-close"
-                class="drawer-close"
-                type="button"
-                aria-label="推回纸匣"
-                title="推回纸匣 (Esc)"
-              >
-                <svg viewBox="0 0 14 14" width="13" height="13" fill="none" aria-hidden="true">
-                  <path
-                    d="M3.5 8.5L7 5l3.5 3.5"
-                    stroke="currentColor"
-                    stroke-width="1.4"
-                    stroke-linecap="round"
-                    stroke-linejoin="round"
-                  />
-                </svg>
-              </button>
-            </header>
-
-            <nav id="project-tabs" class="project-tabs" aria-label="主线隔板"></nav>
-            <form id="project-create-form" class="project-create-form" autocomplete="off" hidden>
-              <input
-                class="project-create-input"
-                name="projectTitle"
-                type="text"
-                maxlength="60"
-                autocomplete="off"
-                spellcheck="false"
-                placeholder="输入长期主线名称（如：奥德赛计划）…"
-                aria-label="新建长期主线隔板"
-              />
-              <div class="composer-swatches project-create-swatches" role="group" aria-label="主线和纸色">
-                <button type="button" class="composer-swatch is-active" data-project-color="sage" aria-label="鼠尾草和纸" aria-pressed="true"></button>
-                <button type="button" class="composer-swatch" data-project-color="apricot" aria-label="杏色和纸" aria-pressed="false"></button>
-                <button type="button" class="composer-swatch" data-project-color="cream" aria-label="奶油和纸" aria-pressed="false"></button>
-              </div>
-              <button class="drawer-submit" type="submit">建隔板 ↵</button>
-            </form>
-
-            <form id="drawer-form" class="drawer-form" autocomplete="off">
-              <svg
-                class="drawer-pen-icon"
-                viewBox="0 0 16 16"
-                width="14"
-                height="14"
-                fill="none"
-                aria-hidden="true"
-              >
-                <path
-                  d="M11.8 2.2a1.5 1.5 0 0 1 2.1 2.1L5.6 12.6l-3 .8.8-3 8.4-8.2Z"
-                  stroke="currentColor"
-                  stroke-width="1.25"
-                  stroke-linejoin="round"
-                />
-              </svg>
-              <input
-                class="drawer-input"
-                name="title"
-                type="text"
-                maxlength="80"
-                autocomplete="off"
-                spellcheck="false"
-                placeholder="记下一件稍后再做的事，回车收入木匣…"
-                aria-label="往暂存纸匣添加待办"
-              />
-              <button class="drawer-submit" type="submit" aria-label="收入纸匣" title="收入纸匣">
-                收入 ↵
-              </button>
-            </form>
-
-            <div id="drawer-list" class="drawer-list" role="list"></div>
-            <div id="drawer-empty" class="drawer-empty">
-              <span class="drawer-empty-mark" aria-hidden="true"></span>
-              <p class="drawer-empty-text">木匣空着 · 眼下只专心绳上的事就好</p>
+          <header class="case-head">
+            <div class="case-title-group">
+              <span class="case-title">主线木匣</span>
+              <span id="drawer-meta" class="case-meta">主线 0/4 格 · 候补 00 步</span>
+              <span class="case-subtitle">四格并行上限 · 每格只露最前两步，勾掉绳上便签自动同脉续流</span>
             </div>
-          </div>
-          <button
-            id="drawer-lip"
-            class="drawer-lip"
-            type="button"
-            aria-label="推回暂存纸匣"
-            title="点击推回纸匣"
-          >
+            <button
+              id="drawer-close"
+              class="case-close"
+              type="button"
+              aria-label="推回木匣"
+              title="推回木匣 (Esc)"
+            >
+              <svg viewBox="0 0 14 14" width="13" height="13" fill="none" aria-hidden="true">
+                <path d="M3.5 8.5L7 5l3.5 3.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+              </svg>
+            </button>
+          </header>
+
+          <div id="deck-bays" class="deck-bays" role="region" aria-label="四格主线与散笺牌堆盘"></div>
+
+          <button id="drawer-lip" class="drawer-lip" type="button" aria-label="推回主线木匣" title="点击推回木匣">
             <span class="drawer-brass-bar" aria-hidden="true"></span>
           </button>
         </aside>

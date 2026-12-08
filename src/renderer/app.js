@@ -50,11 +50,7 @@
   const drawerLip = document.getElementById("drawer-lip");
   const drawerBackdrop = document.getElementById("drawer-backdrop");
   const drawerMeta = document.getElementById("drawer-meta");
-  const projectTabs = document.getElementById("project-tabs");
-  const projectCreateForm = document.getElementById("project-create-form");
-  const drawerForm = document.getElementById("drawer-form");
-  const drawerList = document.getElementById("drawer-list");
-  const drawerEmpty = document.getElementById("drawer-empty");
+  const deckBays = document.getElementById("deck-bays");
   const dailyTrigger = document.getElementById("daily-trigger");
   const dailyBadge = document.getElementById("daily-badge");
   const dailyDrawer = document.getElementById("daily-drawer");
@@ -134,10 +130,18 @@
   let showHandle = true;
   let isDrawerOpen = false;
   let drawerModel = { items: [], count: 0 };
-  let projectsModel = { projects: [], activeCount: 0, needsNextStepCount: 0 };
-  let selectedDrawerTab = "all";
-  let isCreatingProject = false;
-  let projectCreateColor = "sage";
+  let projectsModel = {
+    projects: [],
+    activeCount: 0,
+    needsNextStepCount: 0,
+    maxProjectBays: 4,
+    isBaysFull: false,
+  };
+  let expandedBayKey = null;
+  let creatingBaySlot = null;
+  let creatingBayColor = "sage";
+  const bayDrafts = new Map();
+  let focusedBayDraft = null;
   let isDailyOpen = false;
   let dailyModel = {
     dateKey: "",
@@ -260,6 +264,7 @@
           input: active,
           start: active.selectionStart,
           end: active.selectionEnd,
+          draftKey: active.dataset.draftKey || "",
         };
         active.blur();
         return;
@@ -284,6 +289,7 @@
             input: newProjectInput,
             start: newProjectInput.value.length,
             end: newProjectInput.value.length,
+            draftKey: newProjectInput.dataset.draftKey || "",
           };
           return;
         }
@@ -297,6 +303,7 @@
             input,
             start: input.value.length,
             end: input.value.length,
+            draftKey: input.dataset.draftKey || "",
           };
           return;
         }
@@ -322,17 +329,27 @@
       if (isDrawerOpen || isDailyOpen || composerSlot !== null) {
         if (bridge) setInteractive(true, true);
         const saved = preservedInputState;
-        if (saved && saved.input && saved.input.isConnected) {
+        if (saved) {
           window.requestAnimationFrame(() => {
-            if (destroyed || !overlayOpen || !saved.input.isConnected) return;
+            if (destroyed || !overlayOpen) return;
+            let input = saved.input;
+            if (
+              saved.draftKey &&
+              (!input || !input.isConnected)
+            ) {
+              renderDeckBays();
+              input = findBayDraftInput(saved.draftKey);
+              saved.input = input;
+            }
+            if (!input || !input.isConnected) return;
             if (bridge) bridge.focusWindow();
-            saved.input.focus({ preventScroll: true });
+            input.focus({ preventScroll: true });
             if (
               typeof saved.start === "number" &&
               typeof saved.end === "number"
             ) {
               try {
-                saved.input.setSelectionRange(saved.start, saved.end);
+                input.setSelectionRange(saved.start, saved.end);
               } catch {
                 // Some input types do not support selection ranges.
               }
@@ -344,6 +361,7 @@
 
     if (!next) {
       previewHoverArmed = false;
+      captureBayDrafts();
       rememberPreservedInputState();
       if (bridge) setInteractive(false, true);
     }
@@ -763,13 +781,21 @@
     }
 
     const isNew = selected === "__new__";
-    chips.push(
-      `<button type="button" class="composer-project-chip composer-project-chip--new${isNew ? " is-active" : ""}" data-select-project="__new__" aria-pressed="${isNew ? "true" : "false"}">+ 新主线</button>`,
-    );
+    const baysFull =
+      projectsModel.isBaysFull || activeProjects().length >= 4;
+    if (baysFull) {
+      chips.push(
+        `<button type="button" class="composer-project-chip composer-project-chip--new${isNew ? " is-active" : ""}" data-select-project="__new__" aria-pressed="${isNew ? "true" : "false"}" disabled aria-disabled="true" title="4 个主线木格已占满，请选已有主线、散笺，或先在木匣结项一条主线">+ 新主线</button>`,
+      );
+    } else {
+      chips.push(
+        `<button type="button" class="composer-project-chip composer-project-chip--new${isNew ? " is-active" : ""}" data-select-project="__new__" aria-pressed="${isNew ? "true" : "false"}">+ 新主线</button>`,
+      );
+    }
     strip.innerHTML = chips.join("");
 
     const newInput = form.querySelector('input[name="newProjectTitle"]');
-    if (newInput) newInput.hidden = !isNew;
+    if (newInput) newInput.hidden = !isNew || baysFull;
   }
 
   function syncOpenComposerProjects() {
@@ -1464,6 +1490,7 @@
     }
 
     renderAllSlots();
+    renderDeckBays();
     refreshTimestamps();
     return true;
   }
@@ -1586,13 +1613,13 @@
       drawerBadge.hidden = count === 0;
       drawerBadge.setAttribute(
         "aria-label",
-        count > 0 ? `暂存纸匣中有 ${count} 条待办` : "暂存纸匣是空的",
+        count > 0 ? `主线木匣中有 ${count} 条候补` : "主线木匣是空的",
       );
     }
     drawerTrigger?.classList.toggle("has-items", count > 0);
     drawerTrigger?.setAttribute(
       "title",
-      count > 0 ? `暂存纸匣 · ${count} 条待办` : "暂存纸匣",
+      count > 0 ? `主线木匣 · ${count} 条候补` : "主线木匣",
     );
   }
 
@@ -1718,25 +1745,6 @@
     return projectsModel.projects.filter((project) => project.status === "active");
   }
 
-  function selectedProject() {
-    if (selectedDrawerTab === "all" || selectedDrawerTab === "loose") return null;
-    return (
-      projectsModel.projects.find(
-        (project) =>
-          project.id === selectedDrawerTab && project.status === "active",
-      ) || null
-    );
-  }
-
-  function ensureValidDrawerTab() {
-    if (selectedDrawerTab === "all" || selectedDrawerTab === "loose") return;
-    const stillActive = projectsModel.projects.some(
-      (project) =>
-        project.id === selectedDrawerTab && project.status === "active",
-    );
-    if (!stillActive) selectedDrawerTab = "all";
-  }
-
   function applyProjects(next) {
     const rawProjects = Array.isArray(next)
       ? next
@@ -1746,18 +1754,24 @@
     if (!rawProjects) return false;
 
     const projects = normalizeProjects(rawProjects);
+    const activeCount = Number.isInteger(next?.activeCount)
+      ? next.activeCount
+      : projects.filter((project) => project.status === "active").length;
     projectsModel = {
       projects,
-      activeCount: Number.isInteger(next?.activeCount)
-        ? next.activeCount
-        : projects.filter((project) => project.status === "active").length,
+      activeCount,
       needsNextStepCount: Number.isInteger(next?.needsNextStepCount)
         ? next.needsNextStepCount
         : projects.filter((project) => project.needsNextStep).length,
+      maxProjectBays: Number.isInteger(next?.maxProjectBays)
+        ? next.maxProjectBays
+        : 4,
+      isBaysFull:
+        typeof next?.isBaysFull === "boolean"
+          ? next.isBaysFull
+          : activeCount >= 4,
     };
-    ensureValidDrawerTab();
-    renderProjectTabs();
-    renderDrawer();
+    renderDeckBays();
     syncOpenComposerProjects();
     return true;
   }
@@ -1782,215 +1796,624 @@
     }
   }
 
-  function createProjectTab(tab, label, options = {}) {
+  function captureBayDrafts() {
+    focusedBayDraft = null;
+    if (!deckBays) return;
+    const active = document.activeElement;
+    for (const input of deckBays.querySelectorAll("[data-draft-key]")) {
+      const key = input.dataset.draftKey;
+      if (!key) continue;
+      if (input.value) bayDrafts.set(key, input.value);
+      else bayDrafts.delete(key);
+      if (input === active) {
+        focusedBayDraft = {
+          key,
+          start: input.selectionStart,
+          end: input.selectionEnd,
+        };
+      }
+    }
+  }
+
+  function findBayDraftInput(key) {
+    if (!deckBays || !key) return null;
+    for (const input of deckBays.querySelectorAll("[data-draft-key]")) {
+      if (input.dataset.draftKey === key) return input;
+    }
+    return null;
+  }
+
+  function restoreBayDrafts() {
+    if (!deckBays) return;
+    for (const input of deckBays.querySelectorAll("[data-draft-key]")) {
+      const key = input.dataset.draftKey;
+      if (!key || !bayDrafts.has(key)) continue;
+      const value = bayDrafts.get(key);
+      if (input.value !== value) input.value = value;
+    }
+    if (!focusedBayDraft) return;
+    const saved = focusedBayDraft;
+    window.requestAnimationFrame(() => {
+      if (destroyed || !deckBays || !overlayOpen || !isDrawerOpen) return;
+      const input = findBayDraftInput(saved.key);
+      if (!input) return;
+      if (bridge) {
+        setInteractive(true, true);
+        bridge.focusWindow();
+      }
+      input.focus({ preventScroll: true });
+      try {
+        input.setSelectionRange(saved.start, saved.end);
+      } catch {
+        // Some input types do not support selection ranges.
+      }
+    });
+  }
+
+  function deckSourceLabel(rawSource) {
+    const source = sourceMeta(rawSource);
+    if (source.key === "moss") return "MOSS";
+    if (source.key === "antigravity") return "AGY";
+    if (source.key === "manual") return "手写";
+    if (source.key === "daily") return "日课";
+    return source.label;
+  }
+
+  function bayItemsForProject(projectId) {
+    return drawerModel.items.filter((item) => item.projectId === projectId);
+  }
+
+  function looseBayItems() {
+    return drawerModel.items.filter((item) => !item.projectId);
+  }
+
+  function createBayHead(project, looseTitle = "") {
+    const head = document.createElement("div");
+    head.className = "bay-head";
+
+    const title = document.createElement("span");
+    title.className = "bay-title";
+    title.textContent = project ? project.title : looseTitle;
+    title.title = title.textContent;
+    head.append(title);
+
+    if (project && project.activeNoteCount > 0) {
+      const slot = project.activeSlots[0] || 1;
+      const badge = document.createElement("span");
+      badge.className = "bay-on-rope";
+      badge.textContent = `绳上 ${pad(slot)}`;
+      badge.title = `绳上 ${project.activeNoteCount} 张 · 夹位 ${project.activeSlots
+        .map((value) => pad(value))
+        .join(" / ")}`;
+      head.append(badge);
+    }
+
+    if (project) {
+      const archive = document.createElement("button");
+      archive.type = "button";
+      archive.className = "bay-archive-btn";
+      archive.dataset.projectArchive = project.id;
+      archive.textContent = "结项";
+      archive.title = `结项归档「${project.title}」`;
+      archive.setAttribute("aria-label", `结项归档主线「${project.title}」`);
+      head.append(archive);
+    }
+
+    return head;
+  }
+
+  function createBayForm(key, project) {
+    const form = document.createElement("form");
+    form.className = "bay-form";
+    form.autocomplete = "off";
+    form.dataset.bayForm = "1";
+    form.dataset.bayKey = key;
+    if (project) form.dataset.projectId = project.id;
+
+    const input = document.createElement("input");
+    input.className = "bay-input";
+    input.type = "text";
+    input.name = "title";
+    input.maxLength = 80;
+    input.autocomplete = "off";
+    input.spellcheck = false;
+    input.dataset.draftKey = key;
+    input.value = bayDrafts.get(key) || "";
+    input.placeholder = project
+      ? "＋ 下一步 · 回车收入…"
+      : "＋ 散笺 · 回车收入…";
+    input.setAttribute(
+      "aria-label",
+      project ? `往「${project.title}」记下一步` : "往散笺格记一张散笺",
+    );
+
+    const submit = document.createElement("button");
+    submit.className = "bay-form-submit";
+    submit.type = "submit";
+    submit.textContent = "↵";
+    submit.title = "收入此格";
+    submit.setAttribute("aria-label", "收入此格");
+
+    form.append(input, submit);
+    return form;
+  }
+
+  function createEmptyBayTrigger(slot) {
     const button = document.createElement("button");
     button.type = "button";
-    button.className = "project-tab";
-    button.dataset.projectTab = tab;
-    if (options.extraClass) button.classList.add(options.extraClass);
-    if (options.active) {
-      button.classList.add("is-active");
-      button.setAttribute("aria-pressed", "true");
-    } else {
-      button.setAttribute("aria-pressed", "false");
-    }
+    button.className = "bay-empty-trigger";
+    button.dataset.openBayCreate = String(slot);
+    button.setAttribute(
+      "aria-label",
+      `第 ${slot + 1} 格空主线格，开辟一条主线`,
+    );
 
-    if (options.color) {
-      const dot = document.createElement("span");
-      dot.className = "tab-color-dot";
-      dot.dataset.color = options.color;
-      dot.setAttribute("aria-hidden", "true");
-      button.append(dot);
-    }
+    const label = document.createElement("span");
+    label.className = "bay-empty-slot";
+    label.textContent = `空主线格 0${slot + 1}/04`;
 
-    const text = document.createElement("span");
-    text.className = "project-tab-label";
-    text.textContent = label;
-    text.title = label;
-    button.append(text);
+    const call = document.createElement("span");
+    call.className = "bay-empty-cta";
+    call.textContent = "+ 开辟主线";
 
-    if (options.pulse) {
-      const pulse = document.createElement("span");
-      pulse.className = "tab-pulse-dot";
-      pulse.title = "待续下一步";
-      pulse.setAttribute("aria-label", "待续下一步");
-      button.append(pulse);
-    } else if (options.count !== null && options.count !== undefined) {
-      const count = document.createElement("span");
-      count.className = "project-tab-count";
-      count.textContent = String(options.count);
-      button.append(count);
-    }
+    const whisper = document.createElement("span");
+    whisper.className = "bay-empty-whisper";
+    whisper.textContent = "四格并行上限 · 散笺不占格";
 
+    button.append(label, call, whisper);
     return button;
   }
 
-  function updateDrawerFormContext() {
-    const input = drawerForm?.querySelector('input[name="title"]');
-    if (!input) return;
-    const project = selectedProject();
-    input.placeholder = project
-      ? `往「${project.title}」添一个最细下一步，回车收入…`
-      : "记下一件稍后再做的最细小步，回车收入木匣…";
-  }
+  function createBayCreateForm(slot) {
+    const form = document.createElement("form");
+    form.className = "bay-create-form";
+    form.autocomplete = "off";
+    form.dataset.bayCreateForm = "1";
+    form.dataset.baySlot = String(slot);
 
-  function renderProjectTabs() {
-    if (!projectTabs) return;
+    const heading = document.createElement("span");
+    heading.className = "bay-create-heading";
+    heading.textContent = `开辟主线 · 0${slot + 1} 号格`;
 
-    const tabs = [
-      createProjectTab("all", "全部", {
-        active: selectedDrawerTab === "all",
-        count: drawerModel.count,
-      }),
-    ];
+    const titleInput = document.createElement("input");
+    titleInput.className = "bay-create-input";
+    titleInput.type = "text";
+    titleInput.name = "projectTitle";
+    titleInput.maxLength = 60;
+    titleInput.autocomplete = "off";
+    titleInput.spellcheck = false;
+    titleInput.placeholder = "新主线名（如：奥德赛计划）…";
+    titleInput.dataset.draftKey = `create:${slot}:title`;
+    titleInput.value = bayDrafts.get(`create:${slot}:title`) || "";
+    titleInput.setAttribute("aria-label", "新建主线名称");
 
-    for (const project of activeProjects()) {
-      tabs.push(
-        createProjectTab(project.id, project.title, {
-          active: selectedDrawerTab === project.id,
-          color: project.color,
-          count: project.needsNextStep ? null : project.drawerCount,
-          pulse: project.needsNextStep,
-        }),
+    const stepInput = document.createElement("input");
+    stepInput.className = "bay-create-step";
+    stepInput.type = "text";
+    stepInput.name = "firstStep";
+    stepInput.maxLength = 80;
+    stepInput.autocomplete = "off";
+    stepInput.spellcheck = false;
+    stepInput.placeholder = "第一步（可选），回车直接入格…";
+    stepInput.dataset.draftKey = `create:${slot}:first`;
+    stepInput.value = bayDrafts.get(`create:${slot}:first`) || "";
+    stepInput.setAttribute("aria-label", "可选：这条主线的第一个微步骤");
+
+    const swatches = document.createElement("div");
+    swatches.className = "bay-create-swatches";
+    swatches.setAttribute("role", "group");
+    swatches.setAttribute("aria-label", "主线和纸色");
+    for (const [color, label] of [
+      ["cream", "奶油和纸"],
+      ["sage", "鼠尾草和纸"],
+      ["apricot", "杏色和纸"],
+    ]) {
+      const swatch = document.createElement("button");
+      swatch.type = "button";
+      swatch.className = `composer-swatch${creatingBayColor === color ? " is-active" : ""}`;
+      swatch.dataset.color = color;
+      swatch.dataset.bayCreateColor = color;
+      swatch.title = label;
+      swatch.setAttribute("aria-label", label);
+      swatch.setAttribute(
+        "aria-pressed",
+        creatingBayColor === color ? "true" : "false",
       );
+      swatches.append(swatch);
     }
-
-    const hasLoose = drawerModel.items.some((item) => !item.projectId);
-    if (hasLoose || selectedDrawerTab === "loose") {
-      tabs.push(
-        createProjectTab("loose", "散笺", {
-          active: selectedDrawerTab === "loose",
-        }),
-      );
-    }
-
-    const createTab = createProjectTab("new", "+ 主线", {
-      active: isCreatingProject,
-      extraClass: "project-tab--new",
-    });
-    createTab.dataset.projectNew = "1";
-    delete createTab.dataset.projectTab;
-    createTab.setAttribute("aria-expanded", isCreatingProject ? "true" : "false");
-    createTab.setAttribute(
-      "aria-label",
-      isCreatingProject ? "收起新建主线隔板" : "新建长期主线隔板",
-    );
-    tabs.push(createTab);
-
-    projectTabs.replaceChildren(...tabs);
-
-    if (projectCreateForm) {
-      projectCreateForm.hidden = !isCreatingProject;
-    }
-    updateDrawerFormContext();
-  }
-
-  function createDrawerPulseBanner(project) {
-    const banner = document.createElement("button");
-    banner.type = "button";
-    banner.className = "drawer-pulse-banner";
-    banner.dataset.projectPulseJump = project.id;
-    banner.setAttribute(
-      "aria-label",
-      `「${project.title}」已走完当前微步，点此续写下一步`,
-    );
-
-    const dot = document.createElement("span");
-    dot.className = "drawer-pulse-dot";
-    dot.setAttribute("aria-hidden", "true");
-
-    const text = document.createElement("span");
-    text.className = "drawer-pulse-text";
-    text.textContent = `「${project.title}」等主线已走完当前微步 · 点此续写下一步 →`;
-
-    banner.append(dot, text);
-    return banner;
-  }
-
-  function createProjectPulseCard(project) {
-    const card = document.createElement("section");
-    card.className = "project-pulse-card";
-    card.dataset.projectId = project.id;
-    if (project.needsNextStep) card.classList.add("is-exhausted");
-
-    const seal = document.createElement("span");
-    seal.className = "project-pulse-seal";
-    seal.setAttribute("aria-hidden", "true");
-
-    const copy = document.createElement("div");
-    copy.className = "project-pulse-copy";
-
-    const title = document.createElement("p");
-    title.className = "project-pulse-title";
-    title.textContent = project.needsNextStep
-      ? `「${project.title}」眼下已无下一步`
-      : `「${project.title}」纸匣暂时空着`;
-
-    const text = document.createElement("p");
-    text.className = "project-pulse-text";
-    text.textContent = project.needsNextStep
-      ? "刚才的步骤已走完。趁热在上方记下下一个最小问题，或将此主线结项归档。"
-      : `绳上正挂着「${project.title}」的微步（${pad(
-          project.activeSlots[0] || 1,
-        )} 号夹）· 可在上方提前备好下一步`;
 
     const actions = document.createElement("div");
-    actions.className = "project-pulse-actions";
+    actions.className = "bay-create-actions";
 
-    if (project.needsNextStep) {
-      const write = document.createElement("button");
-      write.type = "button";
-      write.className = "project-pulse-action";
-      write.dataset.pulseWrite = project.id;
-      write.textContent = "续写下一步";
-      actions.append(write);
+    const submit = document.createElement("button");
+    submit.type = "submit";
+    submit.className = "bay-create-submit";
+    submit.textContent = "开辟 ↵";
+
+    const cancel = document.createElement("button");
+    cancel.type = "button";
+    cancel.className = "bay-create-cancel";
+    cancel.dataset.cancelBayCreate = "1";
+    cancel.textContent = "取消";
+
+    actions.append(submit, cancel);
+
+    const error = document.createElement("p");
+    error.className = "bay-create-error";
+    error.setAttribute("role", "alert");
+
+    form.append(
+      heading,
+      titleInput,
+      stepInput,
+      swatches,
+      actions,
+      error,
+    );
+    return form;
+  }
+
+  function createDeckTopCard(item, project) {
+    const article = document.createElement("article");
+    article.className = "deck-top-card";
+    article.dataset.color = VALID_COLORS.has(item.color)
+      ? item.color
+      : VALID_COLORS.has(project?.color)
+        ? project.color
+        : "cream";
+
+    const topline = document.createElement("div");
+    topline.className = "deck-card-topline";
+
+    const index = document.createElement("span");
+    index.className = "deck-card-index";
+    index.textContent = "01 · 首步";
+
+    const source = document.createElement("span");
+    source.className = "deck-card-source";
+    source.dataset.source = sourceMeta(item.source).key;
+    source.textContent = deckSourceLabel(item.source);
+
+    topline.append(index, source);
+
+    const title = document.createElement("h3");
+    title.className = "deck-card-title";
+    title.textContent = item.title || "未命名下一步";
+    title.title = item.title || "";
+
+    article.append(topline, title);
+
+    if (item.detail) {
+      const detail = document.createElement("p");
+      detail.className = "deck-card-detail";
+      detail.textContent = item.detail;
+      detail.title = item.detail;
+      article.append(detail);
     }
 
-    const archive = document.createElement("button");
-    archive.type = "button";
-    archive.className = "project-pulse-action project-pulse-action--quiet";
-    archive.dataset.projectArchive = project.id;
-    archive.textContent = "结项归档";
-    actions.append(archive);
+    const foot = document.createElement("div");
+    foot.className = "deck-card-foot";
 
-    copy.append(title, text, actions);
-    card.append(seal, copy);
+    const pull = document.createElement("button");
+    pull.type = "button";
+    pull.className = "deck-card-action";
+    pull.dataset.drawerPull = item.id;
+    pull.innerHTML = `<svg viewBox="0 0 11 11" width="10" height="10" fill="none" aria-hidden="true" focusable="false"><path d="M3 8L8 3M4 3h4v4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg><span>挂上</span>`;
+    pull.title = "挂到晾衣绳上";
+    pull.setAttribute("aria-label", `挂上「${item.title}」`);
+
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "deck-card-remove";
+    remove.dataset.drawerRemove = item.id;
+    remove.innerHTML = `<svg viewBox="0 0 11 11" width="10" height="10" fill="none" aria-hidden="true" focusable="false"><path d="M2.6 2.6l5.8 5.8M8.4 2.6L2.6 8.4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>`;
+    remove.title = "从木匣移除这一步";
+    remove.setAttribute("aria-label", `从木匣移除「${item.title}」`);
+
+    foot.append(pull, remove);
+    article.append(foot);
+    return article;
+  }
+
+  function createDeckPeekCard(item) {
+    const peek = document.createElement("div");
+    peek.className = "deck-peek-card";
+
+    const tag = document.createElement("span");
+    tag.className = "deck-peek-tag";
+    tag.textContent = "02 次步";
+
+    const title = document.createElement("span");
+    title.className = "deck-peek-title";
+    title.textContent = item.title;
+    title.title = item.title;
+
+    peek.append(tag, title);
+    return peek;
+  }
+
+  function createDeckEdges(count) {
+    const edges = document.createElement("div");
+    edges.className = "deck-stack-edges";
+    edges.setAttribute("aria-hidden", "true");
+
+    const layer = document.createElement("span");
+    layer.className = "deck-edge-layer";
+    edges.append(layer);
+
+    if (count >= 4) {
+      const deep = document.createElement("span");
+      deep.className = "deck-edge-layer deck-edge-layer--deep";
+      edges.append(deep);
+    }
+
+    return edges;
+  }
+
+  function createFanButton(key, count, expanded) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "deck-fan-btn";
+    button.dataset.bayFan = key;
+    button.setAttribute("aria-expanded", expanded ? "true" : "false");
+    button.textContent = expanded
+      ? "↑ 收拢牌堆"
+      : `底叠 ${Math.max(1, count - 2)} 张 · 翻看`;
+    button.title = expanded ? "收回牌堆，只露最前两步" : "翻开这一格的整叠纸牌";
+    return button;
+  }
+
+  function createFannedList(items) {
+    const list = document.createElement("div");
+    list.className = "bay-fanned-list";
+    list.setAttribute("role", "list");
+
+    for (const [index, item] of items.entries()) {
+      const row = document.createElement("div");
+      row.className = "bay-fanned-item";
+      row.dataset.color = VALID_COLORS.has(item.color) ? item.color : "cream";
+      row.setAttribute("role", "listitem");
+
+      const number = document.createElement("span");
+      number.className = "bay-fanned-index";
+      number.textContent = pad(index + 1);
+
+      const copy = document.createElement("div");
+      copy.className = "bay-fanned-copy";
+
+      const title = document.createElement("p");
+      title.className = "bay-fanned-title";
+      title.textContent = item.title;
+      title.title = item.title;
+      copy.append(title);
+
+      if (item.detail) {
+        const detail = document.createElement("p");
+        detail.className = "bay-fanned-detail";
+        detail.textContent = item.detail;
+        copy.append(detail);
+      }
+
+      const actions = document.createElement("div");
+      actions.className = "bay-fanned-actions";
+
+      const pull = document.createElement("button");
+      pull.type = "button";
+      pull.className = "bay-fanned-action";
+      pull.dataset.drawerPull = item.id;
+      pull.textContent = "挂上";
+      pull.title = "挂到晾衣绳上";
+      pull.setAttribute("aria-label", `挂上「${item.title}」`);
+
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.className = "bay-fanned-action bay-fanned-action--remove";
+      remove.dataset.drawerRemove = item.id;
+      remove.innerHTML = `<svg viewBox="0 0 10 10" width="8" height="8" fill="none" aria-hidden="true" focusable="false"><path d="M2.2 2.2l5.6 5.6M7.8 2.2L2.2 7.8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>`;
+      remove.title = "从木匣移除这一步";
+      remove.setAttribute("aria-label", `从木匣移除「${item.title}」`);
+
+      actions.append(pull, remove);
+      row.append(number, copy, actions);
+      list.append(row);
+    }
+
+    return list;
+  }
+
+  function createBayStatusCard(project, slot) {
+    const card = document.createElement("div");
+    card.className = "bay-status-card";
+
+    const hangingNote =
+      model.notes.find((note) => note.projectId === project.id) || null;
+    const needsNext = Boolean(project.needsNextStep);
+
+    if (needsNext) card.classList.add("bay-status-card--pulse");
+
+    const kicker = document.createElement("span");
+    kicker.className = "bay-status-kicker";
+    kicker.textContent = needsNext
+      ? `0${slot + 1} 号夹 · 空匣续弦`
+      : `绳上施工中 · 0${slot + 1} 号夹`;
+
+    const head = document.createElement("div");
+    head.className = "bay-status-head";
+
+    if (needsNext) {
+      const dot = document.createElement("span");
+      dot.className = "bay-status-dot";
+      dot.setAttribute("aria-hidden", "true");
+      head.append(dot);
+    }
+
+    const title = document.createElement("p");
+    title.className = "bay-status-title";
+    title.textContent = needsNext
+      ? "待问下一步"
+      : hangingNote?.title || "绳上正推进这条主线";
+    title.title = title.textContent;
+    head.append(title);
+
+    const text = document.createElement("p");
+    text.className = "bay-status-text";
+    text.textContent = needsNext
+      ? "这条主线眼下的下一个最小问题是什么？"
+      : "可在上方虚线处备好下一步";
+
+    card.append(kicker, head, text);
+
+    if (needsNext) {
+      const actions = document.createElement("div");
+      actions.className = "bay-status-actions";
+
+      const write = document.createElement("button");
+      write.type = "button";
+      write.className = "bay-status-action";
+      write.dataset.bayFocusInput = project.id;
+      write.textContent = "写下一步";
+
+      const archive = document.createElement("button");
+      archive.type = "button";
+      archive.className = "bay-status-action bay-status-action--quiet";
+      archive.dataset.projectArchive = project.id;
+      archive.textContent = "结项腾格";
+
+      actions.append(write, archive);
+      card.append(actions);
+    }
+
     return card;
   }
 
-  function renderDrawer() {
-    if (!drawerList) return;
-    const project = selectedProject();
-    let items = drawerModel.items;
-    if (project) {
-      items = items.filter((item) => item.projectId === project.id);
-    } else if (selectedDrawerTab === "loose") {
-      items = items.filter((item) => !item.projectId);
+  function createLooseEmptyCard() {
+    const card = document.createElement("div");
+    card.className = "bay-status-card bay-status-card--loose";
+
+    const kicker = document.createElement("span");
+    kicker.className = "bay-status-kicker";
+    kicker.textContent = "散笺格 · 不占主线位";
+
+    const title = document.createElement("p");
+    title.className = "bay-status-title";
+    title.textContent = "空散笺格";
+
+    const text = document.createElement("p");
+    text.className = "bay-status-text";
+    text.textContent = "在上方记一张不归属任何主线的散笺";
+
+    const actions = document.createElement("div");
+    actions.className = "bay-status-actions";
+
+    const write = document.createElement("button");
+    write.type = "button";
+    write.className = "bay-status-action";
+    write.dataset.bayFocusInput = "loose";
+    write.textContent = "写一张散笺";
+
+    actions.append(write);
+    card.append(kicker, title, text, actions);
+    return card;
+  }
+
+  function createBayStack({ key, project, slot, items }) {
+    const stack = document.createElement("div");
+    stack.className = "bay-stack";
+    const expanded = expandedBayKey === key;
+
+    if (expanded && items.length > 0) {
+      stack.append(createFannedList(items), createFanButton(key, items.length, true));
+      return stack;
     }
 
-    const nodes = items.map(createDrawerItemElement);
-
-    if (selectedDrawerTab === "all") {
-      const exhausted = activeProjects().find((project) => project.needsNextStep);
-      if (exhausted) nodes.unshift(createDrawerPulseBanner(exhausted));
-    }
-
-    if (project && items.length === 0) {
-      nodes.push(createProjectPulseCard(project));
-    }
-
-    drawerList.replaceChildren(...nodes);
-    if (drawerEmpty) drawerEmpty.hidden = project ? true : items.length > 0;
-    if (drawerMeta) {
-      if (project) {
-        drawerMeta.textContent =
-          items.length > 0 ? `${pad(items.length)} 步候补` : "空匣";
-      } else {
-        drawerMeta.textContent =
-          drawerModel.count > 0 ? `${pad(drawerModel.count)} 张候补` : "空匣";
+    if (items.length > 0) {
+      stack.append(createDeckTopCard(items[0], project));
+      if (items.length >= 2) stack.append(createDeckPeekCard(items[1]));
+      if (items.length >= 3) {
+        stack.append(createDeckEdges(items.length));
+        stack.append(createFanButton(key, items.length, false));
       }
+      return stack;
     }
-    updateDrawerFormContext();
+
+    stack.append(
+      project ? createBayStatusCard(project, slot) : createLooseEmptyCard(),
+    );
+    return stack;
+  }
+
+  function createDeckBay({ slot, project = null, loose = false }) {
+    const bay = document.createElement("section");
+    bay.className = "deck-bay";
+
+    if (loose) {
+      bay.classList.add("deck-bay--loose");
+      bay.dataset.bayKey = "loose";
+      const items = looseBayItems();
+      bay.append(
+        createBayHead(null, "散笺"),
+        createBayForm("loose", null),
+        createBayStack({ key: "loose", project: null, slot, items }),
+      );
+      return bay;
+    }
+
+    if (!project) {
+      bay.classList.add("deck-bay--empty");
+      bay.dataset.bayKey = `empty:${slot}`;
+      bay.append(
+        creatingBaySlot === slot
+          ? createBayCreateForm(slot)
+          : createEmptyBayTrigger(slot),
+      );
+      return bay;
+    }
+
+    bay.dataset.bayKey = project.id;
+    const items = bayItemsForProject(project.id);
+    bay.append(
+      createBayHead(project),
+      createBayForm(project.id, project),
+      createBayStack({ key: project.id, project, slot, items }),
+    );
+    return bay;
+  }
+
+  function renderDeckBays() {
+    if (!deckBays) return;
+    captureBayDrafts();
+
+    const projects = activeProjects().slice(0, 4);
+    if (
+      expandedBayKey &&
+      expandedBayKey !== "loose" &&
+      !projects.some((project) => project.id === expandedBayKey)
+    ) {
+      expandedBayKey = null;
+    }
+    if (
+      creatingBaySlot !== null &&
+      (creatingBaySlot < 0 ||
+        creatingBaySlot > 3 ||
+        projects.length > creatingBaySlot)
+    ) {
+      creatingBaySlot = null;
+    }
+
+    const bays = [];
+    for (let slot = 0; slot < 4; slot += 1) {
+      bays.push(createDeckBay({ slot, project: projects[slot] || null }));
+    }
+    bays.push(createDeckBay({ slot: 4, loose: true }));
+
+    deckBays.replaceChildren(...bays);
+    restoreBayDrafts();
+
+    if (drawerMeta) {
+      drawerMeta.textContent = `主线 ${projects.length}/4 格 · 候补 ${pad(
+        drawerModel.count,
+      )} 步`;
+    }
   }
 
   function applyDrawer(next) {
@@ -2008,8 +2431,7 @@
         ? next.count
         : items.length;
     drawerModel = { items, count };
-    renderProjectTabs();
-    renderDrawer();
+    renderDeckBays();
     updateDrawerBadge();
     return true;
   }
@@ -2051,7 +2473,7 @@
     drawerTrigger?.setAttribute("aria-expanded", isDrawerOpen ? "true" : "false");
     drawerTrigger?.setAttribute(
       "aria-label",
-      isDrawerOpen ? "收起暂存纸匣" : "拉下暂存纸匣",
+      isDrawerOpen ? "收起主线木匣" : "拉下主线木匣",
     );
     holdingDrawer?.setAttribute("aria-hidden", isDrawerOpen ? "false" : "true");
     drawerTrigger?.classList.toggle("is-dimmed", isDailyOpen);
@@ -2069,13 +2491,10 @@
       previewHoverArmed = true;
     }
     if (bridge) setInteractive(true, true);
+    renderDeckBays();
     void refreshDrawer();
     void refreshProjects();
-    window.requestAnimationFrame(() => {
-      if (destroyed || !drawerList || !isDrawerOpen) return;
-      drawerList.scrollTop = 0;
-    });
-    announce("已拉下暂存抽屉。");
+    announce("已拉下五格主线木匣。");
   }
 
   function closeDrawer() {
@@ -2089,7 +2508,7 @@
     applyDrawerOpenState(false);
     syncPanelBridgeState();
     if (bridge) setInteractive(composerSlot !== null, true);
-    announce("已收起暂存抽屉。");
+    announce("已收起五格主线木匣。");
   }
 
   function toggleDrawer() {
@@ -2097,38 +2516,206 @@
     else openDrawer();
   }
 
-  async function submitDrawerForm(form) {
+  function focusBayInput(key) {
+    if (!deckBays || !key) return;
+    const bay = Array.from(deckBays.children).find(
+      (element) => element.dataset.bayKey === key,
+    );
+    const input = bay?.querySelector(".bay-input");
+    if (!input || destroyed) return;
+    if (bridge) {
+      setInteractive(true, true);
+      bridge.focusWindow();
+    }
+    input.focus({ preventScroll: true });
+    const length = input.value.length;
+    try {
+      input.setSelectionRange(length, length);
+    } catch {
+      // Some input types do not support selection ranges.
+    }
+  }
+
+  function openBayCreate(slot) {
+    if (!Number.isInteger(slot) || slot < 0 || slot > 3) return;
+    creatingBaySlot = slot;
+    creatingBayColor = "sage";
+    renderDeckBays();
+    window.requestAnimationFrame(() => {
+      if (destroyed || !deckBays) return;
+      const form = deckBays.querySelector(".bay-create-form");
+      const input = form?.querySelector('input[name="projectTitle"]');
+      if (!input) return;
+      if (bridge) {
+        setInteractive(true, true);
+        bridge.focusWindow();
+      }
+      input.focus({ preventScroll: true });
+    });
+  }
+
+  function cancelBayCreate() {
+    const slot = creatingBaySlot;
+    creatingBaySlot = null;
+    renderDeckBays();
+    if (slot !== null) {
+      bayDrafts.delete(`create:${slot}:title`);
+      bayDrafts.delete(`create:${slot}:first`);
+    }
+  }
+
+  function setBayCreateColor(chosen, button) {
+    if (!VALID_COLORS.has(chosen)) return;
+    creatingBayColor = chosen;
+    const form = button?.closest(".bay-create-form");
     if (!form) return;
-    const input = form.querySelector('input[name="title"]');
-    const submit = form.querySelector(".drawer-submit");
+    for (const option of form.querySelectorAll("[data-bay-create-color]")) {
+      const active = option.dataset.bayCreateColor === chosen;
+      option.classList.toggle("is-active", active);
+      option.setAttribute("aria-pressed", active ? "true" : "false");
+    }
+  }
+
+  function setBayCreateError(form, message) {
+    const error = form?.querySelector(".bay-create-error");
+    if (error) error.textContent = message || "";
+  }
+
+  async function submitBayForm(form) {
+    if (!form) return;
+    const key = form.dataset.bayKey || "";
+    const input = form.querySelector(".bay-input");
+    const submit = form.querySelector(".bay-form-submit");
     const title = (input?.value || "").trim();
     if (!title) {
       input?.focus({ preventScroll: true });
       return;
     }
-
     if (submit) submit.disabled = true;
+
     try {
-      const project = selectedProject();
-      const body = { title, source: "manual" };
-      if (project) body.projectId = project.id;
+      const projectId =
+        typeof form.dataset.projectId === "string" && form.dataset.projectId
+          ? form.dataset.projectId
+          : null;
       const result = await apiRequest("/api/drawer", {
         method: "POST",
-        body,
+        body: { title, projectId, source: "manual" },
       });
       if (!result.response.ok || !result.data.ok) {
         throw new Error(result.data.error || `放入失败（HTTP ${result.status}）`);
       }
+
       if (input) input.value = "";
+      bayDrafts.delete(key);
       await Promise.all([refreshDrawer(), refreshProjects()]);
-      if (drawerList) drawerList.scrollTop = drawerList.scrollHeight;
+      // A background drawer_updated frame can race the POST response and
+      // re-capture the submitted text. Clear it once more on the settled DOM.
+      bayDrafts.delete(key);
+      const settledInput = findBayDraftInput(key);
+      if (settledInput) settledInput.value = "";
+      window.requestAnimationFrame(() => focusBayInput(key));
       announce(
-        project
-          ? `已把「${title}」放进「${project.title}」的纸匣隔板。`
-          : `已把「${title}」放进暂存抽屉。`,
+        projectId
+          ? `已把「${title}」放进对应主线格里。`
+          : `已把「${title}」放进散笺格。`,
       );
     } catch (error) {
-      announce(`放入暂存抽屉失败：${error.message}`);
+      announce(`放入主线木匣失败：${error.message}`);
+    } finally {
+      if (!destroyed && submit && submit.isConnected) {
+        submit.disabled = false;
+      }
+    }
+  }
+
+  async function submitBayCreateForm(form) {
+    if (!form) return;
+    const slot = Number(form.dataset.baySlot);
+    if (!Number.isInteger(slot)) return;
+    const titleInput = form.querySelector('input[name="projectTitle"]');
+    const stepInput = form.querySelector('input[name="firstStep"]');
+    const submit = form.querySelector(".bay-create-submit");
+    const title = (titleInput?.value || "").trim();
+    const firstStep = (stepInput?.value || "").trim();
+
+    setBayCreateError(form, "");
+    if (!title) {
+      setBayCreateError(form, "先给这条主线起个名字。");
+      titleInput?.focus({ preventScroll: true });
+      return;
+    }
+    if (submit) submit.disabled = true;
+
+    try {
+      const result = await apiRequest("/api/projects", {
+        method: "POST",
+        body: { title, color: creatingBayColor },
+      });
+
+      if (result.data.code === "PROJECT_BAYS_FULL") {
+        triggerProjectBaysFull(result.data);
+        setBayCreateError(
+          form,
+          "4 个主线木格已满 · 先结项一条主线，再开辟新的。",
+        );
+        return;
+      }
+
+      if (!result.response.ok || !result.data.ok) {
+        setBayCreateError(
+          form,
+          result.data.error || `开辟主线失败（HTTP ${result.status}）`,
+        );
+        return;
+      }
+
+      const project = result.data.project || null;
+      if (firstStep && project?.id) {
+        const deposit = await apiRequest("/api/drawer", {
+          method: "POST",
+          body: {
+            title: firstStep,
+            projectId: project.id,
+            source: "manual",
+          },
+        });
+        if (!deposit.response.ok || !deposit.data.ok) {
+          announce(
+            `主线已开辟，但第一步保存失败：${
+              deposit.data.error || `HTTP ${deposit.status}`
+            }`,
+          );
+        }
+      }
+
+      bayDrafts.delete(`create:${slot}:title`);
+      bayDrafts.delete(`create:${slot}:first`);
+      if (titleInput) titleInput.value = "";
+      if (stepInput) stepInput.value = "";
+      creatingBaySlot = null;
+      await Promise.all([refreshProjects(), refreshDrawer()]);
+      bayDrafts.delete(`create:${slot}:title`);
+      bayDrafts.delete(`create:${slot}:first`);
+      const settledTitle = findBayDraftInput(`create:${slot}:title`);
+      if (settledTitle) settledTitle.value = "";
+      const settledStep = findBayDraftInput(`create:${slot}:first`);
+      if (settledStep) settledStep.value = "";
+
+      if (project?.id) {
+        window.requestAnimationFrame(() => focusBayInput(project.id));
+      }
+      showCalmReminder(
+        `已开辟主线「${project?.title || title}」`,
+        firstStep
+          ? "第一步已收入格中，随时可以挂上绳"
+          : "现在直接写下这张格里的第一个最细下一步",
+        4200,
+      );
+      announce(`已开辟长期主线「${project?.title || title}」。`);
+    } catch (error) {
+      setBayCreateError(form, `无法连接本地服务：${error.message}`);
+      announce(`开辟主线失败：${error.message}`);
     } finally {
       if (!destroyed && submit && submit.isConnected) {
         submit.disabled = false;
@@ -2215,78 +2802,6 @@
     }
   }
 
-  function focusDrawerInput() {
-    const input = drawerForm?.querySelector('input[name="title"]');
-    if (!input || destroyed) return;
-    if (bridge) {
-      setInteractive(true, true);
-      bridge.focusWindow();
-    }
-    input.focus({ preventScroll: true });
-  }
-
-  function toggleProjectCreateForm(force) {
-    isCreatingProject =
-      typeof force === "boolean" ? force : !isCreatingProject;
-    renderProjectTabs();
-    if (!isCreatingProject) return;
-    window.requestAnimationFrame(() => {
-      if (destroyed || !projectCreateForm || projectCreateForm.hidden) return;
-      projectCreateForm
-        .querySelector(".project-create-input")
-        ?.focus({ preventScroll: true });
-    });
-  }
-
-  async function submitProjectCreateForm(form) {
-    if (!form) return;
-    const input = form.querySelector(".project-create-input");
-    const submit = form.querySelector(".drawer-submit");
-    const title = (input?.value || "").trim();
-    if (!title) {
-      input?.focus({ preventScroll: true });
-      return;
-    }
-    if (submit) submit.disabled = true;
-
-    try {
-      const result = await apiRequest("/api/projects", {
-        method: "POST",
-        body: { title, color: projectCreateColor },
-      });
-      if (!result.response.ok || !result.data.ok) {
-        throw new Error(
-          result.data.error || `建立主线隔板失败（HTTP ${result.status}）`,
-        );
-      }
-
-      const project = result.data.project || null;
-      isCreatingProject = false;
-      if (projectCreateForm) projectCreateForm.hidden = true;
-      if (input) input.value = "";
-
-      await refreshProjects();
-      if (project?.id) selectedDrawerTab = project.id;
-      ensureValidDrawerTab();
-      renderProjectTabs();
-      renderDrawer();
-
-      window.requestAnimationFrame(focusDrawerInput);
-      showCalmReminder(
-        `已建好主线隔板「${project?.title || title}」`,
-        "现在直接写下这张隔板里的第一个最细下一步",
-        4200,
-      );
-      announce(`已新建长期主线隔板「${project?.title || title}」。`);
-    } catch (error) {
-      announce(`建立主线隔板失败：${error.message}`);
-    } finally {
-      if (!destroyed && submit && submit.isConnected) {
-        submit.disabled = false;
-      }
-    }
-  }
-
   async function archiveProject(project, button) {
     if (!project || (button && button.dataset.busy === "1")) return;
     if (button) {
@@ -2303,7 +2818,7 @@
           result.data.error || `归档失败（HTTP ${result.status}）`,
         );
       }
-      if (selectedDrawerTab === project.id) selectedDrawerTab = "all";
+      if (expandedBayKey === project.id) expandedBayKey = null;
       await Promise.all([refreshProjects(), refreshDrawer()]);
       showCalmReminder(
         `已把「${project.title}」结项归档`,
@@ -3023,6 +3538,16 @@
           return;
         }
 
+        if (result.data.code === "PROJECT_BAYS_FULL") {
+          triggerProjectBaysFull(result.data);
+          setComposerError(
+            form,
+            "4 个主线木格已满 · 先推进或结项一条主线，别开第 5 个战场。",
+          );
+          announce("主线木匣已满，请先结项或推进一条主线。");
+          return;
+        }
+
         setComposerError(
           form,
           result.data.error || `保存失败（HTTP ${result.status}）`,
@@ -3038,6 +3563,15 @@
           method: "POST",
           body: { title: newProjTitle, color: form.dataset.color },
         });
+        if (projectResult.data.code === "PROJECT_BAYS_FULL") {
+          triggerProjectBaysFull(projectResult.data);
+          setComposerError(
+            form,
+            "4 个主线木格已满 · 先推进或结项一条主线，再开新主线。",
+          );
+          announce("主线木匣已满，请先结项或推进一条主线。");
+          return;
+        }
         if (
           !projectResult.response.ok ||
           !projectResult.data.ok ||
@@ -3078,6 +3612,16 @@
           "晾衣绳已经挂满三张。先完成或取下一张，再挂新的。",
         );
         announce("晾衣绳已满，请先做好眼前的一件事。");
+        return;
+      }
+
+      if (result.data.code === "PROJECT_BAYS_FULL") {
+        triggerProjectBaysFull(result.data);
+        setComposerError(
+          form,
+          "4 个主线木格已满 · 先推进或结项一条主线，别开第 5 个战场。",
+        );
+        announce("主线木匣已满，请先结项或推进一条主线。");
         return;
       }
 
@@ -3146,6 +3690,9 @@
       );
 
       if (!result.response.ok || !result.data.ok) {
+        if (result.data.code === "PROJECT_BAYS_FULL") {
+          triggerProjectBaysFull(result.data);
+        }
         setComposerError(
           form,
           result.data.error || `裁开失败（HTTP ${result.status}）`,
@@ -3190,6 +3737,7 @@
 
   function showCalmReminder(mainText, subText = "", durationMs = 4200) {
     if (!pill) return;
+    pill.classList.remove("reminder-pill--above-case");
     pill.classList.add("reminder-pill--calm");
     if (pillMain) pillMain.textContent = mainText;
     if (pillSub) {
@@ -3217,6 +3765,7 @@
     if (!pill) return;
     pill.classList.remove("is-visible");
     pill.classList.remove("reminder-pill--calm");
+    pill.classList.remove("reminder-pill--above-case");
     pill.setAttribute("aria-hidden", "true");
     if (reminderTimer) {
       window.clearTimeout(reminderTimer);
@@ -3275,6 +3824,7 @@
     setOpenState(true);
     if (!isElectron) manualPreviewClosed = false;
     pill.classList.remove("reminder-pill--calm");
+    pill.classList.remove("reminder-pill--above-case");
 
     if (pillMain) {
       pillMain.textContent =
@@ -3309,6 +3859,40 @@
         : "晾衣绳已满，请先完成眼前的一件事。",
     );
   }
+
+  function triggerProjectBaysFull(payload) {
+    const reminder = payload?.reminder || payload?.body?.reminder || {};
+    const mainText =
+      reminder.uiToast ||
+      "4 个主线木格已满 · 先推进或结项一条主线，别再开第 5 个战场";
+    const subText =
+      reminder.headline ||
+      "主线木匣最多同时有 4 条活跃主线；散笺不占格位。";
+
+    setOpenState(true);
+    if (!isElectron) manualPreviewClosed = false;
+    pill?.classList.remove("reminder-pill--calm");
+    pill?.classList.add("reminder-pill--above-case");
+
+    if (pillMain) pillMain.textContent = mainText;
+    if (pillSub) {
+      pillSub.hidden = !subText;
+      pillSub.textContent = subText;
+    }
+
+    updateReminderPosition();
+    pill?.classList.add("is-visible");
+    pill?.setAttribute("aria-hidden", "false");
+
+    if (reminderTimer) window.clearTimeout(reminderTimer);
+    reminderTimer = window.setTimeout(() => {
+      reminderTimer = null;
+      if (!destroyed) hideReminder();
+    }, 5600);
+
+    announce(`主线木匣已满：${mainText}`);
+  }
+
 
   // ---------------------------------------------------------------------------
   // Preview studio inspector
@@ -3611,6 +4195,9 @@
       });
 
       if (!result.response.ok || !result.data.ok) {
+        if (result.data.code === "PROJECT_BAYS_FULL") {
+          triggerProjectBaysFull(result.data);
+        }
         showInspector(result.data, `请求失败 · HTTP ${result.status}`);
         return;
       }
@@ -3626,20 +4213,17 @@
         refreshProjects(),
       ]);
 
-      if (project?.id) selectedDrawerTab = project.id;
-      ensureValidDrawerTab();
-      renderProjectTabs();
-      renderDrawer();
+      renderDeckBays();
       openDrawer();
 
       showCalmReminder(
         `已拆出主线「${project?.title || "奥德赛计划"}」`,
         result.data.hungNote
-          ? `第 1 步已挂上绳，其余 ${queuedCount} 步在纸匣隔板候补`
-          : `晾衣绳满了，${queuedCount} 步都安全收进纸匣隔板`,
+          ? `第 1 步已挂上绳，其余 ${queuedCount} 步在木格候补`
+          : `晾衣绳满了，${queuedCount} 步都安全收进木格`,
         4400,
       );
-      announce(`已模拟主线拆步并拉下暂存纸匣。`);
+      announce(`已模拟主线拆步并拉下五格主线木匣。`);
     } catch (error) {
       showInspector(
         {
@@ -3720,7 +4304,7 @@
         ),
     );
     const insideDropZone =
-      event.clientY <= 408 &&
+      event.clientY <= 422 &&
       event.clientX >= stageRect.left &&
       event.clientX <= stageRect.right;
 
@@ -3876,6 +4460,13 @@
       if (bridge) bridge.requestPeek(5500, "limit_rejected");
     });
 
+    sse.addEventListener("project_limit_rejected", (event) => {
+      const data = parseEventData(event);
+      if (!data) return;
+      triggerProjectBaysFull(data);
+      if (bridge) bridge.requestPeek(5600, "project_limit_rejected");
+    });
+
     sse.addEventListener("ui_peek", (event) => {
       const data = parseEventData(event);
       if (!data) return;
@@ -3949,100 +4540,43 @@
       else if (isDrawerOpen) closeDrawer();
     });
 
-    projectTabs?.addEventListener("click", (event) => {
+    deckBays?.addEventListener("click", (event) => {
       const target = event.target instanceof Element ? event.target : null;
       if (!target) return;
 
-      const newTab = target.closest("[data-project-new]");
-      if (newTab) {
-        toggleProjectCreateForm();
+      const openCreate = target.closest("[data-open-bay-create]");
+      if (openCreate) {
+        openBayCreate(Number(openCreate.dataset.openBayCreate));
         return;
       }
 
-      const tab = target.closest("[data-project-tab]");
-      if (!tab) return;
-      const nextTab = tab.dataset.projectTab;
-      if (nextTab !== "all" && nextTab !== "loose") {
-        const exists = projectsModel.projects.some(
-          (project) => project.id === nextTab && project.status === "active",
+      const cancelCreate = target.closest("[data-cancel-bay-create]");
+      if (cancelCreate) {
+        cancelBayCreate();
+        return;
+      }
+
+      const colorButton = target.closest("[data-bay-create-color]");
+      if (colorButton) {
+        setBayCreateColor(
+          colorButton.dataset.bayCreateColor,
+          colorButton,
         );
-        if (!exists) return;
-      }
-      selectedDrawerTab = nextTab;
-      isCreatingProject = false;
-      renderProjectTabs();
-      renderDrawer();
-      if (drawerList) drawerList.scrollTop = 0;
-      const project = selectedProject();
-      announce(
-        project ? `正在查看主线「${project.title}」的纸匣隔板。` : "正在查看全部纸匣。",
-      );
-    });
-
-    projectCreateForm?.addEventListener("submit", (event) => {
-      event.preventDefault();
-      void submitProjectCreateForm(projectCreateForm);
-    });
-
-    projectCreateForm?.addEventListener("click", (event) => {
-      const target = event.target instanceof Element ? event.target : null;
-      const swatch = target?.closest("[data-project-color]");
-      if (!swatch) return;
-      const chosen = swatch.dataset.projectColor;
-      if (!VALID_COLORS.has(chosen)) return;
-      projectCreateColor = chosen;
-      for (const option of projectCreateForm.querySelectorAll(
-        "[data-project-color]",
-      )) {
-        const active = option === swatch;
-        option.classList.toggle("is-active", active);
-        option.setAttribute("aria-pressed", active ? "true" : "false");
-      }
-    });
-
-    projectCreateForm?.addEventListener("focusin", (event) => {
-      if (!bridge) return;
-      if (event.target instanceof Element) {
-        setInteractive(true, true);
-        bridge.focusWindow();
-      }
-    });
-
-    drawerForm?.addEventListener("submit", (event) => {
-      event.preventDefault();
-      void submitDrawerForm(drawerForm);
-    });
-
-    drawerForm?.addEventListener("focusin", (event) => {
-      if (!bridge) return;
-      if (
-        event.target instanceof Element &&
-        event.target.closest(".drawer-input")
-      ) {
-        setInteractive(true, true);
-        bridge.focusWindow();
-      }
-    });
-
-    drawerList?.addEventListener("click", (event) => {
-      const target = event.target instanceof Element ? event.target : null;
-      if (!target) return;
-
-      const jump = target.closest("[data-project-pulse-jump]");
-      if (jump) {
-        const projectId = jump.dataset.projectPulseJump;
-        if (projectId) {
-          selectedDrawerTab = projectId;
-          renderProjectTabs();
-          renderDrawer();
-          focusDrawerInput();
-        }
         return;
       }
 
-      const write = target.closest("[data-pulse-write]");
-      if (write) {
-        focusDrawerInput();
+      const fanButton = target.closest("[data-bay-fan]");
+      if (fanButton) {
+        const key = fanButton.dataset.bayFan || "";
+        expandedBayKey = expandedBayKey === key ? null : key;
+        renderDeckBays();
+        announce(
+          expandedBayKey === "loose"
+            ? "已翻开散笺牌堆。"
+            : expandedBayKey
+              ? "已翻开这一格的牌堆。"
+              : "已收拢牌堆，只露最前两步。",
+        );
         return;
       }
 
@@ -4055,22 +4589,52 @@
         return;
       }
 
-      const itemElement = target.closest(".drawer-item");
-      if (!itemElement) return;
-      const item = drawerModel.items.find(
-        (candidate) => candidate.id === itemElement.dataset.drawerId,
-      );
-      if (!item) return;
+      const focusButton = target.closest("[data-bay-focus-input]");
+      if (focusButton) {
+        focusBayInput(focusButton.dataset.bayFocusInput || "");
+        return;
+      }
 
       const pullButton = target.closest("[data-drawer-pull]");
       if (pullButton) {
-        void pullDrawerItem(item, pullButton);
+        const item = drawerModel.items.find(
+          (candidate) => candidate.id === pullButton.dataset.drawerPull,
+        );
+        if (item) void pullDrawerItem(item, pullButton);
         return;
       }
 
       const removeButton = target.closest("[data-drawer-remove]");
       if (removeButton) {
-        void removeDrawerItem(item, removeButton);
+        const item = drawerModel.items.find(
+          (candidate) => candidate.id === removeButton.dataset.drawerRemove,
+        );
+        if (item) void removeDrawerItem(item, removeButton);
+      }
+    });
+
+    deckBays?.addEventListener("submit", (event) => {
+      const form = event.target;
+      if (!(form instanceof HTMLFormElement)) return;
+      if (form.classList.contains("bay-form")) {
+        event.preventDefault();
+        void submitBayForm(form);
+        return;
+      }
+      if (form.classList.contains("bay-create-form")) {
+        event.preventDefault();
+        void submitBayCreateForm(form);
+      }
+    });
+
+    deckBays?.addEventListener("focusin", (event) => {
+      if (!bridge) return;
+      if (
+        event.target instanceof Element &&
+        event.target.closest("input")
+      ) {
+        setInteractive(true, true);
+        bridge.focusWindow();
       }
     });
 
@@ -4286,6 +4850,17 @@
       if (composerSlot !== null) {
         event.preventDefault();
         closeComposer();
+        return;
+      }
+      if (creatingBaySlot !== null) {
+        event.preventDefault();
+        cancelBayCreate();
+        return;
+      }
+      if (expandedBayKey !== null) {
+        event.preventDefault();
+        expandedBayKey = null;
+        renderDeckBays();
         return;
       }
       if (isDailyOpen) {

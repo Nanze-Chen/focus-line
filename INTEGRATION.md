@@ -152,7 +152,7 @@ node .\bin\focus-line.mjs peek
 | `GET` | `/api/schema` | 机器可读的接口清单与 409 契约 |
 | `POST` | `/api/notes/:idOrSlot/complete` | 完成一张 |
 | `DELETE` | `/api/notes/:idOrSlot` | 取下但不算完成 |
-| `GET` | `/api/events` | SSE：`init`、`note_added`、`note_completed`、`note_removed`、`note_updated`、`note_parked`、`drawer_updated`、`daily_updated`、`projects_updated`、`limit_rejected`、`ui_peek` |
+| `GET` | `/api/events` | SSE：`init`、`note_added`、`note_completed`、`note_removed`、`note_updated`、`note_parked`、`drawer_updated`、`daily_updated`、`projects_updated`、`limit_rejected`、`project_limit_rejected`、`ui_peek` |
 | `POST` | `/api/ui/peek` | 广播一次短暂展示 |
 
 所有接口允许 CORS，本地语音服务可直接调用。
@@ -515,19 +515,29 @@ node .\bin\focus-line.mjs daily remove daily_1a2b3c4d
 
 ---
 
-## 4. 主线隔板与陪拆接口（Project Dividers & Tear-Slice）
+## 4. 主线木匣（5 格牌堆盘）与陪拆接口（Project Dividers & Tear-Slice）
 
-产品哲学是「主线住进木匣隔板，晾衣绳 3 夹平权只挂最细下一步」：长期目标不再占据绳上位置，而是收进暂存纸匣里的 **主线隔板（Project Divider）**；晾衣绳永远只挂 1–3 个 15–45 分钟能动手的微步骤。
+产品哲学是「主线住进木匣隔板，晾衣绳 3 夹平权只挂最细下一步」：长期目标不再占据绳上位置，而是收进 **五格主线木匣** 的实木凹槽里；晾衣绳永远只挂 1–3 个 15–45 分钟能动手的微步骤。
+
+### 4.0 四格 Portfolio WIP 上限与 5 格牌堆盘架构
+
+主线木匣是 **4 个固定主线格 + 1 个散笺格** 的横向牌堆盘，任何时刻都同时显示全部活跃主线当前的最前两步，没有标签页、没有隐藏格：
+
+- **MAX_PROJECT_BAYS = 4**：最多同时存在 4 条 `active` 长期主线。散笺（`projectId: null`）不占主线格位；归档（archive）或删除（remove）一条主线才会释放格位。
+- **409 PROJECT_BAYS_FULL**：已有 4 条 active 主线时，新建第 5 条（`POST /api/projects`、`POST /api/projects/slice`、新建主线的 `PATCH /api/notes/:id` 等）会被拒绝，返回完整 `reminder`，且 `notes` / `drawer` / `projects` 状态保持不变。同名 active 主线仍会幂等复用并返回 `PROJECT_EXISTS`，即使已经 4/4。
+- **SSE `project_limit_rejected`**：每次格位拒绝都会广播该事件，payload 与 409 响应一致，桌面端与语音端应同时展示 `reminder.uiToast` / `reminder.spokenText`。
+- **牌堆可视化**：每格首卡（`01 · 首步`）完全可读，次卡只露一行 `02 次步 · 标题`，第 3 张起只用 1–2 层纸张边缘表示厚度，并显示 `底叠 N 张 · 翻看`。翻开后是在格内滚动的整叠列表，可逐张挂上或移除。
+- **空格就是空格**：未满 4 条时，空格显示 `空主线格 03/04 · + 开辟主线`；已满 4 条时物理上不存在第 5 个主线格，只能归档/删除后腾格。
 
 ### 4.1 REST 端点
 
 | 方法 | 路径 | 用途 |
 | --- | --- | --- |
-| `GET` | `/api/projects` | 列出活跃主线隔板；`?includeArchived=1` 时含归档项。每条带 `drawerCount`、`activeNoteCount`、`activeSlots`、`needsNextStep` |
-| `POST` | `/api/projects` | 新建隔板 `{ title, color? }`；同名活跃主线幂等复用 |
-| `POST` | `/api/projects/slice` | Agent 陪拆：创建/复用主线并放入 1–12 个微步骤 `{ projectTitle, steps, color?, hangFirst?, source? }` |
+| `GET` | `/api/projects` | 列出活跃主线隔板；`?includeArchived=1` 时含归档项。每条带 `drawerCount`、`activeNoteCount`、`activeSlots`、`needsNextStep`；整体带 `activeCount`、`maxProjectBays`、`remainingBays`、`isBaysFull`、`canAddProject` |
+| `POST` | `/api/projects` | 新建隔板 `{ title, color? }`；同名活跃主线幂等复用。已有 4 条 active 时新建第 5 条返回 `409 PROJECT_BAYS_FULL` |
+| `POST` | `/api/projects/slice` | Agent 陪拆：创建/复用主线并放入 1–12 个微步骤 `{ projectTitle, steps, color?, hangFirst?, source? }`；需要新建第 5 条 active 主线时返回 `409 PROJECT_BAYS_FULL` |
 | `PATCH` | `/api/projects/:id` | 更新 `{ title?, color?, status? }`；改色会同步该主线的便签与纸匣条目 |
-| `POST` | `/api/projects/:id/archive` | 结项归档；从活跃标签页与空匣续弦提醒中移除，保留来源 |
+| `POST` | `/api/projects/:id/archive` | 结项归档；从主线木匣格位与空匣续弦提醒中移除，保留来源，并释放一个 WIP 格位 |
 | `DELETE` | `/api/projects/:id` | 删除隔板，引用它的便签/纸匣条目回归为「散笺」 |
 | `POST` | `/api/notes/:idOrSlot/slice` | 裁纸拆细：把绳上粗便签拆成一条主线 + 1–12 个微步骤 |
 
@@ -551,6 +561,10 @@ node .\bin\focus-line.mjs daily remove daily_1a2b3c4d
     }
   ],
   "activeCount": 1,
+  "maxProjectBays": 4,
+  "remainingBays": 3,
+  "isBaysFull": false,
+  "canAddProject": true,
   "needsNextStepCount": 0
 }
 ```
@@ -584,6 +598,33 @@ curl -sS -X POST http://127.0.0.1:17373/api/projects \
 ```
 
 同名活跃主线会返回 `200 PROJECT_EXISTS` 并复用现有 `project.id`。
+
+已有 4 条 active 主线时，新建第 5 条返回 `409 PROJECT_BAYS_FULL`：
+
+```json
+{
+  "ok": false,
+  "status": 409,
+  "code": "PROJECT_BAYS_FULL",
+  "reason": "MAX_ACTIVE_PROJECTS_REACHED",
+  "canAddProject": false,
+  "activeCount": 4,
+  "maxProjectBays": 4,
+  "remainingBays": 0,
+  "isBaysFull": true,
+  "attemptedProjectTitle": "第 5 个战场",
+  "shouldRemindUser": true,
+  "reminder": {
+    "headline": "主线木匣的四个格位已经满了。",
+    "agentMessage": "……",
+    "spokenText": "……",
+    "uiToast": "4 个主线木格已满 · 先推进或结项一条主线，别再开第 5 个战场",
+    "tone": "warm-firm-focus-coach"
+  }
+}
+```
+
+语音端收到该 409 时应直接播报 `reminder.spokenText`；不要重试、拆名或换 `PATCH` 绕过。散笺不占主线格，仍可正常写入。
 
 Agent 陪拆（推荐入口）：
 
@@ -680,7 +721,15 @@ node .\bin\focus-line.mjs slice 2 "先写下三个版本的名字" "为版本 A 
 
 ### 4.5 SSE
 
-`event: init` 现在除 `notes`、`drawer`、`daily` 外还包含 `projects: <listProjects snapshot>`；任何主线变更会额外广播 `event: projects_updated`（payload 与 `GET /api/projects` 相同）。桌面端与语音端应同时消费 `projects_updated`，这样空匣续弦与项目标签页才能实时同步。
+`event: init` 现在除 `notes`、`drawer`、`daily` 外还包含 `projects: <listProjects snapshot>`（含 `maxProjectBays` / `remainingBays` / `isBaysFull` / `canAddProject`）；任何主线变更会额外广播 `event: projects_updated`（payload 与 `GET /api/projects` 相同）。主线格位拒绝还会广播 `event: project_limit_rejected`（payload 与 `409 PROJECT_BAYS_FULL` 相同，含完整 `reminder`）。桌面端与语音端应同时消费 `projects_updated` 与 `project_limit_rejected`，这样空匣续弦、四格上限与 5 格牌堆盘才能实时同步。
+
+### 4.6 五格牌堆盘的交互契约
+
+- 4 个主线格始终按 `activeProjects()` 顺序占据第 1–4 格；第 5 格永远是散笺格，底色略暖，不参与 WIP 计数。
+- 每格只显示最前两步：第一张完整可读，第二张只露一行 `02 次步 · 标题`；第 3 张起只画纸张边缘，点击 `底叠 N 张 · 翻看` 在格内展开整叠列表，`↑ 收拢牌堆` 收回。
+- 空格点击 `+ 开辟主线` 后可在格内填写主线名、可选第一步与纸色；提交时先 `POST /api/projects`，若填了第一步再 `POST /api/drawer` 立即入格。
+- 结项/归档会立刻腾出一个主线格；4 格占满时不再显示任何 `+ 开辟主线` 入口。
+- 在任意格输入到一半时把鼠标移出木匣、木匣自动缩回，再移回顶部边缘，输入内容与光标位置必须原样保留并重新聚焦。
 
 ---
 
@@ -695,7 +744,10 @@ node .\bin\focus-line.mjs slice 2 "先写下三个版本的名字" "为版本 A 
 - [ ] 桌面晾衣绳在 `note_added`、`limit_rejected`、`note_completed` 时会自动短暂展示。
 - [ ] `POST /api/projects/slice` 后，`GET /api/projects` 中该主线的 `drawerCount` / `activeSlots` 与纸匣一致。
 - [ ] `POST /api/notes/:idOrSlot/slice` 后，第一步仍留在原夹位，其余步骤进入该项目隔板。
-- [ ] 空匣续弦：`needsNextStep === true` 的主线在桌面显示暖琥珀色脉冲点与「续写下一步」卡片。
+- [ ] 空匣续弦：`needsNextStep === true` 的主线在桌面格内显示暖琥珀色脉冲点与「写下一步 / 结项腾格」卡片。
+- [ ] 4 条 active 主线占满后，第 5 条返回 `409 PROJECT_BAYS_FULL`，状态不变，SSE 收到 `project_limit_rejected`。
+- [ ] 5 格牌堆盘始终同时显示 4 个主线格 + 1 个散笺格；归档一条主线后空格重新出现 `+ 开辟主线`。
+- [ ] 在格内输入到一半时木匣缩回再展开，文字与光标位置保持不变。
 - [ ] 如果端口被已有 Focus-Line 占用，Electron 仍能连接旧服务，且托盘数量会更新。
 
 ---
