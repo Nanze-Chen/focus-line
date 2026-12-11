@@ -7,13 +7,24 @@
  * falls back to the local FocusStore.
  */
 
+import { promises as fs } from "node:fs";
+import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 import {
   FocusStore,
   MAX_SLOTS,
   VALID_COLORS,
+  formatSnapshotMarkdown,
 } from "../src/core/store.mjs";
+import { createApiServer } from "../src/server/api.mjs";
+
+const CLI_PROJECT_ROOT = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  "..",
+);
+const DEFAULT_LIVE_DATA_DIR = path.resolve(CLI_PROJECT_ROOT, "data");
 
 const ENV_PORT = Number.parseInt(process.env.FOCUS_LINE_PORT ?? "", 10);
 const DEFAULT_PORT =
@@ -59,6 +70,10 @@ const USAGE = `Focus-Line 晾衣绳专注便签 CLI
   project remove <id>       删除一条主线隔板
   slice <idOrSlot> <step1> [step2...]
                             裁纸拆细：把粗便签拆成主线 + 微步骤
+  snapshot [export]         导出程序+当前全量数据快照（可直接贴入 Bug 单）
+  snapshot restore <file> --into <dir>
+                            从快照 JSON 或 Bug 单 Markdown 提取并还原数据到隔离目录
+  snapshot serve <file>     一键从 Bug 单快照拉起隔离复现预览页（/preview）
   peek                      触发桌面晾衣绳预览
   history                   查看最近的完成历史
   help                      显示本帮助
@@ -105,6 +120,15 @@ slice 选项:
   --color <color>           cream | sage | apricot
   --pocket <pocketTitle>    把所有步骤归入同一个并行牌袋
 
+snapshot 选项:
+  --note <text>             现场现象备注（最多 500 字）
+  --markdown                直接输出可贴入 Linear / GitHub Bug 单的 Markdown 快照块
+  --no-collapse             Markdown 不使用 +++ 折叠块
+  --limit <num>             附带的最近完成历史条数（默认 20，0..100）
+  --out <file>              同时落盘写入文件（.md 写 Markdown，其他写 JSON）
+  --into <dir>              restore 目标隔离数据目录（默认拒绝覆盖主 data/）
+  --force-live              显式允许 restore 覆盖默认 data/ 目录
+
 全局选项:
   --json                    输出结构化 JSON
   --port <num>              API 端口（默认 17373）
@@ -144,6 +168,7 @@ function parseGlobalArgs(argv) {
   const options = {
     json: false,
     port: DEFAULT_PORT,
+    portExplicit: false,
     dataDir: null,
     command: null,
     args: [],
@@ -173,6 +198,7 @@ function parseGlobalArgs(argv) {
         throw new CliError(`无效端口：${value}`);
       }
       options.port = parsed;
+      options.portExplicit = true;
       continue;
     }
 
@@ -1490,6 +1516,299 @@ async function runPeek(options, args) {
   };
 }
 
+function isSamePath(left, right) {
+  const normA = path.resolve(left);
+  const normB = path.resolve(right);
+  return process.platform === "win32"
+    ? normA.toLowerCase() === normB.toLowerCase()
+    : normA === normB;
+}
+
+function parseSnapshotExportArgs(args) {
+  const parsed = {
+    note: "",
+    markdown: false,
+    collapsible: true,
+    historyLimit: 20,
+    outFile: null,
+  };
+
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index];
+    if (arg === "--markdown" || arg === "-m") {
+      parsed.markdown = true;
+      continue;
+    }
+    if (arg === "--no-collapse") {
+      parsed.collapsible = false;
+      continue;
+    }
+
+    const equalsIndex = arg.indexOf("=");
+    const key =
+      arg.startsWith("--") && arg.length > 2
+        ? arg.slice(2, equalsIndex === -1 ? undefined : equalsIndex)
+        : null;
+
+    if (key === "note" || key === "out" || key === "limit") {
+      const value =
+        equalsIndex === -1
+          ? readOptionValue(args, ++index, `--${key}`)
+          : arg.slice(equalsIndex + 1);
+      if (key === "note") {
+        parsed.note = value;
+      } else if (key === "out") {
+        if (!value.trim()) throw new CliError("--out 需要一个文件路径");
+        parsed.outFile = path.resolve(value);
+      } else {
+        const limit = Number.parseInt(value, 10);
+        if (!Number.isInteger(limit) || limit < 0 || limit > 100) {
+          throw new CliError(`--limit 必须是 0..100 的整数：${value}`);
+        }
+        parsed.historyLimit = limit;
+      }
+      continue;
+    }
+
+    throw new CliError(`未知 snapshot 参数：${arg}`);
+  }
+
+  return parsed;
+}
+
+function parseSnapshotRestoreArgs(args) {
+  let sourceFile = null;
+  let intoDir = null;
+  let forceLive = false;
+
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index];
+    if (arg === "--force-live") {
+      forceLive = true;
+      continue;
+    }
+    if (arg === "--into" || arg.startsWith("--into=")) {
+      const value =
+        arg === "--into"
+          ? readOptionValue(args, ++index, "--into")
+          : arg.slice("--into=".length);
+      if (!value.trim()) throw new CliError("--into 需要一个目标数据目录");
+      intoDir = path.resolve(value);
+      continue;
+    }
+    if (arg.startsWith("--")) {
+      throw new CliError(`未知 snapshot restore 参数：${arg}`);
+    }
+    if (sourceFile) {
+      throw new CliError("snapshot restore 只接受一个快照或 Bug 单文件路径");
+    }
+    sourceFile = path.resolve(arg);
+  }
+
+  if (!sourceFile) {
+    throw new CliError(
+      "snapshot restore 需要指定快照 JSON 或 Bug 单 Markdown 文件，例如：focus-line snapshot restore bug.md --into ./tmp-repro",
+    );
+  }
+
+  return { sourceFile, intoDir, forceLive };
+}
+
+async function runSnapshot(options, args) {
+  const first = args[0];
+  if (!first || first.startsWith("--") || first === "-m") {
+    return runSnapshotExport(options, args);
+  }
+  if (first === "export") {
+    return runSnapshotExport(options, args.slice(1));
+  }
+  if (first === "restore") {
+    return runSnapshotRestore(options, args.slice(1));
+  }
+  if (first === "serve") {
+    return runSnapshotServe(options, args.slice(1));
+  }
+  throw new CliError(`未知 snapshot 子命令：${first}`);
+}
+
+async function runSnapshotExport(options, args) {
+  const parsed = parseSnapshotExportArgs(args);
+  const query = new URLSearchParams({
+    historyLimit: String(parsed.historyLimit),
+    collapsible: parsed.collapsible ? "1" : "0",
+  });
+  if (parsed.note) query.set("note", parsed.note);
+
+  const exportOffline = async () => {
+    const res = await localStore(options).exportSnapshot({
+      note: parsed.note,
+      historyLimit: parsed.historyLimit,
+    });
+    if (res.ok && !parsed.collapsible) {
+      res.markdown = formatSnapshotMarkdown(res.snapshot, {
+        collapsible: false,
+      });
+    }
+    return res;
+  };
+
+  let result;
+  if (options.dataDir && !options.portExplicit) {
+    result = await exportOffline();
+  } else {
+    try {
+      const apiRes = await httpJson(
+        options.port,
+        `/api/snapshot?${query.toString()}`,
+      );
+      if (apiRes && apiRes.code !== "NOT_FOUND") {
+        result = apiRes;
+      } else {
+        result = await exportOffline();
+      }
+    } catch {
+      result = await exportOffline();
+    }
+  }
+
+  if (!result.ok) {
+    return { result, human: errorText(result) };
+  }
+
+  if (parsed.outFile) {
+    await fs.mkdir(path.dirname(parsed.outFile), { recursive: true });
+    const writeMarkdown =
+      parsed.markdown || parsed.outFile.toLowerCase().endsWith(".md");
+    const content = writeMarkdown
+      ? `${result.markdown}\n`
+      : `${JSON.stringify(result.snapshot, null, 2)}\n`;
+    await fs.writeFile(parsed.outFile, content, "utf8");
+    result.outFile = parsed.outFile;
+  }
+
+  if (parsed.markdown) {
+    return { result, human: `${result.markdown}\n` };
+  }
+
+  const summary = result.snapshot?.summary || {};
+  const lines = [
+    `已生成 Focus-Line 诊断快照（${result.snapshot?.capturedAt || ""}）`,
+    `  绳上便签：${summary.notesCount ?? 0}/${summary.maxSlots ?? 3} · 活跃主线：${summary.activeProjectCount ?? 0}/${summary.maxProjectBays ?? 4} · 纸匣候补：${summary.drawerCount ?? 0} · 日课：${summary.dailyCount ?? 0}`,
+  ];
+  if (parsed.outFile) {
+    lines.push(`  已写入：${parsed.outFile}`);
+  } else {
+    lines.push(
+      "  提示：加 --markdown 可直接输出贴入 Linear / GitHub Bug 单的折叠快照块。",
+    );
+  }
+  return { result, human: `${lines.join("\n")}\n` };
+}
+
+async function runSnapshotRestore(options, args) {
+  const parsed = parseSnapshotRestoreArgs(args);
+  const targetDir = parsed.intoDir || options.dataDir;
+  if (!targetDir) {
+    throw new CliError(
+      "snapshot restore 必须通过 --into <隔离目录>（或全局 --data-dir）指定还原位置，避免误覆盖真实数据",
+    );
+  }
+
+  if (isSamePath(targetDir, DEFAULT_LIVE_DATA_DIR) && !parsed.forceLive) {
+    const blocked = {
+      ok: false,
+      status: 400,
+      code: "LIVE_DATA_PROTECTED",
+      error: `为保护你当前正在使用的真实便签数据，默认拒绝覆盖 ${DEFAULT_LIVE_DATA_DIR}；请改用 --into <临时复现目录>（如确需覆盖主数据请加 --force-live）。`,
+    };
+    return { result: blocked, human: errorText(blocked) };
+  }
+
+  const rawText = await fs.readFile(parsed.sourceFile, "utf8");
+  const targetStore = new FocusStore({ dataDir: targetDir });
+  const restored = await targetStore.importSnapshot(rawText);
+  if (!restored.ok) {
+    return { result: restored, human: errorText(restored) };
+  }
+
+  const result = {
+    ...restored,
+    sourceFile: parsed.sourceFile,
+    targetDataDir: targetDir,
+  };
+  const summary = result.summary || {};
+  const human = [
+    `已从快照还原复现环境 -> ${targetDir}`,
+    `  绳上便签：${summary.notesCount ?? 0}/${summary.maxSlots ?? 3} · 活跃主线：${summary.activeProjectCount ?? 0}/${summary.maxProjectBays ?? 4} · 纸匣候补：${summary.drawerCount ?? 0} · 日课：${summary.dailyCount ?? 0}`,
+    "",
+  ].join("\n");
+
+  return { result, human };
+}
+
+async function runSnapshotServe(options, args) {
+  const { positionals } = parseKeyOptions(args, []);
+  if (positionals.length !== 1) {
+    throw new CliError(
+      "snapshot serve 需要一个快照 JSON 或 Bug 单 Markdown 文件，例如：focus-line snapshot serve bug.md",
+    );
+  }
+
+  const sourceFile = path.resolve(positionals[0]);
+  const rawText = await fs.readFile(sourceFile, "utf8");
+  const reproDir =
+    options.dataDir && !isSamePath(options.dataDir, DEFAULT_LIVE_DATA_DIR)
+      ? options.dataDir
+      : await fs.mkdtemp(path.join(os.tmpdir(), "focus-line-repro-"));
+
+  const reproStore = new FocusStore({ dataDir: reproDir });
+  const restored = await reproStore.importSnapshot(rawText);
+  if (!restored.ok) {
+    return { result: restored, human: errorText(restored) };
+  }
+
+  const listenPort = options.portExplicit ? options.port : 0;
+  const api = createApiServer({
+    store: reproStore,
+    rendererDir: path.join(CLI_PROJECT_ROOT, "src", "renderer"),
+    host: "127.0.0.1",
+    port: listenPort,
+  });
+  await api.start();
+  const port = api.getPort();
+  const previewUrl = `http://127.0.0.1:${port}/preview`;
+
+  await writeStdout(
+    [
+      `已拉起隔离快照复现环境（不会影响真实桌面数据）：`,
+      `  预览地址：${previewUrl}`,
+      `  隔离数据：${reproDir}`,
+      `  按 Ctrl+C 结束复现服务。`,
+      "",
+    ].join("\n"),
+  );
+
+  await new Promise((resolve) => {
+    const stop = () => {
+      process.off("SIGINT", stop);
+      process.off("SIGTERM", stop);
+      void api.stop().finally(resolve);
+    };
+    process.on("SIGINT", stop);
+    process.on("SIGTERM", stop);
+  });
+
+  return {
+    result: {
+      ok: true,
+      code: "SNAPSHOT_SERVE_STOPPED",
+      previewUrl,
+      targetDataDir: reproDir,
+    },
+    human: "",
+  };
+}
+
 async function dispatch(options) {
   const args = options.args;
 
@@ -1516,6 +1835,8 @@ async function dispatch(options) {
       return runProject(options, args);
     case "slice":
       return runSlice(options, args);
+    case "snapshot":
+      return runSnapshot(options, args);
     case "history":
       return runHistory(options, args);
     case "peek":

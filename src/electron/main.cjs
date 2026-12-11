@@ -363,6 +363,7 @@ async function setupBackend() {
       app.relaunch();
       app.quit();
     },
+    onGetDiagnostics: () => collectOverlayDiagnostics(),
   });
 
   try {
@@ -1076,6 +1077,12 @@ function rebuildTrayMenu() {
         clipboard.writeText(`http://127.0.0.1:${targetPort}`);
       },
     },
+    {
+      label: "复制诊断快照（用于提 Bug 单）",
+      click: () => {
+        void copyDiagnosticSnapshotToClipboard();
+      },
+    },
     { type: "separator" },
     {
       label: "退出 Focus-Line",
@@ -1092,6 +1099,86 @@ function createTray() {
   tray.setToolTip("Focus-Line · 晾衣绳专注便签");
   tray.on("click", handleTrayToggle);
   rebuildTrayMenu();
+}
+
+async function collectOverlayDiagnostics() {
+  let renderer = null;
+  if (isWindowUsable()) {
+    try {
+      renderer = await Promise.race([
+        mainWindow.webContents.executeJavaScript(
+          "window.__focusLineGetUiSnapshot ? window.__focusLineGetUiSnapshot() : null",
+        ),
+        new Promise((resolve) => setTimeout(() => resolve(null), 400)),
+      ]);
+    } catch {
+      renderer = null;
+    }
+  }
+
+  let windowBounds = null;
+  if (isWindowUsable()) {
+    try {
+      windowBounds = mainWindow.getBounds();
+    } catch {
+      windowBounds = null;
+    }
+  }
+
+  return {
+    overlay: {
+      isOpen: overlayState.isOpen,
+      isPinned: overlayState.isPinned,
+      showHandle: overlayState.showHandle,
+      isDrawerOpen: overlayState.isDrawerOpen,
+      isComposing: overlayState.isComposing,
+      isInteractive: overlayState.isInteractive,
+      reason: overlayState.reason,
+      windowBounds,
+      displayBounds,
+    },
+    renderer,
+  };
+}
+
+async function copyDiagnosticSnapshotToClipboard() {
+  try {
+    let markdown = null;
+    try {
+      const response = await fetch(
+        `http://127.0.0.1:${targetPort}/api/snapshot`,
+        { signal: AbortSignal.timeout(1500) },
+      );
+      if (response.ok) {
+        const body = await response.json();
+        if (body && typeof body.markdown === "string") {
+          markdown = body.markdown;
+        }
+      }
+    } catch {
+      // Fall back to direct store export when the HTTP socket is busy.
+    }
+
+    if (!markdown && store) {
+      const uiState = await collectOverlayDiagnostics();
+      const exported = await store.exportSnapshot({
+        app: { port: targetPort },
+        uiState,
+      });
+      if (exported && exported.ok) {
+        markdown = exported.markdown;
+      }
+    }
+
+    if (markdown) {
+      clipboard.writeText(markdown);
+      showClothesline("snapshot_copied", null, 2800);
+    }
+  } catch (error) {
+    console.warn(
+      `[Focus-Line] Could not copy diagnostic snapshot: ${error?.message || error}`,
+    );
+  }
 }
 
 // ---------------------------------------------------------------------------

@@ -18,7 +18,10 @@ import { fileURLToPath } from "node:url";
 import {
   FocusStore,
   DAILY_ROLLOVER_HOUR,
+  SNAPSHOT_SCHEMA,
+  formatSnapshotMarkdown,
   getLogicalDateKey,
+  parseSnapshotInput,
   shiftDateKey,
 } from "../src/core/store.mjs";
 import { createApiServer } from "../src/server/api.mjs";
@@ -1057,7 +1060,7 @@ test("mcp: initialize, tools/list, 4th add reminder, complete and list", async (
 
   const listedTools = await mcp.request("tools/list");
   const tools = listedTools.result.tools;
-  assert.equal(tools.length, 20);
+  assert.equal(tools.length, 21);
   assert.deepEqual(
     tools.map((tool) => tool.name).sort(),
     [
@@ -1081,6 +1084,7 @@ test("mcp: initialize, tools/list, 4th add reminder, complete and list", async (
       "focus_project_pocket",
       "focus_project_slice",
       "focus_remove_note",
+      "focus_snapshot",
     ].sort(),
   );
 
@@ -3015,7 +3019,7 @@ test("mcp: project tools and projectId provenance on notes and drawer items", as
   mcp.notify("notifications/initialized");
 
   const tools = (await mcp.request("tools/list")).result.tools;
-  assert.equal(tools.length, 20);
+  assert.equal(tools.length, 21);
 
   const addTool = tools.find((tool) => tool.name === "focus_add_note");
   assert.ok(addTool.inputSchema.properties.projectId);
@@ -4199,7 +4203,7 @@ test("mcp: focus_project_pocket and resonance/pocketTitle on drawer & slice tool
   mcp.notify("notifications/initialized");
 
   const tools = (await mcp.request("tools/list")).result.tools;
-  assert.equal(tools.length, 20);
+  assert.equal(tools.length, 21);
   const pocketTool = tools.find(
     (tool) => tool.name === "focus_project_pocket",
   );
@@ -4325,5 +4329,248 @@ test("mcp: focus_project_pocket and resonance/pocketTitle on drawer & slice tool
   );
   assert.equal(detached.pocketId, null);
 
+  assert.equal(mcp.badLines.length, 0, mcp.badLines.join("\n"));
+});
+
+// ---------------------------------------------------------------------------
+// Diagnostic State Snapshot (Bug Ticket Export & 1-Step Replay)
+// ---------------------------------------------------------------------------
+
+test("snapshot: store export -> full Linear Markdown bug ticket -> restore round-trip", async (t) => {
+  const { store } = await makeStore(t);
+
+  const projZero = await store.addProject({
+    title: "奥德赛计划",
+    color: "sage",
+  });
+  assert.equal(projZero.ok, true);
+
+  const projWithPockets = await store.sliceProject({
+    projectTitle: "FlowSet",
+    color: "apricot",
+    steps: [
+      {
+        title: "体验初版20题",
+        pocketTitle: "评测支线",
+        resonance: { token: "甲", role: "feeds" },
+      },
+      {
+        title: "根据听感调权重",
+        pocketTitle: "算法支线",
+        resonance: { token: "甲", role: "awaits" },
+      },
+    ],
+  });
+  assert.equal(projWithPockets.ok, true);
+
+  await store.addToDrawer({
+    title: "验收Moss耳机版",
+    color: "cream",
+  });
+  await store.addDaily({ title: "练习潮州话30分钟" });
+
+  const exported = await store.exportSnapshot({
+    note: "点击 0 牌袋主线格的 + 牌袋按钮无响应",
+    app: { port: 17373, git: { shortCommit: "0fe5cc9", branch: "main", dirty: false } },
+    uiState: {
+      overlay: { isOpen: true, isDrawerOpen: true },
+      renderer: { isDrawerOpen: true, creatingPocketProjectId: projZero.project.id },
+    },
+  });
+  assert.equal(exported.ok, true);
+  assert.equal(exported.code, "SNAPSHOT_EXPORTED");
+  assert.equal(exported.snapshot.schema, SNAPSHOT_SCHEMA);
+  assert.equal(exported.snapshot.summary.activeProjectCount, 2);
+  assert.equal(exported.snapshot.summary.notesCount, 1);
+  assert.equal(exported.snapshot.summary.drawerCount, 2);
+  assert.equal(exported.snapshot.summary.dailyCount, 1);
+  assert.match(exported.markdown, /\+\+\+ 诊断快照载荷/);
+  assert.match(exported.markdown, /FOCUS_LINE_SNAPSHOT_START/);
+
+  const fullLinearIssueMarkdown = [
+    "## 现象描述",
+    "点开五格主线木匣，在没有牌袋的主线格上点 `+ 牌袋` 没有任何输入框弹出。",
+    "",
+    "```json",
+    '{ "unrelatedExampleBlock": true }',
+    "```",
+    "",
+    "## 现场快照",
+    exported.markdown,
+  ].join("\n");
+
+  const parsed = parseSnapshotInput(fullLinearIssueMarkdown);
+  assert.equal(parsed.ok, true);
+  assert.equal(
+    parsed.snapshot.uiState.renderer.creatingPocketProjectId,
+    projZero.project.id,
+  );
+
+  const { store: reproStore } = await makeStore(t);
+  const restored = await reproStore.importSnapshot(fullLinearIssueMarkdown);
+  assert.equal(restored.ok, true);
+  assert.equal(restored.code, "SNAPSHOT_RESTORED");
+  assert.equal(restored.summary.activeProjectCount, 2);
+
+  const projectsAfter = await reproStore.listProjects();
+  assert.equal(projectsAfter.projects.length, 2);
+  assert.equal(projectsAfter.projects[0].title, "奥德赛计划");
+  assert.equal(projectsAfter.projects[0].pocketCount, 0);
+  assert.equal(projectsAfter.projects[1].title, "FlowSet");
+  assert.equal(projectsAfter.projects[1].pocketCount, 2);
+
+  const notesAfter = await reproStore.listNotes();
+  assert.equal(notesAfter.notes.length, 1);
+  assert.equal(notesAfter.notes[0].pocketTitle, "评测支线");
+  assert.equal(notesAfter.notes[0].resonance.token, "甲");
+
+  const drawerAfter = await reproStore.listDrawer();
+  assert.equal(drawerAfter.count, 2);
+  const waitingCard = drawerAfter.items.find((item) => item.title === "根据听感调权重");
+  assert.equal(waitingCard.resonanceStatus, "waiting");
+
+  const flatMarkdown = formatSnapshotMarkdown(exported.snapshot, {
+    collapsible: false,
+  });
+  assert.doesNotMatch(flatMarkdown, /\+\+\+ 诊断快照载荷/);
+  assert.equal(parseSnapshotInput(flatMarkdown).ok, true);
+});
+
+test("snapshot: HTTP GET /api/snapshot, CLI export/restore (with live-data guard) and MCP focus_snapshot", async (t) => {
+  const dataDir = await makeTempDir("focus-line-snap-api-");
+  const reproCliDir = await makeTempDir("focus-line-snap-cli-repro-");
+  const reproMcpDir = await makeTempDir("focus-line-snap-mcp-repro-");
+  const outDir = await makeTempDir("focus-line-snap-out-");
+  const store = new FocusStore({ dataDir });
+  const api = createApiServer({
+    store,
+    port: 0,
+    onGetDiagnostics: async () => ({
+      overlay: { isOpen: true, isDrawerOpen: true, reason: "edge_hover" },
+      renderer: { mode: "overlay", isDrawerOpen: true, creatingPocketProjectId: "proj_demo" },
+    }),
+  });
+  await api.start();
+  const port = api.getPort();
+  const base = `http://127.0.0.1:${port}`;
+
+  const mcp = spawnMcp({ dataDir, port });
+
+  t.after(async () => {
+    await mcp.close();
+    await api.stop();
+    await removeDir(dataDir);
+    await removeDir(reproCliDir);
+    await removeDir(reproMcpDir);
+    await removeDir(outDir);
+  });
+
+  await store.addProject({ title: "食堂大妈", color: "sage" });
+  await store.addNote({ title: "周三发美食视频", slot: 3 });
+
+  // 1) HTTP GET /api/snapshot includes live diagnostics + git meta + markdown
+  const snapRes = await readJsonResponse(
+    `${base}/api/snapshot?note=${encodeURIComponent("纸匣无法添加牌袋")}&historyLimit=10`,
+  );
+  assert.equal(snapRes.status, 200);
+  assert.equal(snapRes.body.ok, true);
+  assert.equal(snapRes.body.code, "SNAPSHOT_EXPORTED");
+  assert.equal(snapRes.body.snapshot.note, "纸匣无法添加牌袋");
+  assert.equal(
+    snapRes.body.snapshot.uiState.renderer.creatingPocketProjectId,
+    "proj_demo",
+  );
+
+  // 2) CLI export --markdown --out bug-ticket.md, then CLI restore into isolated dir
+  const ticketFile = path.join(outDir, "bug-ticket.md");
+  const cliExport = await spawnCli([
+    "--port",
+    String(port),
+    "snapshot",
+    "--markdown",
+    "--note",
+    "CLI 导出 Bug 快照",
+    "--out",
+    ticketFile,
+  ]);
+  assert.equal(cliExport.code, 0, cliExport.stderr);
+  assert.match(cliExport.stdout, /FOCUS_LINE_SNAPSHOT_START/);
+
+  const savedMarkdown = await fs.readFile(ticketFile, "utf8");
+  await fs.writeFile(
+    ticketFile,
+    `# [Bug] 点击 + 牌袋无响应\n\n复现附件如下：\n\n${savedMarkdown}`,
+    "utf8",
+  );
+
+  // Guard: CLI refuses to overwrite default live PROJECT_ROOT/data without --force-live
+  const liveDataDir = path.join(PROJECT_ROOT, "data");
+  const blockedLive = await spawnCli([
+    "--json",
+    "snapshot",
+    "restore",
+    ticketFile,
+    "--into",
+    liveDataDir,
+  ]);
+  assert.equal(blockedLive.code, 1);
+  assert.equal(
+    parseJsonOutput(blockedLive, "live guard").code,
+    "LIVE_DATA_PROTECTED",
+  );
+
+  const cliRestore = await spawnCli([
+    "--json",
+    "snapshot",
+    "restore",
+    ticketFile,
+    "--into",
+    reproCliDir,
+  ]);
+  assert.equal(cliRestore.code, 0, cliRestore.stderr);
+  const cliRestoreBody = parseJsonOutput(cliRestore, "cli restore");
+  assert.equal(cliRestoreBody.code, "SNAPSHOT_RESTORED");
+  assert.equal(cliRestoreBody.summary.activeProjectCount, 1);
+  assert.equal(cliRestoreBody.summary.notesCount, 1);
+
+  // 3) MCP focus_snapshot export + restore (and live data protection)
+  await mcp.request("initialize", {
+    protocolVersion: "2025-03-26",
+    capabilities: {},
+    clientInfo: { name: "focus-line-snapshot-test", version: "1.0.0" },
+  });
+  mcp.notify("notifications/initialized");
+
+  const mcpExport = await mcp.request("tools/call", {
+    name: "focus_snapshot",
+    arguments: { action: "export", note: "MCP 抓取现场" },
+  });
+  assert.equal(mcpExport.result.isError, false);
+  const mcpExportBody = JSON.parse(mcpExport.result.content[0].text);
+  assert.equal(mcpExportBody.code, "SNAPSHOT_EXPORTED");
+  assert.equal(mcpExportBody.snapshot.note, "MCP 抓取现场");
+
+  const mcpBlocked = await mcp.request("tools/call", {
+    name: "focus_snapshot",
+    arguments: {
+      action: "restore",
+      snapshot: mcpExportBody.markdown,
+      targetDataDir: liveDataDir,
+    },
+  });
+  const mcpBlockedBody = JSON.parse(mcpBlocked.result.content[0].text);
+  assert.equal(mcpBlockedBody.code, "LIVE_DATA_PROTECTED");
+
+  const mcpRestore = await mcp.request("tools/call", {
+    name: "focus_snapshot",
+    arguments: {
+      action: "restore",
+      snapshot: mcpExportBody.markdown,
+      targetDataDir: reproMcpDir,
+    },
+  });
+  const mcpRestoreBody = JSON.parse(mcpRestore.result.content[0].text);
+  assert.equal(mcpRestoreBody.code, "SNAPSHOT_RESTORED");
+  assert.equal(mcpRestoreBody.summary.notesCount, 1);
   assert.equal(mcp.badLines.length, 0, mcp.badLines.join("\n"));
 });

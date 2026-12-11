@@ -7,9 +7,18 @@
  * clothesline animates, then fall back to the local FocusStore.
  */
 
+import path from "node:path";
 import readline from "node:readline";
+import { fileURLToPath } from "node:url";
 
-import { FocusStore } from "../core/store.mjs";
+import { FocusStore, formatSnapshotMarkdown } from "../core/store.mjs";
+
+const MCP_PROJECT_ROOT = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  "..",
+  "..",
+);
+const DEFAULT_LIVE_DATA_DIR = path.resolve(MCP_PROJECT_ROOT, "data");
 
 const DEFAULT_PORT = 17373;
 const API_TIMEOUT_MS = 600;
@@ -575,6 +584,56 @@ const TOOLS = [
       additionalProperties: false,
     },
   },
+  {
+    name: "focus_snapshot",
+    description:
+      "导出或还原 Focus-Line 诊断状态快照（用于提 Bug 单与从 Bug 单一键复现）。action=export 会收集程序版本、Git commit、实时桌面/渲染器 UI 状态与全量数据（projects/notes/drawer/daily/history），并返回可直接贴入 Linear / GitHub Bug 单的 markdown 折叠快照块；action=restore 可直接解析快照 JSON 或整篇 Bug 单 Markdown，并把数据还原到指定的隔离目录 targetDataDir（拒绝覆盖默认真实 data/ 目录）。Export a diagnostic state snapshot for bug tickets or restore a snapshot / bug ticket Markdown into an isolated reproduction directory.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: {
+          type: "string",
+          enum: ["export", "restore"],
+          default: "export",
+          description:
+            "export 导出当前快照（默认）；restore 从快照 JSON 或 Bug 单 Markdown 还原到隔离目录。Operation: export | restore.",
+        },
+        note: {
+          type: "string",
+          maxLength: 500,
+          description:
+            "可选（export）：现场现象备注，会一并写入快照头。Optional bug observation note.",
+        },
+        historyLimit: {
+          type: "integer",
+          minimum: 0,
+          maximum: 100,
+          default: 20,
+          description:
+            "可选（export）：附带最近多少条完成历史，默认 20。Recent history items to include.",
+        },
+        collapsible: {
+          type: "boolean",
+          default: true,
+          description:
+            "可选（export）：markdown 是否包在 Linear +++ 折叠块中，默认 true。Wrap markdown JSON in Linear +++ collapsible block.",
+        },
+        snapshot: {
+          anyOf: [{ type: "string", minLength: 1 }, { type: "object" }],
+          description:
+            "restore 时必填：快照对象、JSON 字符串，或直接传入包含快照代码块的整篇 Linear / GitHub Bug 单 Markdown。Snapshot object, JSON string, or full bug ticket Markdown.",
+        },
+        targetDataDir: {
+          type: "string",
+          minLength: 1,
+          description:
+            "restore 时必填：用于复现的隔离数据目录路径（禁止指向默认真实 data/ 目录）。Isolated directory to restore snapshot files into.",
+        },
+      },
+      required: [],
+      additionalProperties: false,
+    },
+  },
 ];
 
 function buildToolText(result) {
@@ -1044,6 +1103,103 @@ async function executeTool(name, args) {
             "Focus-Line 桌面 API 未运行；peek 需要本地 API 或桌面应用启动后才能触发展示。",
         };
       }
+    }
+
+    case "focus_snapshot": {
+      const action = args.action === undefined ? "export" : args.action;
+      if (!["export", "restore"].includes(action)) {
+        return {
+          ok: false,
+          status: 400,
+          code: "INVALID_INPUT",
+          error: "action 必须是 export 或 restore",
+        };
+      }
+
+      if (action === "export") {
+        const note = typeof args.note === "string" ? args.note : "";
+        const parsedLimit =
+          args.historyLimit === undefined
+            ? 20
+            : Number.parseInt(args.historyLimit, 10);
+        const historyLimit =
+          Number.isFinite(parsedLimit) && parsedLimit >= 0
+            ? Math.min(parsedLimit, 100)
+            : 20;
+        const collapsible = args.collapsible !== false;
+        const query = new URLSearchParams({
+          historyLimit: String(historyLimit),
+          collapsible: collapsible ? "1" : "0",
+        });
+        if (note) query.set("note", note);
+
+        const exportLocal = async () => {
+          const res = await getStore().exportSnapshot({ note, historyLimit });
+          if (res.ok && !collapsible) {
+            res.markdown = formatSnapshotMarkdown(res.snapshot, {
+              collapsible: false,
+            });
+          }
+          return res;
+        };
+
+        try {
+          const apiRes = await requestApi(`/api/snapshot?${query.toString()}`);
+          if (apiRes && apiRes.code !== "NOT_FOUND") {
+            return apiRes;
+          }
+          return await exportLocal();
+        } catch {
+          return await exportLocal();
+        }
+      }
+
+      if (
+        args.snapshot === undefined ||
+        args.snapshot === null ||
+        args.snapshot === ""
+      ) {
+        return {
+          ok: false,
+          status: 400,
+          code: "INVALID_INPUT",
+          error:
+            "restore 需要传入 snapshot（快照对象、JSON 字符串或整篇 Bug 单 Markdown）",
+        };
+      }
+      if (
+        typeof args.targetDataDir !== "string" ||
+        args.targetDataDir.trim().length === 0
+      ) {
+        return {
+          ok: false,
+          status: 400,
+          code: "INVALID_INPUT",
+          error: "restore 需要传入 targetDataDir（隔离复现目录路径）",
+        };
+      }
+
+      const resolvedTarget = path.resolve(args.targetDataDir.trim());
+      const sameAsLive =
+        process.platform === "win32"
+          ? resolvedTarget.toLowerCase() === DEFAULT_LIVE_DATA_DIR.toLowerCase()
+          : resolvedTarget === DEFAULT_LIVE_DATA_DIR;
+      if (sameAsLive) {
+        return {
+          ok: false,
+          status: 400,
+          code: "LIVE_DATA_PROTECTED",
+          error: `拒绝覆盖默认真实数据目录 ${DEFAULT_LIVE_DATA_DIR}；请传入独立的临时复现目录 targetDataDir。`,
+        };
+      }
+
+      const targetStore = new FocusStore({ dataDir: resolvedTarget });
+      const restored = await targetStore.importSnapshot(args.snapshot);
+      if (!restored.ok) return restored;
+      return {
+        ...restored,
+        targetDataDir: resolvedTarget,
+      };
     }
 
     default:

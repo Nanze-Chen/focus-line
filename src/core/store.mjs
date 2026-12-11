@@ -43,6 +43,7 @@ export const SINGLE_CHAR_PRESETS = new Set(["甲", "乙", "丙", "丁"]);
 
 export const DAILY_ROLLOVER_HOUR = 4;
 export const DAILY_DATE_LIMIT = 60;
+export const SNAPSHOT_SCHEMA = "focus-line.snapshot/v1";
 
 const HISTORY_LIMIT = 100;
 const TITLE_MAX = 80;
@@ -3051,6 +3052,129 @@ export class FocusStore extends EventEmitter {
     });
   }
 
+  async exportSnapshot({
+    note = "",
+    historyLimit = 20,
+    app = null,
+    uiState = null,
+  } = {}) {
+    return this._withLock(async () => {
+      await this._ensureLoaded();
+
+      if (note !== undefined && note !== null && typeof note !== "string") {
+        return invalidInput("note 必须是字符串");
+      }
+      const cleanNote = typeof note === "string" ? note.trim().slice(0, 500) : "";
+
+      const parsedLimit = Number.parseInt(historyLimit, 10);
+      const safeHistoryLimit =
+        Number.isFinite(parsedLimit) && parsedLimit >= 0
+          ? Math.min(parsedLimit, HISTORY_LIMIT)
+          : 20;
+
+      const summary = this._buildSnapshotSummary();
+      const snapshot = {
+        schema: SNAPSHOT_SCHEMA,
+        capturedAt: new Date().toISOString(),
+        note: cleanNote,
+        app: {
+          service: "focus-line",
+          version: "1.0.0",
+          platform: process.platform,
+          nodeVersion: process.version,
+          ...(app && typeof app === "object" && !Array.isArray(app) ? app : {}),
+        },
+        uiState:
+          uiState && typeof uiState === "object" && !Array.isArray(uiState)
+            ? uiState
+            : null,
+        summary,
+        data: {
+          projects: this.projects.map((project) => ({
+            ...project,
+            pockets: Array.isArray(project.pockets)
+              ? project.pockets.map((pocket) => ({ ...pocket }))
+              : [],
+          })),
+          notes: this.notes.map(cloneNote),
+          drawer: this.drawer.map(cloneNote),
+          daily: this.daily.map((item) => ({
+            ...item,
+            completedDates: [...item.completedDates],
+            skippedDates: [...item.skippedDates],
+          })),
+          history:
+            safeHistoryLimit === 0
+              ? []
+              : this.history
+                  .slice(-safeHistoryLimit)
+                  .map((entry) => cloneNote(entry)),
+        },
+      };
+
+      return {
+        ok: true,
+        status: 200,
+        code: "SNAPSHOT_EXPORTED",
+        snapshot,
+        markdown: formatSnapshotMarkdown(snapshot),
+      };
+    });
+  }
+
+  async importSnapshot(rawInput) {
+    const parsed = parseSnapshotInput(rawInput);
+    if (!parsed.ok) return parsed;
+
+    return this._withLock(async () => {
+      await fs.mkdir(this.dataDir, { recursive: true });
+      const { snapshot } = parsed;
+      const { projects, notes, drawer, daily, history } = snapshot.data;
+
+      await Promise.all([
+        this._atomicWrite(
+          this.projectsFile,
+          `${JSON.stringify(projects, null, 2)}\n`,
+        ),
+        this._atomicWrite(
+          this.notesFile,
+          `${JSON.stringify(notes, null, 2)}\n`,
+        ),
+        this._atomicWrite(
+          this.drawerFile,
+          `${JSON.stringify(drawer, null, 2)}\n`,
+        ),
+        this._atomicWrite(
+          this.dailyFile,
+          `${JSON.stringify(daily, null, 2)}\n`,
+        ),
+        this._atomicWrite(
+          this.historyFile,
+          `${JSON.stringify(history, null, 2)}\n`,
+        ),
+      ]);
+
+      this._loadPromise = null;
+      await this._ensureLoaded();
+
+      const summary = this._buildSnapshotSummary();
+      this.emit("projects_updated", this._projectListState(false));
+      this.emit("drawer_updated", this._drawerState());
+      this.emit("daily_updated", this._dailySnapshot(getLogicalDateKey()));
+
+      return {
+        ok: true,
+        status: 200,
+        code: "SNAPSHOT_RESTORED",
+        capturedAt: snapshot.capturedAt || null,
+        note: snapshot.note || "",
+        app: snapshot.app || null,
+        uiState: snapshot.uiState || null,
+        summary,
+      };
+    });
+  }
+
   // ---------------------------------------------------------------------------
   // Internals
   // ---------------------------------------------------------------------------
@@ -3993,4 +4117,212 @@ export class FocusStore extends EventEmitter {
       }
     }
   }
+
+  _buildSnapshotSummary() {
+    const activeProjects = this._enrichedActiveProjects();
+    const archivedProjectCount = this.projects.filter(
+      (project) => project.status === "archived",
+    ).length;
+    const looseDrawerCount = this.drawer.filter(
+      (item) => !item.projectId,
+    ).length;
+
+    return {
+      notesCount: this.notes.length,
+      maxSlots: MAX_SLOTS,
+      drawerCount: this.drawer.length,
+      looseDrawerCount,
+      activeProjectCount: activeProjects.length,
+      archivedProjectCount,
+      maxProjectBays: MAX_PROJECT_BAYS,
+      dailyCount: this.daily.length,
+      historyCount: this.history.length,
+      activeNotes: this._snapshotNotes().map((note) => ({
+        id: note.id,
+        slot: note.slot,
+        title: note.title,
+        projectId: note.projectId || null,
+        projectTitle: note.projectTitle || null,
+        pocketId: note.pocketId || null,
+        pocketTitle: note.pocketTitle || null,
+      })),
+      projects: activeProjects.map((project) => ({
+        id: project.id,
+        title: project.title,
+        color: project.color,
+        pocketCount: project.pocketCount,
+        pockets: (project.pockets || []).map((pocket) => ({
+          id: pocket.id,
+          title: pocket.title,
+          drawerCount: pocket.drawerCount,
+          activeNoteCount: pocket.activeNoteCount,
+        })),
+        drawerCount: project.drawerCount,
+        unassignedDrawerCount: project.unassignedDrawerCount,
+        activeNoteCount: project.activeNoteCount,
+        activeSlots: project.activeSlots,
+        needsNextStep: project.needsNextStep,
+      })),
+    };
+  }
+}
+
+function extractSnapshotJsonCandidate(text) {
+  const markerMatch =
+    /<!--\s*FOCUS_LINE_SNAPSHOT_START\s*-->([\s\S]*?)<!--\s*FOCUS_LINE_SNAPSHOT_END\s*-->/i.exec(
+      text,
+    );
+  const region = markerMatch ? markerMatch[1] : text;
+
+  const fenceRegex = /```(?:json|jsonc)?[^\r\n]*\r?\n([\s\S]*?)```/gi;
+  let match;
+  while ((match = fenceRegex.exec(region)) !== null) {
+    const body = match[1].trim();
+    if (body.includes(SNAPSHOT_SCHEMA)) {
+      return body;
+    }
+  }
+
+  const trimmed = region.trim();
+  if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+    return trimmed;
+  }
+  return null;
+}
+
+/**
+ * Parse a Focus-Line diagnostic snapshot from a raw object, API wrapper, JSON
+ * string, or a full Markdown bug ticket (e.g. Linear issue description).
+ */
+export function parseSnapshotInput(rawInput) {
+  let candidate = rawInput;
+
+  if (typeof candidate === "string") {
+    const extracted = extractSnapshotJsonCandidate(candidate);
+    if (!extracted) {
+      return invalidInput(
+        `未找到合法的 ${SNAPSHOT_SCHEMA} 快照 JSON（可直接传入快照 JSON 或包含快照代码块的 Bug 单 Markdown）`,
+      );
+    }
+    try {
+      candidate = JSON.parse(extracted);
+    } catch (error) {
+      return invalidInput(`快照 JSON 解析失败：${error.message}`);
+    }
+  }
+
+  if (
+    candidate &&
+    typeof candidate === "object" &&
+    !Array.isArray(candidate) &&
+    candidate.snapshot &&
+    typeof candidate.snapshot === "object"
+  ) {
+    candidate = candidate.snapshot;
+  }
+
+  if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) {
+    return invalidInput("快照内容必须是一个对象");
+  }
+  if (candidate.schema !== SNAPSHOT_SCHEMA) {
+    return invalidInput(
+      `不支持的快照 schema：${String(candidate.schema || "空")}（期望 ${SNAPSHOT_SCHEMA}）`,
+    );
+  }
+  const data = candidate.data;
+  if (!data || typeof data !== "object" || Array.isArray(data)) {
+    return invalidInput("快照缺少 data 字段");
+  }
+
+  const normalizeArrayField = (name) => {
+    if (data[name] === undefined) return [];
+    if (!Array.isArray(data[name])) return null;
+    return data[name];
+  };
+
+  const projects = normalizeArrayField("projects");
+  const notes = normalizeArrayField("notes");
+  const drawer = normalizeArrayField("drawer");
+  const daily = normalizeArrayField("daily");
+  const history = normalizeArrayField("history");
+
+  if (!projects || !notes || !drawer || !daily || !history) {
+    return invalidInput(
+      "快照 data 中的 projects / notes / drawer / daily / history 必须是数组",
+    );
+  }
+
+  return {
+    ok: true,
+    snapshot: {
+      schema: SNAPSHOT_SCHEMA,
+      capturedAt:
+        typeof candidate.capturedAt === "string" ? candidate.capturedAt : null,
+      note: typeof candidate.note === "string" ? candidate.note : "",
+      app:
+        candidate.app && typeof candidate.app === "object"
+          ? candidate.app
+          : null,
+      uiState:
+        candidate.uiState && typeof candidate.uiState === "object"
+          ? candidate.uiState
+          : null,
+      summary:
+        candidate.summary && typeof candidate.summary === "object"
+          ? candidate.summary
+          : null,
+      data: { projects, notes, drawer, daily, history },
+    },
+  };
+}
+
+/**
+ * Format a diagnostic snapshot as a self-contained Markdown block suitable for
+ * pasting or saving into a Linear / GitHub bug ticket.
+ */
+export function formatSnapshotMarkdown(
+  snapshot,
+  { collapsible = true } = {},
+) {
+  const safe = snapshot && typeof snapshot === "object" ? snapshot : {};
+  const app = safe.app || {};
+  const git = app.git || null;
+  const summary = safe.summary || {};
+  const projects = Array.isArray(summary.projects) ? summary.projects : [];
+  const gitLabel = git && git.shortCommit
+    ? `${git.shortCommit}${git.branch ? ` (${git.branch})` : ""}${git.dirty ? " [dirty]" : ""}`
+    : "unknown";
+  const projectSummary =
+    projects.length > 0
+      ? projects
+          .map(
+            (proj) =>
+              `${proj.title}（牌袋 ${proj.pocketCount ?? 0} · 匣内 ${proj.drawerCount ?? 0} · 绳上 ${proj.activeNoteCount ?? 0}）`,
+          )
+          .join(" / ")
+      : "无活跃主线";
+
+  const headerLines = [
+    `- **快照时间**：\`${safe.capturedAt || new Date().toISOString()}\``,
+    `- **程序版本**：\`focus-line@${app.version || "1.0.0"}\` · Git \`${gitLabel}\` · \`${app.platform || process.platform}\` \`${app.nodeVersion || process.version}\``,
+    `- **数据概览**：绳上 \`${summary.notesCount ?? 0}/${summary.maxSlots ?? 3}\` · 主线 \`${summary.activeProjectCount ?? 0}/${summary.maxProjectBays ?? 4}\` · 纸匣候补 \`${summary.drawerCount ?? 0}\`（散笺 \`${summary.looseDrawerCount ?? 0}\`） · 日课 \`${summary.dailyCount ?? 0}\``,
+    `- **主线格状态**：${projectSummary}`,
+  ];
+  if (safe.note) {
+    headerLines.unshift(`- **现场备注**：${safe.note}`);
+  }
+
+  const jsonBlock = [
+    "<!-- FOCUS_LINE_SNAPSHOT_START -->",
+    "```json",
+    JSON.stringify(safe, null, 2),
+    "```",
+    "<!-- FOCUS_LINE_SNAPSHOT_END -->",
+  ].join("\n");
+
+  const body = collapsible
+    ? ["+++ 诊断快照载荷 (focus-line.snapshot/v1)", jsonBlock, "+++"].join("\n")
+    : jsonBlock;
+
+  return [...headerLines, "", body].join("\n");
 }

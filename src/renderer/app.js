@@ -6431,6 +6431,33 @@
     sse = null;
   }
 
+  window.__focusLineGetUiSnapshot = function getFocusLineUiSnapshot() {
+    return {
+      mode: isElectron ? "overlay" : "preview",
+      overlayOpen,
+      overlayPinned,
+      showHandle,
+      isDrawerOpen,
+      isDailyOpen,
+      expandedBayKey,
+      expandedPocketKeys: [...expandedPocketKeys],
+      creatingBaySlot,
+      creatingPocketProjectId,
+      openPocketInputKey,
+      composerSlot,
+      composerMode,
+      editingNoteId,
+      activeResonanceKey,
+      activeStampTarget,
+      activeMoveDrawerId,
+      draftKeys: [...bayDrafts.keys()],
+      viewport: {
+        width: window.innerWidth,
+        height: window.innerHeight,
+      },
+    };
+  };
+
   window.addEventListener("beforeunload", teardown);
   window.addEventListener("pagehide", teardown);
 

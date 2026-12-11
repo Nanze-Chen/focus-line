@@ -796,6 +796,25 @@ curl -sS -X POST http://127.0.0.1:17373/api/projects/proj_1a2b3c4d/pockets \
 - 落印 / 改印 / 抹去都用 `PATCH /api/drawer/:id` 或 `PATCH /api/notes/:id`：`{ "resonance": { "token": "甲", "role": "awaits" } }` 或 `{ "resonance": null }`。
 - 桌面端悬停任意带 `data-resonance-key` 的便签、纸匣卡或信物印时，只切换 CSS 类（`.is-resonating-stage` / `.is-resonating` / `.has-hidden-resonance`），不会在 `pointerover` / `pointerout` 时重建 DOM，因此按钮点击不会被吞掉；匹配的绳上 `绳上 02` 徽章与被折在 `叠 N` 里的深层步骤也会透出暖金呼吸光。
 
+### 4.8 诊断快照与 Bug 单一键复现（Diagnostic State Snapshot）
+
+当桌面端出现难以口头描述的现场状态问题时，可以把「程序版本 + Git commit + 桌面悬浮窗与渲染器实时 UI 状态 + 全量数据（`projects` / `notes` / `drawer` / `daily` / `history`）」一键导出成自包含快照（`focus-line.snapshot/v1`）直接塞进 Linear / GitHub Bug 单；修 Bug 时无需触碰用户真实 `data/`，直接喂入整篇 Bug 单 Markdown 即可在隔离目录还原并拉起预览页复现：
+
+- **托盘一键复制**：右键系统托盘图标 -> **「复制诊断快照（用于提 Bug 单）」**，剪贴板即刻获得带概览头与 Linear `+++` 折叠块的完整 Markdown。
+- **HTTP API**：`GET /api/snapshot?note=...&historyLimit=20&collapsible=1` 返回 `{ ok: true, code: "SNAPSHOT_EXPORTED", snapshot, markdown }`。
+- **CLI 导出 / 还原 / 一键拉起复现预览**：
+  ```bash
+  # 1) 导出可直接贴入 Linear Bug 单的 Markdown 快照
+  node bin/focus-line.mjs snapshot --markdown --note "点击 + 牌袋无响应" --out bug-snapshot.md
+
+  # 2) 从整篇 Bug 单 Markdown（或快照 JSON）直接提取并还原到隔离目录（默认保护真实 data/ 不被覆盖）
+  node bin/focus-line.mjs snapshot restore bug-snapshot.md --into ./tmp-repro
+
+  # 3) 一键从 Bug 单快照拉起隔离复现预览页（输出 http://127.0.0.1:<port>/preview）
+  node bin/focus-line.mjs snapshot serve bug-snapshot.md
+  ```
+- **MCP 工具**：`focus_snapshot`（`action: "export"` 导出；`action: "restore"` 传 `snapshot` 与隔离目录 `targetDataDir` 一键还原）。
+
 ---
 
 ## 5. 联调检查表

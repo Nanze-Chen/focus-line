@@ -6,11 +6,17 @@
  */
 
 import http from "node:http";
+import { execFile } from "node:child_process";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { MAX_PROJECT_BAYS, MAX_SLOTS } from "../core/store.mjs";
+import {
+  MAX_PROJECT_BAYS,
+  MAX_SLOTS,
+  SNAPSHOT_SCHEMA,
+  formatSnapshotMarkdown,
+} from "../core/store.mjs";
 import {
   buildFullReminder,
   buildProjectBaysFullReminder,
@@ -827,6 +833,27 @@ function buildSchema({ host, port }) {
       },
       {
         method: "GET",
+        path: "/api/snapshot",
+        description:
+          "导出程序版本、Git 元信息、桌面/渲染器实时 UI 状态与当前全量数据（projects/notes/drawer/daily/history）的自包含诊断快照（含可直接贴入 Linear / GitHub Bug 单的 Markdown 折叠块）。",
+        query: {
+          note: { type: "string", description: "可选现场备注（最多 500 字）" },
+          historyLimit: {
+            type: "integer",
+            default: 20,
+            minimum: 0,
+            maximum: 100,
+          },
+          collapsible: {
+            type: "boolean",
+            default: true,
+            description: "是否输出 Linear +++ 折叠块（传 0/false 输出平铺代码块）",
+          },
+        },
+        statuses: { 200: "SNAPSHOT_EXPORTED", 400: "INVALID_INPUT" },
+      },
+      {
+        method: "GET",
         path: "/api/schema",
         description: "本清单：供 Moss 等智能体自动发现接口与 409 提醒契约。",
       },
@@ -1029,7 +1056,7 @@ function buildSchema({ host, port }) {
 }
 
 /**
- * @param {{ store: import("../core/store.mjs").FocusStore, rendererDir?: string, host?: string, port?: number, onReload?: (() => any) | null, onRelaunch?: (() => any) | null }} options
+ * @param {{ store: import("../core/store.mjs").FocusStore, rendererDir?: string, host?: string, port?: number, onReload?: (() => any) | null, onRelaunch?: (() => any) | null, onGetDiagnostics?: (() => any) | null }} options
  */
 export function createApiServer({
   store,
@@ -1038,6 +1065,7 @@ export function createApiServer({
   port = DEFAULT_PORT,
   onReload = null,
   onRelaunch = null,
+  onGetDiagnostics = null,
 } = {}) {
   if (!store) {
     throw new Error("createApiServer requires a FocusStore instance");
@@ -1385,6 +1413,48 @@ export function createApiServer({
       return;
     }
 
+    if (pathname === "/api/snapshot") {
+      if (method !== "GET") return methodNotAllowed(res, "GET");
+      const note = url.searchParams.get("note") ?? "";
+      const rawLimit = url.searchParams.get("historyLimit");
+      const historyLimit =
+        rawLimit === null ? 20 : Number.parseInt(rawLimit, 10);
+      const rawCollapsible = (
+        url.searchParams.get("collapsible") ?? "1"
+      ).toLowerCase();
+      const collapsible = !["0", "false", "no"].includes(rawCollapsible);
+
+      const [git, uiState] = await Promise.all([
+        collectGitMeta(PROJECT_ROOT),
+        (async () => {
+          if (typeof onGetDiagnostics !== "function") return null;
+          try {
+            return await onGetDiagnostics();
+          } catch {
+            return null;
+          }
+        })(),
+      ]);
+
+      const result = await store.exportSnapshot({
+        note,
+        historyLimit,
+        app: {
+          schema: SNAPSHOT_SCHEMA,
+          port: server.address()?.port ?? serverPort,
+          git,
+        },
+        uiState,
+      });
+      if (result.ok && !collapsible) {
+        result.markdown = formatSnapshotMarkdown(result.snapshot, {
+          collapsible: false,
+        });
+      }
+      sendJson(res, result.status || (result.ok ? 200 : 400), result);
+      return;
+    }
+
     if (pathname === "/api/ui/peek") {
       if (method !== "POST") return methodNotAllowed(res, "POST");
       const body = await readJsonBody(req);
@@ -1717,4 +1787,37 @@ export function createApiServer({
   };
 
   return api;
+}
+
+function execGit(projectRoot, args) {
+  return new Promise((resolve) => {
+    execFile(
+      "git",
+      args,
+      { cwd: projectRoot, timeout: 600, windowsHide: true },
+      (error, stdout) => {
+        if (error) {
+          resolve(null);
+          return;
+        }
+        resolve(String(stdout || "").trim());
+      },
+    );
+  });
+}
+
+async function collectGitMeta(projectRoot) {
+  const [commit, shortCommit, branch, porcelain] = await Promise.all([
+    execGit(projectRoot, ["rev-parse", "HEAD"]),
+    execGit(projectRoot, ["rev-parse", "--short", "HEAD"]),
+    execGit(projectRoot, ["rev-parse", "--abbrev-ref", "HEAD"]),
+    execGit(projectRoot, ["status", "--porcelain"]),
+  ]);
+  if (!commit && !shortCommit) return null;
+  return {
+    commit: commit || null,
+    shortCommit: shortCommit || null,
+    branch: branch || null,
+    dirty: typeof porcelain === "string" ? porcelain.length > 0 : null,
+  };
 }
