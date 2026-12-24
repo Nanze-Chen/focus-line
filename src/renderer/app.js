@@ -2161,15 +2161,20 @@
     }
 
     if (project && project.status !== "archived") {
+      const isCreatingPocket = creatingPocketProjectId === project.id;
       const addPocket = document.createElement("button");
       addPocket.type = "button";
-      addPocket.className = "bay-add-pocket-btn";
+      addPocket.className = `bay-add-pocket-btn${isCreatingPocket ? " is-active" : ""}`;
       addPocket.dataset.openPocketCreate = project.id;
       addPocket.textContent = "+ 牌袋";
       addPocket.title = "在这一格内添一个并行牌袋";
       addPocket.setAttribute(
         "aria-label",
         `在「${project.title}」里添一个并行牌袋`,
+      );
+      addPocket.setAttribute(
+        "aria-expanded",
+        isCreatingPocket ? "true" : "false",
       );
       if (project.pockets.length >= 12) {
         addPocket.disabled = true;
@@ -2786,6 +2791,11 @@
         `<button type="button" class="pocket-move-option${active ? " is-active" : ""}" data-move-pocket="${escapeHtml(pocket.id)}" title="${escapeHtml(pocket.title)}">${escapeHtml(pocket.title)}</button>`,
       );
     }
+    if (project && (project.pockets?.length || 0) === 0) {
+      options.push(
+        `<button type="button" class="pocket-move-option" data-open-pocket-create="${escapeHtml(project.id)}" title="在这一格内先添一个并行牌袋">+ 添牌袋</button>`,
+      );
+    }
     tray.innerHTML = `
       <span class="stamp-tray-label">移入牌袋</span>
       <div class="pocket-move-options" role="group" aria-label="移入并行牌袋">${options.join("")}</div>
@@ -3238,9 +3248,14 @@
         }
         return;
       }
-      bayDrafts.delete(`pocket-create:${projectId}`);
+      const draftKey = `pocket-create:${projectId}`;
+      if (input) input.value = "";
+      bayDrafts.delete(draftKey);
       creatingPocketProjectId = null;
       await Promise.all([refreshProjects(), refreshDrawer()]);
+      bayDrafts.delete(draftKey);
+      const settledInput = findBayDraftInput(draftKey);
+      if (settledInput) settledInput.value = "";
       showCalmReminder(
         `已添入并行牌袋「${result.data.pocket?.title || title}」`,
         "同一格里的几条支线现在可以并排推进",
@@ -3321,8 +3336,11 @@
     if (project.pockets.length > 0) {
       return renderProjectPocketsBay(bay, project, slot, items);
     }
+    bay.append(createBayHead(project));
+    if (creatingPocketProjectId === project.id) {
+      bay.append(createPocketCreateForm(project));
+    }
     bay.append(
-      createBayHead(project),
       createBayForm(project.id, project),
       createBayStack({ key: project.id, project, slot, items }),
     );
@@ -3549,6 +3567,8 @@
 
   function openPocketCreate(projectId) {
     if (!projectId) return;
+    activeMoveDrawerId = null;
+    activeStampTarget = null;
     creatingPocketProjectId = projectId;
     renderDeckBays();
     const draftKey = `pocket-create:${projectId}`;
@@ -3624,6 +3644,10 @@
     const draftKey = input?.dataset.draftKey || key;
     const title = (input?.value || "").trim();
     if (!title) {
+      if (bridge) {
+        setInteractive(true, true);
+        bridge.focusWindow();
+      }
       input?.focus({ preventScroll: true });
       return;
     }
@@ -3638,9 +3662,11 @@
         typeof form.dataset.pocketId === "string" && form.dataset.pocketId
           ? form.dataset.pocketId
           : null;
+      const body = { title, projectId, source: "manual" };
+      if (pocketId) body.pocketId = pocketId;
       const result = await apiRequest("/api/drawer", {
         method: "POST",
-        body: { title, projectId, pocketId, source: "manual" },
+        body,
       });
       if (!result.response.ok || !result.data.ok) {
         throw new Error(result.data.error || `放入失败（HTTP ${result.status}）`);
@@ -3656,7 +3682,13 @@
       if (settledInput) settledInput.value = "";
       window.requestAnimationFrame(() => {
         const nextInput = findBayDraftInput(draftKey);
-        if (nextInput) nextInput.focus({ preventScroll: true });
+        if (nextInput) {
+          if (bridge) {
+            setInteractive(true, true);
+            bridge.focusWindow();
+          }
+          nextInput.focus({ preventScroll: true });
+        }
       });
       announce(
         projectId
@@ -3664,6 +3696,8 @@
           : `已把「${title}」放进散笺格。`,
       );
     } catch (error) {
+      showCalmReminder("放入主线木匣失败", error.message, 3600);
+      pill?.classList.add("reminder-pill--above-case");
       announce(`放入主线木匣失败：${error.message}`);
     } finally {
       if (!destroyed && submit && submit.isConnected) {
@@ -5728,7 +5762,23 @@
 
       const openPocketCreateBtn = target.closest("[data-open-pocket-create]");
       if (openPocketCreateBtn) {
-        openPocketCreate(openPocketCreateBtn.dataset.openPocketCreate || "");
+        const projectId = openPocketCreateBtn.dataset.openPocketCreate || "";
+        if (
+          projectId &&
+          creatingPocketProjectId === projectId &&
+          openPocketCreateBtn.classList.contains("bay-add-pocket-btn")
+        ) {
+          const draftKey = `pocket-create:${projectId}`;
+          const liveValue =
+            findBayDraftInput(draftKey)?.value ??
+            bayDrafts.get(draftKey) ??
+            "";
+          if (!liveValue.trim()) {
+            cancelPocketCreate();
+            return;
+          }
+        }
+        openPocketCreate(projectId);
         return;
       }
 
@@ -5909,6 +5959,71 @@
           (candidate) => candidate.id === removeButton.dataset.drawerRemove,
         );
         if (item) void removeDrawerItem(item, removeButton);
+        return;
+      }
+
+      const clickedBayForm = target.closest(".bay-form");
+      if (clickedBayForm && !target.closest("button, input")) {
+        const input = clickedBayForm.querySelector(".bay-input");
+        if (input) {
+          if (bridge) {
+            setInteractive(true, true);
+            bridge.focusWindow();
+          }
+          input.focus({ preventScroll: true });
+        }
+      }
+    });
+
+    let activeImeInput = null;
+    let imeJustEndedInput = null;
+
+    deckBays?.addEventListener("compositionstart", (event) => {
+      if (event.target instanceof HTMLInputElement) {
+        activeImeInput = event.target;
+        imeJustEndedInput = null;
+      }
+    });
+
+    deckBays?.addEventListener("compositionend", (event) => {
+      const target =
+        event.target instanceof HTMLInputElement ? event.target : null;
+      activeImeInput = null;
+      imeJustEndedInput = target;
+      if (target) {
+        window.setTimeout(() => {
+          if (imeJustEndedInput === target) {
+            imeJustEndedInput = null;
+          }
+        }, 0);
+      }
+    });
+
+    deckBays?.addEventListener("keydown", (event) => {
+      if (event.key !== "Enter" || event.altKey) return;
+      const input = event.target;
+      if (!(input instanceof HTMLInputElement)) return;
+      if (
+        event.isComposing ||
+        event.keyCode === 229 ||
+        activeImeInput === input
+      ) {
+        return;
+      }
+      if (imeJustEndedInput === input) {
+        imeJustEndedInput = null;
+        event.preventDefault();
+        return;
+      }
+      const form = input.closest("form");
+      if (!form) return;
+      event.preventDefault();
+      if (typeof form.requestSubmit === "function") {
+        form.requestSubmit();
+      } else {
+        form.dispatchEvent(
+          new Event("submit", { bubbles: true, cancelable: true }),
+        );
       }
     });
 

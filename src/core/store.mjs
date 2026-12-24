@@ -1823,8 +1823,23 @@ export class FocusStore extends EventEmitter {
           ) || null
         : null;
 
+      if (
+        pocketId !== undefined &&
+        pocketId !== null &&
+        typeof pocketId !== "string"
+      ) {
+        return invalidInput("pocketId 必须是字符串或 null");
+      }
+      if (
+        pocketTitle !== undefined &&
+        pocketTitle !== null &&
+        typeof pocketTitle !== "string"
+      ) {
+        return invalidInput("pocketTitle 必须是字符串或 null");
+      }
+
       const pocketRequested =
-        pocketId !== undefined ||
+        (typeof pocketId === "string" && pocketId.trim().length > 0) ||
         (typeof pocketTitle === "string" && pocketTitle.trim().length > 0);
       if (!project && pocketRequested) {
         return requestedProjectId
@@ -2193,8 +2208,23 @@ export class FocusStore extends EventEmitter {
           ) || null
         : null;
 
+      if (
+        pocketId !== undefined &&
+        pocketId !== null &&
+        typeof pocketId !== "string"
+      ) {
+        return invalidInput("pocketId 必须是字符串或 null");
+      }
+      if (
+        pocketTitle !== undefined &&
+        pocketTitle !== null &&
+        typeof pocketTitle !== "string"
+      ) {
+        return invalidInput("pocketTitle 必须是字符串或 null");
+      }
+
       const pocketRequested =
-        pocketId !== undefined ||
+        (typeof pocketId === "string" && pocketId.trim().length > 0) ||
         (typeof pocketTitle === "string" && pocketTitle.trim().length > 0);
       if (!project && pocketRequested) {
         return requestedProjectId
@@ -3313,6 +3343,21 @@ export class FocusStore extends EventEmitter {
   }
 
   _resolvePocketInLock(project, { pocketId, pocketTitle } = {}) {
+    if (
+      pocketId !== undefined &&
+      pocketId !== null &&
+      typeof pocketId !== "string"
+    ) {
+      return invalidInput("pocketId 必须是字符串或 null");
+    }
+    if (
+      pocketTitle !== undefined &&
+      pocketTitle !== null &&
+      typeof pocketTitle !== "string"
+    ) {
+      return invalidInput("pocketTitle 必须是字符串或 null");
+    }
+
     if (!project) {
       const hasPocketId =
         typeof pocketId === "string" && pocketId.trim().length > 0;

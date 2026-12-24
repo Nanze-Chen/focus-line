@@ -4574,3 +4574,95 @@ test("snapshot: HTTP GET /api/snapshot, CLI export/restore (with live-data guard
   assert.equal(mcpRestoreBody.summary.notesCount, 1);
   assert.equal(mcp.badLines.length, 0, mcp.badLines.join("\n"));
 });
+
+test("http & store: loose-slip drawer/note deposits accept explicit null/empty pocketId while rejecting non-empty pocket without project", async (t) => {
+  const { base, store } = await startTestApi(t);
+
+  const projectRes = await postJson(`${base}/api/projects`, {
+    title: "拟人化",
+    color: "cream",
+  });
+  assert.equal(projectRes.status, 201);
+  const projectId = projectRes.body.project.id;
+
+  // 1) Exact payload sent by rightmost 散笺 bay quick-input form: projectId=null, pocketId=null
+  const looseNullPocket = await postJson(`${base}/api/drawer`, {
+    title: "构建参数表配置器",
+    projectId: null,
+    pocketId: null,
+    source: "manual",
+  });
+  assert.equal(
+    looseNullPocket.status,
+    201,
+    `Expected 201 for loose drawer item with pocketId:null, got ${JSON.stringify(looseNullPocket.body)}`,
+  );
+  assert.equal(looseNullPocket.body.ok, true);
+  assert.equal(looseNullPocket.body.item.projectId, null);
+  assert.equal(looseNullPocket.body.item.pocketId, null);
+
+  // 2) Empty-string pocketId / pocketTitle on loose drawer item also succeeds
+  const looseEmptyPocket = await postJson(`${base}/api/drawer`, {
+    title: "浩海预研跟进",
+    projectId: "",
+    pocketId: "",
+    pocketTitle: "",
+    source: "manual",
+  });
+  assert.equal(looseEmptyPocket.status, 201);
+  assert.equal(looseEmptyPocket.body.item.projectId, null);
+  assert.equal(looseEmptyPocket.body.item.pocketId, null);
+
+  // 3) Project bay quick-input form: valid projectId + pocketId:null
+  const projectStep = await postJson(`${base}/api/drawer`, {
+    title: "反击前中后窗口",
+    projectId,
+    pocketId: null,
+    source: "manual",
+  });
+  assert.equal(projectStep.status, 201);
+  assert.equal(projectStep.body.item.projectId, projectId);
+  assert.equal(projectStep.body.item.pocketId, null);
+
+  // 4) Note creation with explicit projectId:null, pocketId:null also succeeds
+  const looseNote = await postJson(`${base}/api/notes`, {
+    title: "绳上临时散笺",
+    projectId: null,
+    pocketId: null,
+    source: "manual",
+  });
+  assert.equal(
+    looseNote.status,
+    201,
+    `Expected 201 for loose note with pocketId:null, got ${JSON.stringify(looseNote.body)}`,
+  );
+  assert.equal(looseNote.body.note.projectId, null);
+  assert.equal(looseNote.body.note.pocketId, null);
+
+  // 5) Genuine pocket assignment without a project still rejects with 400 INVALID_INPUT
+  const orphanPocketId = await postJson(`${base}/api/drawer`, {
+    title: "孤立牌袋项",
+    projectId: null,
+    pocketId: "pock_1234abcd",
+  });
+  assert.equal(orphanPocketId.status, 400);
+  assert.equal(orphanPocketId.body.code, "INVALID_INPUT");
+
+  const orphanPocketTitle = await postJson(`${base}/api/notes`, {
+    title: "孤立牌袋便签",
+    projectId: null,
+    pocketTitle: "支线A",
+  });
+  assert.equal(orphanPocketTitle.status, 400);
+  assert.equal(orphanPocketTitle.body.code, "INVALID_INPUT");
+
+  // 6) Non-string pocketId is rejected cleanly even when projectId is null
+  const invalidType = await store.addToDrawer({
+    title: "类型错误",
+    projectId: null,
+    pocketId: 123,
+  });
+  assert.equal(invalidType.ok, false);
+  assert.equal(invalidType.status, 400);
+  assert.equal(invalidType.code, "INVALID_INPUT");
+});
