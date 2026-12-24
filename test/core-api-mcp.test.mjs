@@ -1060,7 +1060,7 @@ test("mcp: initialize, tools/list, 4th add reminder, complete and list", async (
 
   const listedTools = await mcp.request("tools/list");
   const tools = listedTools.result.tools;
-  assert.equal(tools.length, 21);
+  assert.equal(tools.length, 22);
   assert.deepEqual(
     tools.map((tool) => tool.name).sort(),
     [
@@ -1073,6 +1073,7 @@ test("mcp: initialize, tools/list, 4th add reminder, complete and list", async (
       "focus_daily_list",
       "focus_daily_remove",
       "focus_drawer_add",
+      "focus_drawer_complete",
       "focus_drawer_list",
       "focus_drawer_pull",
       "focus_list_notes",
@@ -1934,15 +1935,35 @@ test("daily: two-way clothesline linkage, auto-pull, duplicate hang and full rej
   assert.equal(afterComplete.doneCount, 1);
   assert.equal((await store.listNotes()).count, 0);
 
-  // checkDaily("done") removes the linked note and auto-pulls the drawer.
+  // checkDaily("done") frees the linked note without blindly shifting the drawer by default,
+  // and supports explicit autoPull when requested.
   const second = await store.addDaily({ title: "晚间复盘", now: noon });
   const secondId = second.item.id;
   const hungSecond = await store.hangDaily(secondId, { now: noon, slot: 2 });
   assert.equal(hungSecond.note.slot, 2);
   await store.addToDrawer({ title: "抽屉补位" });
 
+  const checkedNoPull = await store.checkDaily(secondId, {
+    status: "done",
+    now: noon,
+  });
+  assert.equal(checkedNoPull.ok, true);
+  assert.equal(checkedNoPull.code, "DAILY_CHECKED");
+  assert.equal(checkedNoPull.item.todayStatus, "done");
+  assert.equal(checkedNoPull.item.hungNote, null);
+  assert.equal(checkedNoPull.autoPulledNote, null);
+  assert.equal(checkedNoPull.suggestions.length, 1);
+  assert.equal(checkedNoPull.suggestions[0].title, "抽屉补位");
+  assert.equal((await store.listNotes()).count, 0);
+  assert.equal((await store.listDrawer()).count, 1);
+
+  await store.checkDaily(secondId, { status: "undo", now: noon });
+  const reHungSecond = await store.hangDaily(secondId, { now: noon, slot: 2 });
+  assert.equal(reHungSecond.note.slot, 2);
+
   const checked = await store.checkDaily(secondId, {
     status: "done",
+    autoPull: true,
     now: noon,
   });
   assert.equal(checked.ok, true);
@@ -3019,7 +3040,7 @@ test("mcp: project tools and projectId provenance on notes and drawer items", as
   mcp.notify("notifications/initialized");
 
   const tools = (await mcp.request("tools/list")).result.tools;
-  assert.equal(tools.length, 21);
+  assert.equal(tools.length, 22);
 
   const addTool = tools.find((tool) => tool.name === "focus_add_note");
   assert.ok(addTool.inputSchema.properties.projectId);
@@ -4203,7 +4224,7 @@ test("mcp: focus_project_pocket and resonance/pocketTitle on drawer & slice tool
   mcp.notify("notifications/initialized");
 
   const tools = (await mcp.request("tools/list")).result.tools;
-  assert.equal(tools.length, 21);
+  assert.equal(tools.length, 22);
   const pocketTool = tools.find(
     (tool) => tool.name === "focus_project_pocket",
   );
@@ -4665,4 +4686,324 @@ test("http & store: loose-slip drawer/note deposits accept explicit null/empty p
   assert.equal(invalidType.ok, false);
   assert.equal(invalidType.status, 400);
   assert.equal(invalidType.code, "INVALID_INPUT");
+});
+
+test("store: autoPull modes (off / same-project / any), waiting guard, and 4-tier suggestNext ranking", async (t) => {
+  const { store } = await makeStore(t);
+
+  const projA = (await store.addProject({ title: "奥德赛计划", color: "sage" }))
+    .project;
+  const projB = (await store.addProject({ title: "小红书外发", color: "apricot" }))
+    .project;
+  const projC = (await store.addProject({ title: "作品集整理", color: "cream" }))
+    .project;
+  const pockA1 = (await store.addPocket(projA.id, { title: "简历支线" })).pocket;
+  const pockA2 = (await store.addPocket(projA.id, { title: "算法支线" })).pocket;
+
+  // Old stale loose slip at drawer[0] — must NOT beat newer loose slips!
+  await store.addToDrawer({ title: "半年前陈年旧债散笺" });
+
+  // Blocked waiting item — must NEVER appear in suggestions or be auto-pulled!
+  await store.addToDrawer({
+    title: "等外部接口联调（阻塞中）",
+    projectId: projA.id,
+    pocketId: pockA1.id,
+    resonance: { token: "未完信物", role: "awaits" },
+  });
+
+  // Item that WILL unlock when slot 1 finishes
+  const willUnlock = await store.addToDrawer({
+    title: "刚解锁的投递动作",
+    projectId: projA.id,
+    pocketId: pockA2.id,
+    resonance: { token: "简历稿", role: "awaits" },
+  });
+
+  // Same project + same pocket next step
+  await store.addToDrawer({
+    title: "同牌袋下一步：导出PDF",
+    projectId: projA.id,
+    pocketId: pockA1.id,
+  });
+
+  // projB is already on the rope (slot 2), projC is NOT on the rope -> projC should rank ahead of projB!
+  await store.addToDrawer({
+    title: "已上绳主线B的候补步",
+    projectId: projB.id,
+  });
+  await store.addToDrawer({
+    title: "未上绳主线C的首步",
+    projectId: projC.id,
+  });
+
+  // Newer loose slip added recently
+  await store.addToDrawer({ title: "刚刚随手记的新散笺" });
+
+  // Hang slot 1 (projA / pockA1, feeds "简历稿") and slot 2 (projB)
+  await store.addNote({
+    title: "写完两页简历初稿",
+    projectId: projA.id,
+    pocketId: pockA1.id,
+    slot: 1,
+    resonance: { token: "简历稿", role: "feeds" },
+  });
+  await store.addNote({
+    title: "写小红书标题",
+    projectId: projB.id,
+    slot: 2,
+  });
+
+  // Invalid autoPull mode rejects with 400 INVALID_INPUT
+  const badMode = await store.completeNote(1, { autoPull: "bogus" });
+  assert.equal(badMode.ok, false);
+  assert.equal(badMode.status, 400);
+  assert.equal(badMode.code, "INVALID_INPUT");
+
+  // 1) autoPull: "off" leaves slot 1 empty and returns top 3 ranked suggestions:
+  //    #1 unlocked ("刚解锁的投递动作")
+  //    #2 same project & pocket ("同牌袋下一步：导出PDF")
+  //    #3 unhung other active project ("未上绳主线C的首步")
+  const doneOff = await store.completeNote(1, { autoPull: "off" });
+  assert.equal(doneOff.ok, true);
+  assert.equal(doneOff.autoPulledNote, null);
+  assert.equal(doneOff.count, 1);
+  assert.equal(doneOff.unlockedItems.length, 1);
+  assert.equal(doneOff.unlockedItems[0].id, willUnlock.item.id);
+  assert.deepEqual(
+    doneOff.suggestions.map((item) => item.title),
+    ["刚解锁的投递动作", "同牌袋下一步：导出PDF", "未上绳主线C的首步"],
+  );
+  assert.deepEqual(
+    doneOff.suggestions.map((item) => item.suggestReason),
+    ["unlocked", "same-project", "other-project"],
+  );
+
+  // Without unlockedIds context, Tier 3 picks 1 per active project (unhung A & C before hung B),
+  // and Tier 4 picks the newest loose slip ("刚刚随手记的新散笺") ahead of stale "半年前陈年旧债散笺"!
+  const looseCheck4 = await store.suggestNext({ limit: 4 });
+  assert.equal(looseCheck4.ok, true);
+  assert.equal(looseCheck4.suggestions[3].title, "刚刚随手记的新散笺");
+  assert.equal(looseCheck4.suggestions[3].suggestReason, "recent-loose");
+  assert.ok(
+    !looseCheck4.suggestions.some(
+      (item) => item.title === "半年前陈年旧债散笺",
+    ),
+  );
+  assert.ok(
+    !looseCheck4.suggestions.some((item) => item.title.includes("阻塞中")),
+  );
+
+  // 2) autoPull: "same-project" on a loose note does NOT cross-pull project or stale items
+  await store.addNote({ title: "临时回个电话", slot: 3 });
+  const looseSameProj = await store.completeNote(3, {
+    autoPull: "same-project",
+  });
+  assert.equal(looseSameProj.ok, true);
+  assert.equal(looseSameProj.autoPulledNote, null);
+
+  // 3) autoPull: "same-project" on projB pulls projB's step, then when projB has no more steps, leaves slot empty!
+  const projBSame1 = await store.completeNote(2, { autoPull: "same-project" });
+  assert.equal(projBSame1.ok, true);
+  assert.equal(projBSame1.autoPulledNote?.title, "已上绳主线B的候补步");
+  assert.equal(projBSame1.autoPulledNote?.slot, 2);
+
+  const projBSame2 = await store.completeNote(2, { autoPull: "same-project" });
+  assert.equal(projBSame2.ok, true);
+  assert.equal(projBSame2.autoPulledNote, null);
+  // Now only projA and projC have drawer items -> top 3 suggestions include newest loose slip at #3!
+  assert.equal(projBSame2.suggestions.length, 3);
+  assert.equal(projBSame2.suggestions[2].title, "刚刚随手记的新散笺");
+  assert.ok(
+    !projBSame2.suggestions.some(
+      (item) => item.title === "半年前陈年旧债散笺",
+    ),
+  );
+
+  // 4) Even autoPull: "any" NEVER pulls a waiting/blocked resonance card!
+  const { store: blockedStore } = await makeStore(t);
+  await blockedStore.addNote({ title: "随手小事", slot: 1 });
+  await blockedStore.addToDrawer({
+    title: "唯一但阻塞中的步骤",
+    resonance: { token: "未就绪", role: "awaits" },
+  });
+  const anyWithOnlyBlocked = await blockedStore.completeNote(1, {
+    autoPull: "any",
+  });
+  assert.equal(anyWithOnlyBlocked.ok, true);
+  assert.equal(anyWithOnlyBlocked.autoPulledNote, null);
+  assert.deepEqual(anyWithOnlyBlocked.suggestions, []);
+  assert.equal((await blockedStore.listDrawer()).count, 1);
+});
+
+test("store, http, cli & mcp: direct drawer completion + undo preserves rope, records history, unlocks resonance and restores exact index", async (t) => {
+  const { base, store, api, dataDir } = await startTestApi(t);
+  const port = api.getPort();
+
+  const proj = (
+    await postJson(`${base}/api/projects`, {
+      title: "主线直完测试",
+      color: "sage",
+    })
+  ).body.project;
+  const pocket = (
+    await postJson(`${base}/api/projects/${proj.id}/pockets`, {
+      title: "数据支线",
+    })
+  ).body.pocket;
+
+  // Fill all 3 slots on the clothesline so it's 3/3 full!
+  for (let slot = 1; slot <= 3; slot += 1) {
+    const added = await postJson(`${base}/api/notes`, {
+      title: `绳上在忙任务 ${slot}`,
+      slot,
+    });
+    assert.equal(added.status, 201);
+  }
+
+  // Add 3 drawer items: [0] loose item, [1] pocket feeder item, [2] pocket awaits item
+  const looseItem = (
+    await postJson(`${base}/api/drawer`, { title: "顺手回完的报销单" })
+  ).body.item;
+  const feederItem = (
+    await postJson(`${base}/api/drawer`, {
+      title: "木匣内已跑完的数据清洗",
+      projectId: proj.id,
+      pocketId: pocket.id,
+      resonance: { token: "甲", role: "feeds" },
+    })
+  ).body.item;
+  const awaitsItem = (
+    await postJson(`${base}/api/drawer`, {
+      title: "等清洗完跑评测",
+      projectId: proj.id,
+      pocketId: pocket.id,
+      resonance: { token: "甲", role: "awaits" },
+    })
+  ).body.item;
+  assert.equal(awaitsItem.resonanceStatus, "waiting");
+
+  // Directly complete feederItem (index 1) via HTTP while clothesline is 3/3 full!
+  const completedRes = await postJson(
+    `${base}/api/drawer/${feederItem.id}/complete`,
+    {},
+  );
+  assert.equal(completedRes.status, 200);
+  assert.equal(completedRes.body.code, "DRAWER_COMPLETED");
+  assert.equal(completedRes.body.originalIndex, 1);
+  assert.equal(completedRes.body.count, 3);
+  assert.equal(completedRes.body.unlockedItems.length, 1);
+  assert.equal(completedRes.body.unlockedItems[0].id, awaitsItem.id);
+
+  // Clothesline is completely untouched (still the exact 3 notes)
+  const notesDuring = await readJsonResponse(`${base}/api/notes`);
+  assert.equal(notesDuring.body.count, 3);
+  assert.deepEqual(
+    notesDuring.body.notes.map((n) => n.title),
+    ["绳上在忙任务 1", "绳上在忙任务 2", "绳上在忙任务 3"],
+  );
+
+  // History contains feederItem with completedFrom: "drawer", slot: null
+  const historyDuring = await readJsonResponse(`${base}/api/history`);
+  assert.equal(historyDuring.body.history[0].id, feederItem.id);
+  assert.equal(historyDuring.body.history[0].completedFrom, "drawer");
+  assert.equal(historyDuring.body.history[0].slot, null);
+
+  // Awaits item in drawer is now unlocked!
+  const drawerDuring = await readJsonResponse(`${base}/api/drawer`);
+  assert.equal(drawerDuring.body.count, 2);
+  const refreshedAwaits = drawerDuring.body.items.find(
+    (item) => item.id === awaitsItem.id,
+  );
+  assert.equal(refreshedAwaits.resonanceStatus, "unlocked");
+
+  // Undo via HTTP: restores feederItem back to index 1, removes from history, and re-locks awaitsItem!
+  const undoRes = await postJson(
+    `${base}/api/drawer/${feederItem.id}/uncomplete`,
+    {},
+  );
+  assert.equal(undoRes.status, 200);
+  assert.equal(undoRes.body.code, "DRAWER_UNCOMPLETED");
+  assert.equal(undoRes.body.restoredIndex, 1);
+
+  const drawerRestored = await readJsonResponse(`${base}/api/drawer`);
+  assert.deepEqual(
+    drawerRestored.body.items.map((item) => item.id),
+    [looseItem.id, feederItem.id, awaitsItem.id],
+  );
+  assert.equal(
+    drawerRestored.body.items[2].resonanceStatus,
+    "waiting",
+  );
+  const historyAfterUndo = await readJsonResponse(`${base}/api/history`);
+  assert.equal(
+    historyAfterUndo.body.history.some((entry) => entry.id === feederItem.id),
+    false,
+  );
+
+  // Test CLI `drawer done` & `drawer undo` + `history` formatting
+  const cliDone = await spawnCli([
+    "--port",
+    String(port),
+    "drawer",
+    "done",
+    looseItem.id,
+  ]);
+  assert.equal(cliDone.code, 0, cliDone.stderr);
+  const cliHistory = await spawnCli(["--port", String(port), "history"]);
+  assert.equal(cliHistory.code, 0);
+  assert.match(cliHistory.stdout, /\[木匣\] 顺手回完的报销单/);
+
+  const cliUndo = await spawnCli([
+    "--port",
+    String(port),
+    "drawer",
+    "undo",
+    looseItem.id,
+  ]);
+  assert.equal(cliUndo.code, 0, cliUndo.stderr);
+  assert.equal((await store.listDrawer()).items[0].id, looseItem.id);
+
+  // Test MCP `focus_drawer_complete` (complete + undo) and `focus_complete_note` with `autoPull: "off"`
+  const mcp = spawnMcp({ dataDir, port });
+  t.after(async () => {
+    await mcp.close();
+  });
+  await mcp.request("initialize", {
+    protocolVersion: "2025-03-26",
+    capabilities: {},
+    clientInfo: { name: "focus-line-drawer-complete-test", version: "1.0.0" },
+  });
+  mcp.notify("notifications/initialized");
+
+  const mcpDrawerDone = await mcp.request("tools/call", {
+    name: "focus_drawer_complete",
+    arguments: { id: looseItem.id },
+  });
+  assert.equal(mcpDrawerDone.result.isError, false);
+  assert.equal(
+    JSON.parse(mcpDrawerDone.result.content[0].text).code,
+    "DRAWER_COMPLETED",
+  );
+
+  const mcpDrawerUndo = await mcp.request("tools/call", {
+    name: "focus_drawer_complete",
+    arguments: { id: looseItem.id, action: "undo" },
+  });
+  assert.equal(mcpDrawerUndo.result.isError, false);
+  assert.equal(
+    JSON.parse(mcpDrawerUndo.result.content[0].text).code,
+    "DRAWER_UNCOMPLETED",
+  );
+
+  const mcpNoteCompleteOff = await mcp.request("tools/call", {
+    name: "focus_complete_note",
+    arguments: { target: 1, autoPull: "off" },
+  });
+  const mcpNoteCompleteBody = JSON.parse(
+    mcpNoteCompleteOff.result.content[0].text,
+  );
+  assert.equal(mcpNoteCompleteBody.code, "NOTE_COMPLETED");
+  assert.equal(mcpNoteCompleteBody.autoPulledNote, null);
+  assert.ok(Array.isArray(mcpNoteCompleteBody.suggestions));
+  assert.ok(mcpNoteCompleteBody.suggestions.length >= 1);
 });

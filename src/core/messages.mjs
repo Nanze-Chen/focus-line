@@ -143,6 +143,65 @@ export function buildDrawerAddedMessage({ item = {}, drawerCount = 0 } = {}) {
 }
 
 /**
+ * Build the confirmation messages when an item inside the drawer is directly
+ * completed without hanging onto the clothesline.
+ *
+ * @param {{ item?: object, drawerCount?: number, exhaustedProject?: object|null, unlockedItems?: Array<object> }} input
+ * @returns {{ agentMessage: string, spokenText: string }}
+ */
+export function buildDrawerCompletedMessage({
+  item = {},
+  drawerCount = 0,
+  exhaustedProject = null,
+  unlockedItems = [],
+} = {}) {
+  const title = item && item.title ? item.title : "这件事";
+  const safeDrawerCount = Math.max(0, Number(drawerCount) || 0);
+  const exhaustedAgent = exhaustedProject
+    ? `另外，「${exhaustedProject.title}」这条长期主线现在 0 张便签在绳上、0 件事在纸匣里（空匣续弦）。` +
+      "请温柔地邀请用户为它补一个新的、15-45 分钟就能推进的小步骤，让主线继续往下走。"
+    : "";
+  const exhaustedSpoken = exhaustedProject
+    ? `还有，「${exhaustedProject.title}」这条主线也暂时走完了，下一步想先做哪件小事？`
+    : "";
+  const unlockText = buildResonanceUnlockText(unlockedItems);
+
+  const agentMessage =
+    `已在木匣内直接把「${title}」标记为完成并记入历史，没有占用晾衣绳空位，也没有打扰正在推进的便签。` +
+    `木匣里还剩 ${safeDrawerCount} 件事。` +
+    exhaustedAgent +
+    unlockText;
+
+  const spokenText =
+    `好，木匣里的${title}已经顺手记为完成了，晾衣绳保持不动，木匣里还剩${safeDrawerCount}件。` +
+    exhaustedSpoken +
+    unlockText;
+
+  return { agentMessage, spokenText };
+}
+
+/**
+ * Build the confirmation messages when a direct drawer completion is undone.
+ *
+ * @param {{ item?: object, drawerCount?: number }} input
+ * @returns {{ agentMessage: string, spokenText: string }}
+ */
+export function buildDrawerUncompletedMessage({
+  item = {},
+  drawerCount = 0,
+} = {}) {
+  const title = item && item.title ? item.title : "这件事";
+  const safeDrawerCount = Math.max(0, Number(drawerCount) || 0);
+
+  const agentMessage =
+    `已撤销刚才对「${title}」的完成操作，任务已放回木匣原位，抽屉里现在有 ${safeDrawerCount} 件事。`;
+  const spokenText =
+    `好，已经撤销了，${title}重新放回木匣原来的位置了。`;
+
+  return { agentMessage, spokenText };
+}
+
+/**
  * Build the messages for parking a stuck/blocked note into the drawer.
  *
  * @param {{ note?: object, drawerCount?: number, count?: number, maxSlots?: number, remainingSlots?: number }} input

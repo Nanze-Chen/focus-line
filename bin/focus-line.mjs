@@ -48,6 +48,8 @@ const USAGE = `Focus-Line 晾衣绳专注便签 CLI
   drawer [list]             查看暂存抽屉（FIFO，索引 0 优先补位）
   drawer add <title>        往暂存抽屉添加一件以后要做的事
   drawer pull [id]          把抽屉最前面（或指定 id）的便签挂上晾衣绳
+  drawer done <id>          在木匣内直接标记一件事完成（不上绳、不触发补位）
+  drawer undo <id>          撤销木匣内刚才的直接完成，放回原位
   drawer remove <id>        从暂存抽屉移除一件事
   daily [list]              查看今日日课（04:00 翻篇）与完成进度
   daily add <title>         添加一项每日固定任务
@@ -716,8 +718,10 @@ function formatHistory(result) {
   }
   const lines = ["最近完成的便签："];
   for (const entry of result.history) {
+    const slotLabel =
+      entry.slot !== undefined && entry.slot !== null ? entry.slot : "木匣";
     lines.push(
-      `  [${entry.slot}] ${entry.title}  · 完成于 ${entry.completedAt || "未知时间"}`,
+      `  [${slotLabel}] ${entry.title}  · 完成于 ${entry.completedAt || "未知时间"}`,
     );
   }
   return `${lines.join("\n")}\n`;
@@ -1031,10 +1035,27 @@ async function runAdd(options, args) {
 }
 
 async function runDone(options, args) {
-  if (args.length !== 1) {
+  const { parsed, positionals } = parseKeyOptions(args, ["auto-pull"]);
+  const filtered = [];
+  let noPull = false;
+  for (const item of positionals) {
+    if (item === "--no-pull") {
+      noPull = true;
+    } else {
+      filtered.push(item);
+    }
+  }
+  if (filtered.length !== 1) {
     throw new CliError("done 需要一个便签 id 或 slot（1/2/3）");
   }
-  const target = args[0];
+  const target = filtered[0];
+  let autoPull;
+  if (noPull) {
+    autoPull = "off";
+  } else if (parsed["auto-pull"] !== undefined) {
+    autoPull = parsed["auto-pull"];
+  }
+  const body = autoPull === undefined ? undefined : { autoPull };
 
   const result = await callWithFallback(
     options,
@@ -1042,9 +1063,13 @@ async function runDone(options, args) {
       httpJson(
         options.port,
         `/api/notes/${encodeURIComponent(target)}/complete`,
-        { method: "POST" },
+        { method: "POST", body },
       ),
-    () => localStore(options).completeNote(target),
+    () =>
+      localStore(options).completeNote(
+        target,
+        autoPull === undefined ? {} : { autoPull },
+      ),
   );
 
   return {
@@ -1169,6 +1194,64 @@ async function runDrawerRemove(options, args) {
   return { result, human: formatDrawerRemoved(result) };
 }
 
+function formatDrawerCompleted(result) {
+  if (!result.ok) return errorText(result);
+  return [
+    result.agentMessage || `已在木匣内完成「${result.item.title}」。`,
+    `抽屉里还剩 ${result.drawerCount} 件事。`,
+  ]
+    .join("\n")
+    .concat("\n");
+}
+
+function formatDrawerUncompleted(result) {
+  if (!result.ok) return errorText(result);
+  return [
+    result.agentMessage || `已撤销完成，「${result.item.title}」已回到木匣。`,
+    `抽屉里现在有 ${result.drawerCount} 件事。`,
+  ]
+    .join("\n")
+    .concat("\n");
+}
+
+async function runDrawerDone(options, args) {
+  if (args.length !== 1) {
+    throw new CliError("drawer done 需要一个暂存便签 id");
+  }
+  const id = args[0];
+
+  const result = await callWithFallback(
+    options,
+    () =>
+      httpJson(options.port, `/api/drawer/${encodeURIComponent(id)}/complete`, {
+        method: "POST",
+      }),
+    () => localStore(options).completeDrawerItem(id),
+  );
+
+  return { result, human: formatDrawerCompleted(result) };
+}
+
+async function runDrawerUndo(options, args) {
+  if (args.length !== 1) {
+    throw new CliError("drawer undo 需要一个暂存便签 id");
+  }
+  const id = args[0];
+
+  const result = await callWithFallback(
+    options,
+    () =>
+      httpJson(
+        options.port,
+        `/api/drawer/${encodeURIComponent(id)}/uncomplete`,
+        { method: "POST" },
+      ),
+    () => localStore(options).uncompleteDrawerItem(id),
+  );
+
+  return { result, human: formatDrawerUncompleted(result) };
+}
+
 async function runDrawer(options, args) {
   const subcommand = args[0] || "list";
 
@@ -1180,6 +1263,12 @@ async function runDrawer(options, args) {
       return runDrawerAdd(options, args.slice(1));
     case "pull":
       return runDrawerPull(options, args.slice(1));
+    case "done":
+    case "complete":
+      return runDrawerDone(options, args.slice(1));
+    case "undo":
+    case "uncomplete":
+      return runDrawerUndo(options, args.slice(1));
     case "remove":
       return runDrawerRemove(options, args.slice(1));
     default:

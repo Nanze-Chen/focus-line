@@ -23,12 +23,35 @@ import {
   buildDailyHungMessage,
   buildDailyListSummary,
   buildDrawerAddedMessage,
+  buildDrawerCompletedMessage,
+  buildDrawerUncompletedMessage,
   buildFullReminder,
   buildNoteSlicedMessage,
   buildParkedMessage,
   buildProjectBaysFullReminder,
   buildProjectSlicedMessage,
 } from "./messages.mjs";
+
+export const VALID_AUTO_PULL_MODES = ["off", "same-project", "any"];
+
+export function normalizeAutoPullMode(raw, defaultMode = "any") {
+  if (raw === undefined) {
+    return { valid: true, mode: defaultMode };
+  }
+  if (raw === true || raw === "any") {
+    return { valid: true, mode: "any" };
+  }
+  if (raw === false || raw === "off") {
+    return { valid: true, mode: "off" };
+  }
+  if (raw === "same-project") {
+    return { valid: true, mode: "same-project" };
+  }
+  return {
+    valid: false,
+    error: `autoPull 必须是 boolean 或以下之一：${VALID_AUTO_PULL_MODES.join(", ")}`,
+  };
+}
 
 export const MAX_SLOTS = 3;
 export const MAX_PROJECT_BAYS = 4;
@@ -352,6 +375,7 @@ export class FocusStore extends EventEmitter {
     this.drawer = [];
     this.daily = [];
     this.projects = [];
+    this._drawerUndoBuffer = new Map();
 
     this._queue = Promise.resolve();
     this._loadPromise = null;
@@ -1502,6 +1526,12 @@ export class FocusStore extends EventEmitter {
         return invalidInput("status 必须是 done、skip 或 undo");
       }
 
+      const parsedAutoPull = normalizeAutoPullMode(source.autoPull, "off");
+      if (!parsedAutoPull.valid) {
+        return invalidInput(parsedAutoPull.error);
+      }
+      const autoPullMode = parsedAutoPull.mode;
+
       const previousDaily = this.daily.map((entry) => ({
         ...entry,
         completedDates: [...entry.completedDates],
@@ -1527,6 +1557,7 @@ export class FocusStore extends EventEmitter {
       let hungNote = null;
       let autoPulledNote = null;
       let completedAt = null;
+      let suggestions = [];
 
       if (status === "done" || status === "skip") {
         const hungIndex = this.notes.findIndex((note) => note.dailyId === id);
@@ -1541,35 +1572,22 @@ export class FocusStore extends EventEmitter {
               this.history = this.history.slice(-HISTORY_LIMIT);
             }
 
-            if (this.drawer.length > 0) {
-              const nextItem = this.drawer.shift();
-              const nextItemProject = nextItem.projectId
-                ? this.projects.find(
-                    (candidate) => candidate.id === nextItem.projectId,
-                  ) || null
-                : null;
-              autoPulledNote = {
-                id: this._newNoteId(),
-                slot: freedSlot,
-                title: nextItem.title,
-                detail: nextItem.detail,
-                color: VALID_COLORS.includes(nextItem.color)
-                  ? nextItem.color
-                  : nextItemProject &&
-                      VALID_COLORS.includes(nextItemProject.color)
-                    ? nextItemProject.color
-                    : DEFAULT_SLOT_COLORS[freedSlot],
-                source: nextItem.source,
-                dailyId: null,
-                projectId: nextItem.projectId || null,
-                pocketId: nextItem.pocketId || null,
-                resonance: nextItem.resonance
-                  ? { ...nextItem.resonance }
-                  : null,
-                createdAt: new Date().toISOString(),
-              };
+            const nextIndex = this._pickAutoPullDrawerIndex({
+              mode: autoPullMode,
+              completedNote: hungNote,
+              unlockedIds: new Set(),
+            });
+            if (nextIndex !== -1) {
+              const [nextItem] = this.drawer.splice(nextIndex, 1);
+              autoPulledNote = this._drawerItemToNote(nextItem, freedSlot);
               this.notes.push(autoPulledNote);
               this._sortNotes();
+            } else {
+              suggestions = this._buildNextSuggestions({
+                completedNote: hungNote,
+                unlockedIds: new Set(),
+                limit: 3,
+              });
             }
           }
         }
@@ -1636,7 +1654,8 @@ export class FocusStore extends EventEmitter {
         status: 200,
         code: "DAILY_CHECKED",
         item: enriched,
-        autoPulledNote: autoPulledNote || null,
+        autoPulledNote: autoPulledNote ? this._enrichNote(autoPulledNote) : null,
+        suggestions,
         daily: snapshot,
         agentMessage,
         spokenText,
@@ -2092,6 +2111,301 @@ export class FocusStore extends EventEmitter {
     });
   }
 
+  async completeDrawerItem(id) {
+    return this._withLock(async () => {
+      await this._ensureLoaded();
+
+      const index = this._findDrawerIndex(id);
+      if (index === -1) {
+        return this._drawerItemNotFound(id);
+      }
+
+      const previousDrawer = this.drawer.map(cloneNote);
+      const previousHistory = this.history.map(cloneNote);
+
+      const waitingBeforeIds = new Set(
+        this.drawer
+          .filter((candidate) => this._isWaitingResonance(candidate))
+          .map((candidate) => candidate.id),
+      );
+
+      const [item] = this.drawer.splice(index, 1);
+      const completedAt = new Date().toISOString();
+      const historyEntry = {
+        ...cloneNote(item),
+        slot: null,
+        completedFrom: "drawer",
+        completedAt,
+      };
+      this.history.push(historyEntry);
+      if (this.history.length > HISTORY_LIMIT) {
+        this.history = this.history.slice(-HISTORY_LIMIT);
+      }
+
+      const unlockedDrawerItems = this.drawer.filter(
+        (candidate) =>
+          waitingBeforeIds.has(candidate.id) &&
+          this._computeResonanceMeta(candidate)?.status === "unlocked",
+      );
+      const unlockedItems = unlockedDrawerItems.map((candidate) =>
+        this._enrichDrawerItem(candidate),
+      );
+
+      let exhaustedProject = null;
+      const completedProject = item.projectId
+        ? this.projects.find((candidate) => candidate.id === item.projectId) ||
+          null
+        : null;
+      if (completedProject && completedProject.status === "active") {
+        const projectDrawerCount = this.drawer.filter(
+          (candidate) => candidate.projectId === completedProject.id,
+        ).length;
+        const projectActiveNoteCount = this.notes.filter(
+          (candidate) => candidate.projectId === completedProject.id,
+        ).length;
+        if (projectDrawerCount === 0 && projectActiveNoteCount === 0) {
+          exhaustedProject = {
+            id: completedProject.id,
+            title: completedProject.title,
+            color: completedProject.color,
+          };
+        }
+      }
+
+      try {
+        await this._persistDrawer();
+        await this._persistHistory();
+      } catch (error) {
+        this.drawer = previousDrawer;
+        this.history = previousHistory;
+        throw error;
+      }
+
+      this._drawerUndoBuffer.set(item.id, {
+        item: cloneNote(item),
+        index,
+        completedAt,
+      });
+      if (this._drawerUndoBuffer.size > 32) {
+        const oldestKey = this._drawerUndoBuffer.keys().next().value;
+        if (oldestKey) this._drawerUndoBuffer.delete(oldestKey);
+      }
+
+      const drawer = this._drawerState();
+      const state = this._state();
+      const enrichedCompleted = {
+        ...this._enrichDrawerItem(item),
+        completedFrom: "drawer",
+        completedAt,
+      };
+      const { agentMessage, spokenText } = buildDrawerCompletedMessage({
+        item: enrichedCompleted,
+        drawerCount: drawer.count,
+        exhaustedProject,
+        unlockedItems,
+      });
+
+      this.emit("drawer_completed", {
+        item: enrichedCompleted,
+        originalIndex: index,
+        unlockedItems,
+        exhaustedProject,
+        drawer,
+        state,
+      });
+      this.emit("drawer_updated", drawer);
+      if (item.projectId || unlockedItems.length > 0) {
+        this.emit("projects_updated", this._projectListState(false));
+      }
+
+      return {
+        ok: true,
+        status: 200,
+        code: "DRAWER_COMPLETED",
+        item: enrichedCompleted,
+        originalIndex: index,
+        unlockedItems,
+        exhaustedProject,
+        drawerCount: drawer.count,
+        count: state.count,
+        maxSlots: MAX_SLOTS,
+        remainingSlots: state.remainingSlots,
+        isFull: state.isFull,
+        canAdd: state.canAdd,
+        agentMessage,
+        spokenText,
+      };
+    });
+  }
+
+  async uncompleteDrawerItem(id) {
+    return this._withLock(async () => {
+      await this._ensureLoaded();
+
+      const cleanId = id === undefined || id === null ? "" : String(id).trim();
+      if (!cleanId) {
+        return invalidInput("id 必须是非空字符串");
+      }
+
+      const existingIdx = this._findDrawerIndex(cleanId);
+      if (existingIdx !== -1) {
+        const drawer = this._drawerState();
+        const existingItem = this._enrichDrawerItem(this.drawer[existingIdx]);
+        const { agentMessage, spokenText } = buildDrawerUncompletedMessage({
+          item: existingItem,
+          drawerCount: drawer.count,
+        });
+        return {
+          ok: true,
+          status: 200,
+          code: "DRAWER_UNCOMPLETED",
+          item: existingItem,
+          restoredIndex: existingIdx,
+          drawerCount: drawer.count,
+          agentMessage,
+          spokenText,
+        };
+      }
+
+      let historyIndex = -1;
+      for (let cursor = this.history.length - 1; cursor >= 0; cursor -= 1) {
+        if (this.history[cursor] && this.history[cursor].id === cleanId) {
+          historyIndex = cursor;
+          break;
+        }
+      }
+
+      const buffered = this._drawerUndoBuffer.get(cleanId) || null;
+      if (historyIndex === -1 && !buffered) {
+        return {
+          ok: false,
+          status: 404,
+          code: "DRAWER_UNDO_NOT_FOUND",
+          error: `找不到可撤销的木匣完成记录：${cleanId}`,
+        };
+      }
+
+      const previousDrawer = this.drawer.map(cloneNote);
+      const previousHistory = this.history.map(cloneNote);
+
+      const removedHistory =
+        historyIndex !== -1 ? this.history.splice(historyIndex, 1)[0] : null;
+      const sourceEntry = buffered ? buffered.item : removedHistory;
+      const restoredItem = this._normalizeDrawerItem({
+        id: cleanId,
+        title: sourceEntry.title,
+        detail: sourceEntry.detail || "",
+        color: sourceEntry.color ?? null,
+        projectId: sourceEntry.projectId ?? null,
+        pocketId: sourceEntry.pocketId ?? null,
+        resonance: sourceEntry.resonance ?? null,
+        source: sourceEntry.source || "manual",
+        parkedAt:
+          sourceEntry.parkedAt ||
+          sourceEntry.createdAt ||
+          new Date().toISOString(),
+        reason: sourceEntry.reason || "",
+      });
+
+      if (
+        restoredItem.projectId &&
+        !this.projects.some((project) => project.id === restoredItem.projectId)
+      ) {
+        restoredItem.projectId = null;
+        restoredItem.pocketId = null;
+      }
+      this._sanitizePocketRefs([restoredItem]);
+
+      const desiredIndex =
+        buffered && Number.isInteger(buffered.index)
+          ? buffered.index
+          : this.drawer.length;
+      const insertAt = Math.max(0, Math.min(desiredIndex, this.drawer.length));
+      this.drawer.splice(insertAt, 0, restoredItem);
+
+      try {
+        await this._persistDrawer();
+        if (removedHistory) {
+          await this._persistHistory();
+        }
+      } catch (error) {
+        this.drawer = previousDrawer;
+        this.history = previousHistory;
+        throw error;
+      }
+
+      this._drawerUndoBuffer.delete(cleanId);
+
+      const drawer = this._drawerState();
+      const enrichedRestored = this._enrichDrawerItem(restoredItem);
+      const { agentMessage, spokenText } = buildDrawerUncompletedMessage({
+        item: enrichedRestored,
+        drawerCount: drawer.count,
+      });
+
+      this.emit("drawer_uncompleted", {
+        item: enrichedRestored,
+        restoredIndex: insertAt,
+        drawer,
+      });
+      this.emit("drawer_updated", drawer);
+      if (restoredItem.projectId || restoredItem.resonance) {
+        this.emit("projects_updated", this._projectListState(false));
+      }
+
+      return {
+        ok: true,
+        status: 200,
+        code: "DRAWER_UNCOMPLETED",
+        item: enrichedRestored,
+        restoredIndex: insertAt,
+        drawerCount: drawer.count,
+        agentMessage,
+        spokenText,
+      };
+    });
+  }
+
+  async suggestNext({
+    projectId = null,
+    pocketId = null,
+    unlockedIds = [],
+    limit = 3,
+  } = {}) {
+    return this._withLock(async () => {
+      await this._ensureLoaded();
+      const parsedLimit = Number.parseInt(limit, 10);
+      const safeLimit =
+        Number.isFinite(parsedLimit) && parsedLimit > 0
+          ? Math.min(parsedLimit, 12)
+          : 3;
+      const unlockedSet = new Set(
+        Array.isArray(unlockedIds)
+          ? unlockedIds
+              .filter((entry) => typeof entry === "string")
+              .map((entry) => entry.trim())
+              .filter(Boolean)
+          : [],
+      );
+      const completedNote =
+        projectId || pocketId
+          ? {
+              projectId: normalizeProjectId(projectId),
+              pocketId: normalizePocketId(pocketId),
+            }
+          : null;
+      return {
+        ok: true,
+        suggestions: this._buildNextSuggestions({
+          completedNote,
+          unlockedIds: unlockedSet,
+          limit: safeLimit,
+        }),
+        drawerCount: this.drawer.length,
+      };
+    });
+  }
+
   async checkCapacity() {
     return this._withLock(async () => {
       await this._ensureLoaded();
@@ -2330,9 +2644,19 @@ export class FocusStore extends EventEmitter {
     });
   }
 
-  async completeNote(idOrSlot, { autoPull = true, now } = {}) {
+  async completeNote(idOrSlot, input = {}) {
     return this._withLock(async () => {
       await this._ensureLoaded();
+
+      const source =
+        input && typeof input === "object" && !Array.isArray(input) ? input : {};
+      const parsedAutoPull = normalizeAutoPullMode(source.autoPull, "any");
+      if (!parsedAutoPull.valid) {
+        return invalidInput(parsedAutoPull.error);
+      }
+      const autoPullMode = parsedAutoPull.mode;
+      const now = source.now;
+
       const index = this._findIndex(idOrSlot);
       if (index === -1) {
         return this._notFound(idOrSlot);
@@ -2349,11 +2673,7 @@ export class FocusStore extends EventEmitter {
 
       const waitingBeforeIds = new Set(
         this.drawer
-          .filter(
-            (item) =>
-              item.resonance?.role === "awaits" &&
-              this._computeResonanceMeta(item)?.status === "waiting",
-          )
+          .filter((item) => this._isWaitingResonance(item))
           .map((item) => item.id),
       );
 
@@ -2382,90 +2702,28 @@ export class FocusStore extends EventEmitter {
           waitingBeforeIds.has(item.id) &&
           this._computeResonanceMeta(item)?.status === "unlocked",
       );
-
-      const isWaiting = (item) =>
-        item.resonance?.role === "awaits" &&
-        this._computeResonanceMeta(item)?.status === "waiting";
+      const unlockedIds = new Set(unlockedDrawerItems.map((item) => item.id));
 
       let autoPulledNote = null;
-      if (autoPull !== false && this.drawer.length > 0) {
-        let nextIndex = -1;
-
-        if (note.projectId) {
-          if (note.pocketId) {
-            nextIndex = this.drawer.findIndex(
-              (candidate) =>
-                candidate.projectId === note.projectId &&
-                candidate.pocketId === note.pocketId &&
-                !isWaiting(candidate),
-            );
-          }
-          if (nextIndex === -1 && unlockedDrawerItems.length > 0) {
-            const unlockedIds = new Set(
-              unlockedDrawerItems.map((item) => item.id),
-            );
-            nextIndex = this.drawer.findIndex(
-              (candidate) =>
-                candidate.projectId === note.projectId &&
-                unlockedIds.has(candidate.id),
-            );
-          }
-          if (nextIndex === -1) {
-            nextIndex = this.drawer.findIndex(
-              (candidate) =>
-                candidate.projectId === note.projectId && !isWaiting(candidate),
-            );
-          }
-          if (nextIndex === -1) {
-            nextIndex = this.drawer.findIndex(
-              (candidate) => candidate.projectId === note.projectId,
-            );
-          }
-        }
-
-        if (nextIndex === -1) {
-          if (unlockedDrawerItems.length > 0) {
-            const unlockedIds = new Set(
-              unlockedDrawerItems.map((item) => item.id),
-            );
-            nextIndex = this.drawer.findIndex((candidate) =>
-              unlockedIds.has(candidate.id),
-            );
-          }
-          if (nextIndex === -1) {
-            nextIndex = this.drawer.findIndex(
-              (candidate) => !isWaiting(candidate),
-            );
-          }
-          if (nextIndex === -1) nextIndex = 0;
-        }
-
+      const nextIndex = this._pickAutoPullDrawerIndex({
+        mode: autoPullMode,
+        completedNote: note,
+        unlockedIds,
+      });
+      if (nextIndex !== -1) {
         const [nextItem] = this.drawer.splice(nextIndex, 1);
-        const nextItemProject = nextItem.projectId
-          ? this.projects.find(
-              (candidate) => candidate.id === nextItem.projectId,
-            ) || null
-          : null;
-        autoPulledNote = {
-          id: this._newNoteId(),
-          slot: note.slot,
-          title: nextItem.title,
-          detail: nextItem.detail,
-          color: VALID_COLORS.includes(nextItem.color)
-            ? nextItem.color
-            : nextItemProject && VALID_COLORS.includes(nextItemProject.color)
-              ? nextItemProject.color
-              : DEFAULT_SLOT_COLORS[note.slot],
-          source: nextItem.source,
-          dailyId: null,
-          projectId: nextItem.projectId || null,
-          pocketId: nextItem.pocketId || null,
-          resonance: nextItem.resonance ? { ...nextItem.resonance } : null,
-          createdAt: new Date().toISOString(),
-        };
+        autoPulledNote = this._drawerItemToNote(nextItem, note.slot);
         this.notes.push(autoPulledNote);
         this._sortNotes();
       }
+
+      const suggestions = autoPulledNote
+        ? []
+        : this._buildNextSuggestions({
+            completedNote: note,
+            unlockedIds,
+            limit: 3,
+          });
 
       const unlockedItems = unlockedDrawerItems.map((item) =>
         this._enrichDrawerItem(item),
@@ -2536,6 +2794,7 @@ export class FocusStore extends EventEmitter {
         this.emit("note_completed", {
           note: { ...this._enrichNote(note), completedAt },
           autoPulledNote: enrichedAutoPulledNote,
+          suggestions,
           unlockedItems,
           exhaustedProject,
           state: this._state(),
@@ -2553,6 +2812,7 @@ export class FocusStore extends EventEmitter {
           code: "NOTE_COMPLETED",
           note: this._enrichNote(note),
           autoPulledNote: enrichedAutoPulledNote,
+          suggestions,
           unlockedItems,
           exhaustedProject,
           drawerCount,
@@ -2581,6 +2841,7 @@ export class FocusStore extends EventEmitter {
 
       this.emit("note_completed", {
         note: { ...this._enrichNote(note), completedAt },
+        suggestions,
         unlockedItems,
         exhaustedProject,
         state: this._state(),
@@ -2592,6 +2853,7 @@ export class FocusStore extends EventEmitter {
         code: "NOTE_COMPLETED",
         note: this._enrichNote(note),
         autoPulledNote: null,
+        suggestions,
         unlockedItems,
         exhaustedProject,
         drawerCount,
@@ -3585,6 +3847,223 @@ export class FocusStore extends EventEmitter {
     });
 
     return payload;
+  }
+
+  _isWaitingResonance(entry) {
+    return Boolean(
+      entry &&
+        entry.resonance?.role === "awaits" &&
+        this._computeResonanceMeta(entry)?.status === "waiting",
+    );
+  }
+
+  _drawerItemToNote(nextItem, slot) {
+    const nextItemProject = nextItem.projectId
+      ? this.projects.find((candidate) => candidate.id === nextItem.projectId) ||
+        null
+      : null;
+    return {
+      id: this._newNoteId(),
+      slot,
+      title: nextItem.title,
+      detail: nextItem.detail,
+      color: VALID_COLORS.includes(nextItem.color)
+        ? nextItem.color
+        : nextItemProject && VALID_COLORS.includes(nextItemProject.color)
+          ? nextItemProject.color
+          : DEFAULT_SLOT_COLORS[slot],
+      source: nextItem.source,
+      dailyId: null,
+      projectId: nextItem.projectId || null,
+      pocketId: nextItem.pocketId || null,
+      resonance: nextItem.resonance ? { ...nextItem.resonance } : null,
+      createdAt: new Date().toISOString(),
+    };
+  }
+
+  _pickAutoPullDrawerIndex({
+    mode = "any",
+    completedNote = null,
+    unlockedIds = new Set(),
+  } = {}) {
+    if (mode === "off" || this.drawer.length === 0) return -1;
+
+    const projectId = completedNote?.projectId || null;
+    const pocketId = completedNote?.pocketId || null;
+    const isReady = (candidate) => !this._isWaitingResonance(candidate);
+
+    let nextIndex = -1;
+
+    if (projectId) {
+      if (pocketId) {
+        nextIndex = this.drawer.findIndex(
+          (candidate) =>
+            candidate.projectId === projectId &&
+            candidate.pocketId === pocketId &&
+            isReady(candidate),
+        );
+      }
+      if (nextIndex === -1 && unlockedIds.size > 0) {
+        nextIndex = this.drawer.findIndex(
+          (candidate) =>
+            candidate.projectId === projectId &&
+            unlockedIds.has(candidate.id) &&
+            isReady(candidate),
+        );
+      }
+      if (nextIndex === -1) {
+        nextIndex = this.drawer.findIndex(
+          (candidate) =>
+            candidate.projectId === projectId && isReady(candidate),
+        );
+      }
+    }
+
+    if (mode === "same-project") {
+      return nextIndex;
+    }
+
+    if (nextIndex === -1 && unlockedIds.size > 0) {
+      nextIndex = this.drawer.findIndex(
+        (candidate) => unlockedIds.has(candidate.id) && isReady(candidate),
+      );
+    }
+    if (nextIndex === -1) {
+      nextIndex = this.drawer.findIndex((candidate) => isReady(candidate));
+    }
+
+    return nextIndex;
+  }
+
+  _buildNextSuggestions({
+    completedNote = null,
+    unlockedIds = new Set(),
+    limit = 3,
+  } = {}) {
+    const safeLimit = Math.max(0, Number(limit) || 0);
+    if (safeLimit === 0 || this.drawer.length === 0) return [];
+
+    const readyItems = this.drawer.filter(
+      (item) => !this._isWaitingResonance(item),
+    );
+    if (readyItems.length === 0) return [];
+
+    const picked = [];
+    const seenIds = new Set();
+    const tryPick = (candidate, suggestReason) => {
+      if (!candidate || seenIds.has(candidate.id) || picked.length >= safeLimit) {
+        return false;
+      }
+      seenIds.add(candidate.id);
+      picked.push({
+        ...this._enrichDrawerItem(candidate),
+        suggestReason,
+      });
+      return true;
+    };
+
+    const completedProjectId = completedNote?.projectId || null;
+    const completedPocketId = completedNote?.pocketId || null;
+
+    // 1. Just-unlocked resonance step(s) from this completion.
+    if (unlockedIds && unlockedIds.size > 0) {
+      const firstUnlocked =
+        (completedProjectId &&
+          readyItems.find(
+            (item) =>
+              unlockedIds.has(item.id) &&
+              item.projectId === completedProjectId,
+          )) ||
+        readyItems.find((item) => unlockedIds.has(item.id));
+      if (firstUnlocked) tryPick(firstUnlocked, "unlocked");
+    }
+
+    // 2. Same project (preferring same pocket first) to continue current flow.
+    if (completedProjectId && picked.length < safeLimit) {
+      const samePocketItem = completedPocketId
+        ? readyItems.find(
+            (item) =>
+              !seenIds.has(item.id) &&
+              item.projectId === completedProjectId &&
+              item.pocketId === completedPocketId,
+          )
+        : null;
+      const sameProjectItem =
+        samePocketItem ||
+        readyItems.find(
+          (item) =>
+            !seenIds.has(item.id) && item.projectId === completedProjectId,
+        );
+      if (sameProjectItem) tryPick(sameProjectItem, "same-project");
+    }
+
+    // 3. First step of other active projects (preferring projects not currently on the line).
+    if (picked.length < safeLimit) {
+      const onRopeProjectIds = new Set(
+        this.notes.map((note) => note.projectId).filter(Boolean),
+      );
+      const otherProjects = this.projects
+        .filter(
+          (project) =>
+            project.status === "active" && project.id !== completedProjectId,
+        )
+        .sort((a, b) => {
+          const aOnRope = onRopeProjectIds.has(a.id) ? 1 : 0;
+          const bOnRope = onRopeProjectIds.has(b.id) ? 1 : 0;
+          return aOnRope - bOnRope;
+        });
+
+      for (const project of otherProjects) {
+        if (picked.length >= safeLimit) break;
+        const firstForProject = readyItems.find(
+          (item) => !seenIds.has(item.id) && item.projectId === project.id,
+        );
+        if (firstForProject) tryPick(firstForProject, "other-project");
+      }
+    }
+
+    // 4. Most recent loose slip (reverse order: newest first, never oldest stale debt).
+    const looseReversed = [];
+    for (let cursor = readyItems.length - 1; cursor >= 0; cursor -= 1) {
+      if (!readyItems[cursor].projectId) {
+        looseReversed.push(readyItems[cursor]);
+      }
+    }
+    if (picked.length < safeLimit && looseReversed.length > 0) {
+      const newestLoose = looseReversed.find((item) => !seenIds.has(item.id));
+      if (newestLoose) tryPick(newestLoose, "recent-loose");
+    }
+
+    // Backfill remaining slots up to limit if fewer tiers matched:
+    // additional unlocked -> same-project steps -> newer loose slips -> remaining project items.
+    if (picked.length < safeLimit && unlockedIds && unlockedIds.size > 0) {
+      for (const item of readyItems) {
+        if (picked.length >= safeLimit) break;
+        if (unlockedIds.has(item.id)) tryPick(item, "unlocked");
+      }
+    }
+    if (picked.length < safeLimit && completedProjectId) {
+      for (const item of readyItems) {
+        if (picked.length >= safeLimit) break;
+        if (item.projectId === completedProjectId) {
+          tryPick(item, "same-project");
+        }
+      }
+    }
+    if (picked.length < safeLimit) {
+      for (const item of looseReversed) {
+        if (picked.length >= safeLimit) break;
+        tryPick(item, "recent-loose");
+      }
+    }
+    if (picked.length < safeLimit) {
+      for (const item of readyItems) {
+        if (picked.length >= safeLimit) break;
+        tryPick(item, item.projectId ? "other-project" : "recent-loose");
+      }
+    }
+
+    return picked;
   }
 
   _computeResonanceMeta(entry) {

@@ -143,20 +143,67 @@
               <span id="drawer-meta" class="case-meta">主线 0/4 格 · 候补 00 步</span>
               <span class="case-subtitle">四格并行上限 · 格内可添并行牌袋，成对信物悬停共鸣</span>
             </div>
-            <button
-              id="drawer-close"
-              class="case-close"
-              type="button"
-              aria-label="推回木匣"
-              title="推回木匣 (Esc)"
-            >
-              <svg viewBox="0 0 14 14" width="13" height="13" fill="none" aria-hidden="true">
-                <path d="M3.5 8.5L7 5l3.5 3.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
-              </svg>
-            </button>
+            <div class="case-head-controls">
+              <div
+                id="auto-pull-switch"
+                class="case-pull-switch"
+                role="group"
+                aria-label="干完后补位方式"
+              >
+                <span class="case-pull-label">干完后：</span>
+                <button
+                  type="button"
+                  class="case-pull-option is-active"
+                  data-auto-pull-mode="off"
+                  aria-pressed="true"
+                  title="干完后先留出空夹子，列出 2~3 张顺手推荐让你自己挑"
+                >
+                  留空自己挑
+                </button>
+                <button
+                  type="button"
+                  class="case-pull-option"
+                  data-auto-pull-mode="same-project"
+                  aria-pressed="false"
+                  title="干完后自动挂上同一条主线的下一步，绝不跨主线乱抓"
+                >
+                  自动接同主线
+                </button>
+              </div>
+              <button
+                id="drawer-close"
+                class="case-close"
+                type="button"
+                aria-label="推回木匣"
+                title="推回木匣 (Esc)"
+              >
+                <svg viewBox="0 0 14 14" width="13" height="13" fill="none" aria-hidden="true">
+                  <path d="M3.5 8.5L7 5l3.5 3.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+                </svg>
+              </button>
+            </div>
           </header>
 
           <div id="deck-bays" class="deck-bays" role="region" aria-label="四格主线与散笺牌堆盘"></div>
+
+          <div
+            id="case-undo-bar"
+            class="case-undo-bar"
+            role="status"
+            aria-live="polite"
+            aria-hidden="true"
+            hidden
+          >
+            <span class="case-undo-dot" aria-hidden="true"></span>
+            <span id="case-undo-text" class="case-undo-text"></span>
+            <button
+              id="case-undo-btn"
+              class="case-undo-btn"
+              type="button"
+            >
+              撤销
+            </button>
+          </div>
 
           <button id="drawer-lip" class="drawer-lip" type="button" aria-label="推回主线木匣" title="点击推回木匣">
             <span class="drawer-brass-bar" aria-hidden="true"></span>
@@ -255,6 +302,12 @@
             </p>
             <p id="reminder-sub" class="reminder-sub" hidden></p>
           </div>
+          <button
+            id="reminder-action"
+            class="reminder-action"
+            type="button"
+            hidden
+          ></button>
         </div>
       </div>
 

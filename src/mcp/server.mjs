@@ -161,7 +161,7 @@ const TOOLS = [
   {
     name: "focus_complete_note",
     description:
-      "完成一张便签：从晾衣绳取下并写入完成历史，释放一个空位。Complete a note by id or slot, freeing a slot and recording history.",
+      "完成一张便签：从晾衣绳取下并写入完成历史，释放一个空位。可选 autoPull 控制补位方式（off 留空自己挑 / same-project 仅续同主线 / any 自动补位）。Complete a note by id or slot, freeing a slot and recording history.",
     inputSchema: {
       type: "object",
       properties: {
@@ -169,6 +169,14 @@ const TOOLS = [
           anyOf: [{ type: "string", minLength: 1 }, { type: "integer", enum: [1, 2, 3] }],
           description:
             "便签 id（如 note_ab12cd34）或空位号 1/2/3。Note id or slot number.",
+        },
+        autoPull: {
+          anyOf: [
+            { type: "boolean" },
+            { type: "string", enum: ["off", "same-project", "any"] },
+          ],
+          description:
+            "可选补位策略：false/\"off\" 留空并返回 suggestions；\"same-project\" 仅续同主线非阻塞项；true/\"any\" 自动拉取非阻塞项。",
         },
       },
       required: ["target"],
@@ -311,6 +319,29 @@ const TOOLS = [
         },
       },
       required: [],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "focus_drawer_complete",
+    description:
+      "在木匣（暂存抽屉）内直接标记某事项完成（action=complete，默认）或撤销刚才的直接完成（action=undo）：直接写入/撤回完成历史并更新合符解锁，不占用晾衣绳 3 个位置、不触发自动补位。Directly complete an item inside the drawer without hanging it on the clothesline, or undo a recent direct completion.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        id: {
+          type: "string",
+          minLength: 1,
+          description: "暂存抽屉事项 id（如 drawer_ab12cd34）。Drawer item id.",
+        },
+        action: {
+          type: "string",
+          enum: ["complete", "undo"],
+          default: "complete",
+          description: "complete 直接完成（默认）| undo 撤销回木匣原位。",
+        },
+      },
+      required: ["id"],
       additionalProperties: false,
     },
   },
@@ -738,13 +769,19 @@ async function executeTool(name, args) {
           error: "target 必填：便签 id 或 slot 1/2/3",
         };
       }
+      const body =
+        args.autoPull === undefined ? undefined : { autoPull: args.autoPull };
       return withFallback(
         () =>
           requestApi(
             `/api/notes/${encodeURIComponent(String(args.target))}/complete`,
-            { method: "POST" },
+            { method: "POST", body },
           ),
-        () => getStore().completeNote(args.target),
+        () =>
+          getStore().completeNote(
+            args.target,
+            args.autoPull === undefined ? {} : { autoPull: args.autoPull },
+          ),
       );
     }
 
@@ -823,6 +860,44 @@ async function executeTool(name, args) {
       return withFallback(
         () => requestApi(pathname, { method: "POST", body: payload }),
         () => getStore().pullFromDrawer(id, payload),
+      );
+    }
+
+    case "focus_drawer_complete": {
+      if (args.id === undefined || args.id === null || String(args.id).trim() === "") {
+        return {
+          ok: false,
+          status: 400,
+          code: "INVALID_INPUT",
+          error: "id 必填：木匣事项 id",
+        };
+      }
+      const action = args.action === undefined ? "complete" : args.action;
+      if (!["complete", "undo"].includes(action)) {
+        return {
+          ok: false,
+          status: 400,
+          code: "INVALID_INPUT",
+          error: "action 必须是 complete 或 undo",
+        };
+      }
+      const cleanId = String(args.id).trim();
+      if (action === "undo") {
+        return withFallback(
+          () =>
+            requestApi(
+              `/api/drawer/${encodeURIComponent(cleanId)}/uncomplete`,
+              { method: "POST" },
+            ),
+          () => getStore().uncompleteDrawerItem(cleanId),
+        );
+      }
+      return withFallback(
+        () =>
+          requestApi(`/api/drawer/${encodeURIComponent(cleanId)}/complete`, {
+            method: "POST",
+          }),
+        () => getStore().completeDrawerItem(cleanId),
       );
     }
 

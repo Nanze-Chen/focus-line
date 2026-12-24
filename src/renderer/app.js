@@ -34,6 +34,7 @@
   const pill = document.getElementById("reminder-pill");
   const pillMain = document.getElementById("reminder-main");
   const pillSub = document.getElementById("reminder-sub");
+  const reminderAction = document.getElementById("reminder-action");
   const srStatus = document.getElementById("sr-status");
   const previewBar = document.getElementById("preview-bar");
   const toggleButton = document.getElementById("btn-toggle");
@@ -51,6 +52,10 @@
   const drawerBackdrop = document.getElementById("drawer-backdrop");
   const drawerMeta = document.getElementById("drawer-meta");
   const deckBays = document.getElementById("deck-bays");
+  const autoPullSwitch = document.getElementById("auto-pull-switch");
+  const caseUndoBar = document.getElementById("case-undo-bar");
+  const caseUndoText = document.getElementById("case-undo-text");
+  const caseUndoBtn = document.getElementById("case-undo-btn");
   const dailyTrigger = document.getElementById("daily-trigger");
   const dailyBadge = document.getElementById("daily-badge");
   const dailyDrawer = document.getElementById("daily-drawer");
@@ -169,6 +174,20 @@
   let composerPosting = false;
   let lastInteractive = null;
   let reminderTimer = null;
+  let currentReminderAction = null;
+  let caseUndoTimer = null;
+  let pendingDrawerUndo = null;
+  let lastCompletionContext = null;
+  const AUTO_PULL_STORAGE_KEY = "focus-line:auto-pull-mode";
+  const CASE_UNDO_DURATION_MS = 3200;
+  let autoPullMode = (() => {
+    try {
+      const saved = window.localStorage?.getItem(AUTO_PULL_STORAGE_KEY);
+      return saved === "same-project" ? "same-project" : "off";
+    } catch {
+      return "off";
+    }
+  })();
   let timestampTimer = null;
   let sse = null;
   let sseReconnectTimer = null;
@@ -234,6 +253,165 @@
     apiBase = /^https?:$/.test(window.location.protocol)
       ? window.location.origin
       : `http://127.0.0.1:${configPort}`;
+  }
+
+  function syncAutoPullSwitchUi() {
+    if (!autoPullSwitch) return;
+    for (const btn of autoPullSwitch.querySelectorAll("[data-auto-pull-mode]")) {
+      const active = btn.dataset.autoPullMode === autoPullMode;
+      btn.classList.toggle("is-active", active);
+      btn.setAttribute("aria-pressed", active ? "true" : "false");
+    }
+  }
+
+  function setAutoPullMode(nextMode, { announceChange = false } = {}) {
+    const normalized = nextMode === "same-project" ? "same-project" : "off";
+    autoPullMode = normalized;
+    try {
+      window.localStorage?.setItem(AUTO_PULL_STORAGE_KEY, normalized);
+    } catch {
+      // Ignore storage write errors in private/sandboxed contexts.
+    }
+    syncAutoPullSwitchUi();
+    if (announceChange) {
+      announce(
+        normalized === "same-project"
+          ? "已切到「干完后：自动接同主线」，完成步骤后会自动挂上同一条主线的下一步。"
+          : "已切到「干完后：留空自己挑」，完成便签后先留出空夹子并展示顺手推荐。",
+      );
+    }
+  }
+
+  function isDrawerItemWaiting(item) {
+    if (!item || !item.resonance || item.resonance.role !== "awaits") {
+      return false;
+    }
+    return item.resonanceStatus !== "unlocked";
+  }
+
+  function computeSuggestionsForSlot(slot, limit = 3) {
+    const safeLimit = Math.max(0, Number(limit) || 0);
+    const items = drawerModel.items || [];
+    if (safeLimit === 0 || items.length === 0) return [];
+
+    const readyItems = items.filter((item) => !isDrawerItemWaiting(item));
+    if (readyItems.length === 0) return [];
+
+    const context =
+      lastCompletionContext &&
+      (lastCompletionContext.slot === slot || !lastCompletionContext.slot)
+        ? lastCompletionContext
+        : null;
+    const completedProjectId = context?.projectId || "";
+    const completedPocketId = context?.pocketId || "";
+    const unlockedIds = new Set(context?.unlockedIds || []);
+
+    const picked = [];
+    const seenIds = new Set();
+    const tryPick = (candidate, suggestReason) => {
+      if (!candidate || seenIds.has(candidate.id) || picked.length >= safeLimit) {
+        return false;
+      }
+      seenIds.add(candidate.id);
+      picked.push({ ...candidate, suggestReason });
+      return true;
+    };
+
+    // 1. Just-unlocked resonance step.
+    if (unlockedIds.size > 0) {
+      const firstUnlocked =
+        (completedProjectId &&
+          readyItems.find(
+            (item) =>
+              unlockedIds.has(item.id) &&
+              (item.projectId || "") === completedProjectId,
+          )) ||
+        readyItems.find((item) => unlockedIds.has(item.id));
+      if (firstUnlocked) tryPick(firstUnlocked, "unlocked");
+    }
+
+    // 2. Same project (preferring same pocket first).
+    if (completedProjectId && picked.length < safeLimit) {
+      const samePocket = completedPocketId
+        ? readyItems.find(
+            (item) =>
+              !seenIds.has(item.id) &&
+              (item.projectId || "") === completedProjectId &&
+              (item.pocketId || "") === completedPocketId,
+          )
+        : null;
+      const sameProj =
+        samePocket ||
+        readyItems.find(
+          (item) =>
+            !seenIds.has(item.id) &&
+            (item.projectId || "") === completedProjectId,
+        );
+      if (sameProj) tryPick(sameProj, "same-project");
+    }
+
+    // 3. First step of other active projects (preferring projects not currently on the rope).
+    if (picked.length < safeLimit) {
+      const onRopeProjectIds = new Set(
+        (model.notes || []).map((note) => note.projectId).filter(Boolean),
+      );
+      const otherProjects = activeProjects()
+        .filter((project) => project.id !== completedProjectId)
+        .sort((a, b) => {
+          const aOnRope = onRopeProjectIds.has(a.id) ? 1 : 0;
+          const bOnRope = onRopeProjectIds.has(b.id) ? 1 : 0;
+          return aOnRope - bOnRope;
+        });
+      for (const project of otherProjects) {
+        if (picked.length >= safeLimit) break;
+        const firstStep = readyItems.find(
+          (item) => !seenIds.has(item.id) && item.projectId === project.id,
+        );
+        if (firstStep) tryPick(firstStep, "other-project");
+      }
+    }
+
+    // 4. Most recent loose slip (reverse order: newest first, never oldest stale debt).
+    const looseReversed = [];
+    for (let cursor = readyItems.length - 1; cursor >= 0; cursor -= 1) {
+      if (!readyItems[cursor].projectId) {
+        looseReversed.push(readyItems[cursor]);
+      }
+    }
+    if (picked.length < safeLimit && looseReversed.length > 0) {
+      const newestLoose = looseReversed.find((item) => !seenIds.has(item.id));
+      if (newestLoose) tryPick(newestLoose, "recent-loose");
+    }
+
+    // Backfill remaining slots up to limit if fewer tiers matched.
+    if (picked.length < safeLimit && unlockedIds.size > 0) {
+      for (const item of readyItems) {
+        if (picked.length >= safeLimit) break;
+        if (unlockedIds.has(item.id)) tryPick(item, "unlocked");
+      }
+    }
+    if (picked.length < safeLimit && completedProjectId) {
+      for (const item of readyItems) {
+        if (picked.length >= safeLimit) break;
+        if ((item.projectId || "") === completedProjectId) {
+          tryPick(item, "same-project");
+        }
+      }
+    }
+    if (picked.length < safeLimit) {
+      for (const item of looseReversed) {
+        if (picked.length >= safeLimit) break;
+        tryPick(item, "recent-loose");
+      }
+    }
+    if (picked.length < safeLimit) {
+      for (const item of readyItems) {
+        if (picked.length >= safeLimit) break;
+        tryPick(item, item.projectId ? "other-project" : "recent-loose");
+      }
+    }
+
+    return picked;
   }
 
   // ---------------------------------------------------------------------------
@@ -447,6 +625,7 @@
         mount: el.querySelector(".card-mount"),
         noteEl: null,
         ghostEl: null,
+        ghostSig: "",
         composerEl: null,
       };
       slotRecords.set(config.slot, record);
@@ -770,19 +949,102 @@
     }
   }
 
-  function createGhostElement(record) {
-    const ghost = document.createElement("button");
-    ghost.type = "button";
-    ghost.className = "ghost-slot";
+  function computeGhostSignature(slot, suggestions) {
+    const pickSig = suggestions
+      .map(
+        (item) =>
+          `${item.id}:${item.title}:${item.projectColor || item.color || ""}:${item.suggestReason || ""}`,
+      )
+      .join("|");
+    return `${slot}::${drawerModel.count}::${pickSig}`;
+  }
+
+  function createGhostElement(record, precomputedSuggestions = null) {
+    const suggestions =
+      precomputedSuggestions || computeSuggestionsForSlot(record.slot, 3);
+
+    if (suggestions.length === 0 && drawerModel.count === 0) {
+      const ghost = document.createElement("button");
+      ghost.type = "button";
+      ghost.className = "ghost-slot";
+      ghost.dataset.slot = String(record.slot);
+      ghost.setAttribute(
+        "aria-label",
+        `第 ${record.slot} 号空位，夹上一张专注便签`,
+      );
+      ghost.innerHTML = `
+        <span class="ghost-label">${pad(record.slot)} · 空位</span>
+        <span class="ghost-hint">+ 夹上一张最细的下一步</span>
+        <span class="ghost-whisper">坐下就能动手的具体小事</span>
+      `;
+      return ghost;
+    }
+
+    const ghost = document.createElement("div");
+    ghost.className = "ghost-slot ghost-slot--with-picks";
     ghost.dataset.slot = String(record.slot);
+    ghost.setAttribute("role", "region");
     ghost.setAttribute(
       "aria-label",
-      `第 ${record.slot} 号空位，夹上一张专注便签`,
+      suggestions.length > 0
+        ? `第 ${record.slot} 号空夹子，可选顺手推荐或手写新便签`
+        : `第 ${record.slot} 号空夹子`,
     );
+
+    const picksMarkup =
+      suggestions.length > 0
+        ? `<div class="ghost-picks" role="list">
+            ${suggestions
+              .map((item) => {
+                const dotColor = VALID_COLORS.has(item.projectColor)
+                  ? item.projectColor
+                  : VALID_COLORS.has(item.color)
+                    ? item.color
+                    : "cream";
+                const isUnlocked = item.suggestReason === "unlocked";
+                const contextHint = item.projectTitle
+                  ? `${item.projectTitle}${item.pocketTitle ? " / " + item.pocketTitle : ""}：${item.title}`
+                  : `散笺：${item.title}`;
+                return `
+                  <button
+                    type="button"
+                    class="ghost-pick${isUnlocked ? " is-unlocked" : ""}"
+                    data-ghost-pull="${escapeHtml(item.id)}"
+                    data-slot="${record.slot}"
+                    title="点一下挂入 ${pad(record.slot)} 号夹 · ${escapeHtml(contextHint)}"
+                    aria-label="把「${escapeHtml(item.title)}」挂入第 ${record.slot} 号空夹"
+                  >
+                    <span class="tab-color-dot ghost-pick-dot" data-color="${escapeHtml(dotColor)}"></span>
+                    <span class="ghost-pick-title">${escapeHtml(item.title)}</span>
+                    ${isUnlocked ? '<span class="ghost-pick-tag">已解锁</span>' : ""}
+                  </button>
+                `;
+              })
+              .join("")}
+          </div>`
+        : `<p class="ghost-waiting-note">木匣里的事项还在等前序步骤解锁</p>`;
+
     ghost.innerHTML = `
-      <span class="ghost-label">${pad(record.slot)} · 空位</span>
-      <span class="ghost-hint">+ 夹上一张最细的下一步</span>
-      <span class="ghost-whisper">坐下就能动手的具体小事</span>
+      <div class="ghost-head">
+        <span class="ghost-label">${pad(record.slot)} · 空夹</span>
+        <span class="ghost-pick-caption">${suggestions.length > 0 ? "顺手挑一件" : "留白喘口气"}</span>
+      </div>
+      ${picksMarkup}
+      <div class="ghost-foot">
+        <button
+          type="button"
+          class="ghost-foot-btn"
+          data-ghost-compose="${record.slot}"
+          aria-label="在第 ${record.slot} 号空位手写一张新便签"
+        >手写新便签</button>
+        <span class="ghost-foot-sep" aria-hidden="true">·</span>
+        <button
+          type="button"
+          class="ghost-foot-btn"
+          data-ghost-open-drawer="${record.slot}"
+          aria-label="打开主线木匣自己翻看"
+        >打开木匣</button>
+      </div>
     `;
     return ghost;
   }
@@ -1147,11 +1409,30 @@
 
   function ensureGhost(record) {
     if (composerSlot === record.slot) return;
-    if (record.ghostEl && record.ghostEl.isConnected) return;
     if (record.noteEl) return;
-    const ghost = createGhostElement(record);
+    const suggestions = computeSuggestionsForSlot(record.slot, 3);
+    const nextSig = computeGhostSignature(record.slot, suggestions);
+    if (
+      record.ghostEl &&
+      record.ghostEl.isConnected &&
+      record.ghostSig === nextSig
+    ) {
+      return;
+    }
+    const prevTransform = record.ghostEl?.style.transform || "";
+    const ghost = createGhostElement(record, suggestions);
+    if (prevTransform) ghost.style.transform = prevTransform;
     record.ghostEl = ghost;
+    record.ghostSig = nextSig;
     record.mount.replaceChildren(ghost);
+  }
+
+  function refreshGhostSlots() {
+    for (const record of slotRecords.values()) {
+      if (!record.noteEl && composerSlot !== record.slot) {
+        ensureGhost(record);
+      }
+    }
   }
 
   function playEntryAnimations(record) {
@@ -1189,6 +1470,7 @@
       record.composerEl = composer;
       record.noteEl = null;
       record.ghostEl = null;
+      record.ghostSig = "";
       record.mount.replaceChildren(composer);
       return;
     }
@@ -1208,6 +1490,7 @@
       const noteElement = createNoteElement(note);
       record.noteEl = noteElement;
       record.ghostEl = null;
+      record.ghostSig = "";
       record.mount.replaceChildren(noteElement);
       // Returning from an in-place edit: swap the paper back quietly instead of
       // replaying the full drop-in animation for a note that never left.
@@ -1888,6 +2171,14 @@
     pullButton.setAttribute("title", "挂到晾衣绳上");
     pullButton.setAttribute("aria-label", `挂上「${item.title}」`);
 
+    const completeButton = document.createElement("button");
+    completeButton.type = "button";
+    completeButton.className = "drawer-action drawer-action--complete";
+    completeButton.dataset.drawerComplete = item.id;
+    completeButton.innerHTML = `<svg viewBox="0 0 11 11" width="11" height="11" fill="none" aria-hidden="true" focusable="false"><path d="M2.2 5.7l2.2 2.2 4.4-4.6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg><span>完成</span>`;
+    completeButton.setAttribute("title", "直接完成（不上绳）");
+    completeButton.setAttribute("aria-label", `直接完成「${item.title}」`);
+
     const removeButton = document.createElement("button");
     removeButton.type = "button";
     removeButton.className = "drawer-action drawer-action--remove";
@@ -1896,7 +2187,7 @@
     removeButton.setAttribute("title", "从纸匣移除");
     removeButton.setAttribute("aria-label", `从暂存纸匣移除「${item.title}」`);
 
-    actions.append(pullButton, removeButton);
+    actions.append(pullButton, completeButton, removeButton);
     slot.append(sourceEl, actions);
     element.append(number, copy, slot);
     return element;
@@ -2020,6 +2311,7 @@
           : activeCount >= 4,
     };
     renderDeckBays();
+    refreshGhostSlots();
     syncOpenComposerProjects();
     return true;
   }
@@ -2426,7 +2718,15 @@
     pull.title = "挂到晾衣绳上";
     pull.setAttribute("aria-label", `挂上「${item.title}」`);
 
-    foot.append(pull);
+    const directDone = document.createElement("button");
+    directDone.type = "button";
+    directDone.className = "deck-card-action deck-card-action--complete";
+    directDone.dataset.drawerComplete = item.id;
+    directDone.innerHTML = `<svg viewBox="0 0 11 11" width="10" height="10" fill="none" aria-hidden="true" focusable="false"><path d="M2.2 5.7l2.2 2.2 4.4-4.6" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"/></svg><span>完成</span>`;
+    directDone.title = "直接完成（不上绳、不触发补位）";
+    directDone.setAttribute("aria-label", `直接完成「${item.title}」`);
+
+    foot.append(pull, directDone);
     foot.append(
       createMicroAction("印", "toggleStamp", item.id, `为「${item.title}」落信物印`),
     );
@@ -2558,7 +2858,15 @@
       pull.title = "挂到晾衣绳上";
       pull.setAttribute("aria-label", `挂上「${item.title}」`);
 
-      actions.append(pull);
+      const directDone = document.createElement("button");
+      directDone.type = "button";
+      directDone.className = "bay-fanned-action bay-fanned-action--complete";
+      directDone.dataset.drawerComplete = item.id;
+      directDone.innerHTML = `<svg viewBox="0 0 10 10" width="8.5" height="8.5" fill="none" aria-hidden="true" focusable="false"><path d="M1.9 5.2l2 2 4.2-4.4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg><span>完成</span>`;
+      directDone.title = "直接完成（不上绳、不触发补位）";
+      directDone.setAttribute("aria-label", `直接完成「${item.title}」`);
+
+      actions.append(pull, directDone);
       const stamp = document.createElement("button");
       stamp.type = "button";
       stamp.className = "bay-fanned-action";
@@ -2841,6 +3149,14 @@
     pull.title = "挂到晾衣绳上";
     pull.setAttribute("aria-label", `挂上「${item.title}」`);
 
+    const directDone = document.createElement("button");
+    directDone.type = "button";
+    directDone.className = "pocket-card-action pocket-card-action--complete";
+    directDone.dataset.drawerComplete = item.id;
+    directDone.innerHTML = `<svg viewBox="0 0 10 10" width="8.5" height="8.5" fill="none" aria-hidden="true" focusable="false"><path d="M1.9 5.2l2 2 4.2-4.4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg><span>完成</span>`;
+    directDone.title = "直接完成（不上绳、不触发补位）";
+    directDone.setAttribute("aria-label", `直接完成「${item.title}」`);
+
     const stamp = document.createElement("button");
     stamp.type = "button";
     stamp.className = "pocket-card-action pocket-card-action--stamp";
@@ -2865,7 +3181,7 @@
     remove.title = "从木匣移除这一步";
     remove.setAttribute("aria-label", `从木匣移除「${item.title}」`);
 
-    actions.append(pull, stamp, move, remove);
+    actions.append(pull, directDone, stamp, move, remove);
     bar.append(actions);
     card.append(bar);
     if (
@@ -3433,6 +3749,7 @@
         : items.length;
     drawerModel = { items, count };
     renderDeckBays();
+    refreshGhostSlots();
     updateDrawerBadge();
     return true;
   }
@@ -3800,7 +4117,7 @@
     }
   }
 
-  async function pullDrawerItem(item, button) {
+  async function pullDrawerItem(item, button, preferredSlot = null) {
     if (!item || (button && button.dataset.busy === "1")) return;
     if (button) {
       button.dataset.busy = "1";
@@ -3808,9 +4125,15 @@
     }
 
     try {
+      const body =
+        Number.isInteger(preferredSlot) &&
+        preferredSlot >= 1 &&
+        preferredSlot <= MAX_SLOTS
+          ? { slot: preferredSlot }
+          : {};
       const result = await apiRequest(
         `/api/drawer/${encodeURIComponent(item.id)}/pull`,
-        { method: "POST", body: {} },
+        { method: "POST", body },
       );
 
       if (
@@ -3823,6 +4146,14 @@
 
       if (!result.response.ok || !result.data.ok) {
         throw new Error(result.data.error || `挂上失败（HTTP ${result.status}）`);
+      }
+
+      if (
+        lastCompletionContext &&
+        (lastCompletionContext.slot === result.data.note?.slot ||
+          lastCompletionContext.slot === preferredSlot)
+      ) {
+        lastCompletionContext = null;
       }
 
       await refreshNotes();
@@ -3847,6 +4178,115 @@
         delete button.dataset.busy;
         button.disabled = false;
       }
+    }
+  }
+
+  function showCaseUndoBar(item, extraNote = "") {
+    if (!caseUndoBar || !item) return;
+    pendingDrawerUndo = { id: item.id, title: item.title };
+    if (caseUndoText) {
+      caseUndoText.textContent = `已完成「${item.title}」${extraNote ? ` · ${extraNote}` : ""}`;
+    }
+    caseUndoBar.hidden = false;
+    caseUndoBar.classList.add("is-visible");
+    caseUndoBar.setAttribute("aria-hidden", "false");
+    if (caseUndoBtn) {
+      caseUndoBtn.disabled = false;
+      caseUndoBtn.setAttribute("aria-label", `撤销完成「${item.title}」`);
+    }
+    if (caseUndoTimer) window.clearTimeout(caseUndoTimer);
+    caseUndoTimer = window.setTimeout(() => {
+      caseUndoTimer = null;
+      if (!destroyed) hideCaseUndoBar();
+    }, CASE_UNDO_DURATION_MS);
+  }
+
+  function hideCaseUndoBar() {
+    if (caseUndoTimer) {
+      window.clearTimeout(caseUndoTimer);
+      caseUndoTimer = null;
+    }
+    pendingDrawerUndo = null;
+    if (!caseUndoBar) return;
+    caseUndoBar.classList.remove("is-visible");
+    caseUndoBar.setAttribute("aria-hidden", "true");
+    caseUndoBar.hidden = true;
+  }
+
+  async function completeDrawerItemInCase(item, button) {
+    if (!item || (button && button.dataset.busy === "1")) return;
+    if (button) {
+      button.dataset.busy = "1";
+      button.disabled = true;
+    }
+    const cardEl = button?.closest(
+      ".deck-top-card, .pocket-top-card, .bay-fanned-item, .drawer-item",
+    );
+    if (cardEl) cardEl.classList.add("is-completing");
+
+    if (!reduceMotion && cardEl) {
+      await sleep(120);
+    }
+
+    try {
+      const result = await apiRequest(
+        `/api/drawer/${encodeURIComponent(item.id)}/complete`,
+        { method: "POST", body: {} },
+      );
+      if (!result.response.ok || !result.data.ok) {
+        throw new Error(result.data.error || `完成失败（HTTP ${result.status}）`);
+      }
+
+      const unlockedItems = Array.isArray(result.data.unlockedItems)
+        ? result.data.unlockedItems
+        : [];
+      const unlockHint =
+        unlockedItems.length > 0 && unlockedItems[0]?.title
+          ? `✦「${unlockedItems[0].title}」已解锁`
+          : "";
+
+      await Promise.all([refreshDrawer(), refreshProjects()]);
+      showCaseUndoBar(item, unlockHint);
+      announce(
+        `已在木匣直接完成「${item.title}」，3 秒内可点撤销。${unlockHint}`,
+      );
+    } catch (error) {
+      if (cardEl && cardEl.isConnected) {
+        cardEl.classList.remove("is-completing");
+      }
+      announce(`木匣直接完成失败：${error.message}`);
+      await refreshDrawer();
+    } finally {
+      if (!destroyed && button && button.isConnected) {
+        delete button.dataset.busy;
+        button.disabled = false;
+      }
+    }
+  }
+
+  async function undoCompleteDrawerItem() {
+    if (!pendingDrawerUndo || !caseUndoBtn || caseUndoBtn.disabled) return;
+    const target = { ...pendingDrawerUndo };
+    caseUndoBtn.disabled = true;
+    if (caseUndoTimer) {
+      window.clearTimeout(caseUndoTimer);
+      caseUndoTimer = null;
+    }
+    try {
+      const result = await apiRequest(
+        `/api/drawer/${encodeURIComponent(target.id)}/uncomplete`,
+        { method: "POST", body: {} },
+      );
+      if (!result.response.ok || !result.data.ok) {
+        throw new Error(result.data.error || `撤销失败（HTTP ${result.status}）`);
+      }
+      hideCaseUndoBar();
+      await Promise.all([refreshDrawer(), refreshProjects()]);
+      announce(`已撤销完成，「${target.title}」已放回木匣原位。`);
+    } catch (error) {
+      hideCaseUndoBar();
+      announce(`撤销失败：${error.message}`);
+      await refreshDrawer();
     }
   }
 
@@ -4287,7 +4727,7 @@
     try {
       const result = await apiRequest(
         `/api/daily/${encodeURIComponent(item.id)}/check`,
-        { method: "POST", body: { status } },
+        { method: "POST", body: { status, autoPull: autoPullMode } },
       );
       if (!result.response.ok || !result.data.ok) {
         throw new Error(result.data.error || `落定失败（HTTP ${result.status}）`);
@@ -4410,6 +4850,31 @@
   // Actions
   // ---------------------------------------------------------------------------
 
+  async function parkAutoPulledNote(pulledNote) {
+    if (!pulledNote || !pulledNote.id) return;
+    hideReminder();
+    try {
+      const result = await apiRequest(
+        `/api/notes/${encodeURIComponent(pulledNote.id)}/park`,
+        { method: "POST", body: {} },
+      );
+      if (!result.response.ok || !result.data.ok) {
+        throw new Error(result.data.error || `放回失败（HTTP ${result.status}）`);
+      }
+      lastCompletionContext = {
+        slot: pulledNote.slot,
+        projectId: pulledNote.projectId || "",
+        pocketId: pulledNote.pocketId || "",
+        unlockedIds: [],
+      };
+      await Promise.all([refreshNotes(), refreshDrawer(), refreshProjects()]);
+      announce(`已将「${pulledNote.title}」放回木匣，留出空夹子。`);
+    } catch (error) {
+      announce(`放回木匣失败：${error.message}`);
+      await Promise.all([refreshNotes(), refreshDrawer()]);
+    }
+  }
+
   async function completeNote(note, noteElement) {
     if (!note || !noteElement || noteElement.dataset.busy === "1") return;
     noteElement.dataset.busy = "1";
@@ -4424,7 +4889,7 @@
     try {
       const result = await apiRequest(
         `/api/notes/${encodeURIComponent(note.id)}/complete`,
-        { method: "POST" },
+        { method: "POST", body: { autoPull: autoPullMode } },
       );
       if (!result.response.ok || !result.data.ok) {
         throw new Error(result.data.error || `完成失败（HTTP ${result.status}）`);
@@ -4439,11 +4904,30 @@
         ? result.data.unlockedItems
         : [];
 
+      lastCompletionContext = autoPulledNote
+        ? null
+        : {
+            slot: note.slot,
+            projectId: note.projectId || "",
+            pocketId: note.pocketId || "",
+            unlockedIds: unlockedItems
+              .map((entry) => entry?.id)
+              .filter(Boolean),
+          };
+
       await Promise.all([
         refreshNotes(),
         refreshDrawer(),
         refreshProjects(),
       ]);
+
+      const parkBackAction = autoPulledNote
+        ? {
+            label: "放回留空",
+            ariaLabel: `把自动续上的「${autoPulledNote.title}」放回木匣留空`,
+            onClick: () => parkAutoPulledNote(autoPulledNote),
+          }
+        : null;
 
       if (unlockedItems.length > 0) {
         const unlocked = unlockedItems[0] || {};
@@ -4457,8 +4941,11 @@
           unlockedToken
             ? `✦〔${unlockedToken}〕已备 · 合符信物亮了`
             : "✦ 合符信物已备",
-          `「${unlockedTitle}」正等着这一步 · 可移入并行牌袋或直接挂上晾衣绳`,
+          autoPulledNote
+            ? `已自动续上「${autoPulledNote.title}」· 不想现在做可点右侧放回`
+            : `「${unlockedTitle}」已解锁并置顶在空夹推荐里，点一下即可挂上`,
           5600,
+          parkBackAction,
         );
         pill?.classList.add("reminder-pill--gold");
         announce(
@@ -4466,16 +4953,17 @@
         );
       } else if (autoPulledNote) {
         showCalmReminder(
-          `已完成「${note.title}」· 已从暂存抽屉拉出「${autoPulledNote.title}」补位`,
+          `已完成「${note.title}」· 已自动续上同主线「${autoPulledNote.title}」`,
           exhaustedProject
             ? `「${exhaustedProject.title}」已走完当前微步 · 稍后可在纸匣续上下一步`
             : drawerCount && drawerCount > 0
-              ? `抽屉里还剩 ${drawerCount} 条待办`
-              : "暂存抽屉已清空",
-          4400,
+              ? `木匣还剩 ${drawerCount} 条待办 · 临时不想做可点右侧放回`
+              : "木匣同主线候补已全部挂上",
+          5200,
+          parkBackAction,
         );
         announce(
-          `「${note.title}」已完成，已从暂存抽屉拉出「${autoPulledNote.title}」补位。`,
+          `「${note.title}」已完成，已自动续上同主线「${autoPulledNote.title}」。`,
         );
       } else {
         if (exhaustedProject) {
@@ -4855,11 +5343,39 @@
   // Full-capacity feedback
   // ---------------------------------------------------------------------------
 
-  function showCalmReminder(mainText, subText = "", durationMs = 4200) {
+  function setReminderAction(actionConfig = null) {
+    currentReminderAction =
+      actionConfig && typeof actionConfig.onClick === "function"
+        ? actionConfig.onClick
+        : null;
+    if (!reminderAction) return;
+    if (currentReminderAction && actionConfig.label) {
+      reminderAction.textContent = actionConfig.label;
+      reminderAction.hidden = false;
+      reminderAction.disabled = false;
+      reminderAction.setAttribute(
+        "aria-label",
+        actionConfig.ariaLabel || actionConfig.label,
+      );
+      pill?.classList.add("has-action");
+    } else {
+      reminderAction.hidden = true;
+      reminderAction.textContent = "";
+      pill?.classList.remove("has-action");
+    }
+  }
+
+  function showCalmReminder(
+    mainText,
+    subText = "",
+    durationMs = 4200,
+    actionConfig = null,
+  ) {
     if (!pill) return;
     pill.classList.remove("reminder-pill--above-case");
     pill.classList.remove("reminder-pill--gold");
     pill.classList.add("reminder-pill--calm");
+    setReminderAction(actionConfig);
     if (pillMain) pillMain.textContent = mainText;
     if (pillSub) {
       if (subText) {
@@ -4884,6 +5400,7 @@
 
   function hideReminder() {
     if (!pill) return;
+    setReminderAction(null);
     pill.classList.remove("is-visible");
     pill.classList.remove("reminder-pill--calm");
     pill.classList.remove("reminder-pill--above-case");
@@ -4945,6 +5462,7 @@
 
     setOpenState(true);
     if (!isElectron) manualPreviewClosed = false;
+    setReminderAction(null);
     pill.classList.remove("reminder-pill--calm");
     pill.classList.remove("reminder-pill--above-case");
     pill.classList.remove("reminder-pill--gold");
@@ -4994,6 +5512,7 @@
 
     setOpenState(true);
     if (!isElectron) manualPreviewClosed = false;
+    setReminderAction(null);
     pill?.classList.remove("reminder-pill--calm");
     pill?.classList.remove("reminder-pill--gold");
     pill?.classList.add("reminder-pill--above-case");
@@ -5397,7 +5916,7 @@
     }
     return Boolean(
       target.closest(
-        ".note, .ghost-slot, .composer, .top-handle, .composer-close, .composer-submit, .drawer-trigger, .holding-drawer, .daily-trigger, .daily-drawer, #rope-grip",
+        ".note, .ghost-slot, .composer, .top-handle, .composer-close, .composer-submit, .drawer-trigger, .holding-drawer, .daily-trigger, .daily-drawer, .reminder-pill.has-action, #rope-grip",
       ),
     );
   }
@@ -5495,7 +6014,7 @@
     const overUi = Boolean(
       event.target instanceof Element &&
         event.target.closest(
-          "#preview-bar, #inspector, .composer, .note, .ghost-slot, .top-handle, .drawer-trigger, .holding-drawer, .daily-trigger, .daily-drawer",
+          "#preview-bar, #inspector, .composer, .note, .ghost-slot, .top-handle, .drawer-trigger, .holding-drawer, .daily-trigger, .daily-drawer, .reminder-pill.has-action",
         ),
     );
     const insideDropZone =
@@ -5735,6 +6254,24 @@
       else if (isDrawerOpen) closeDrawer();
     });
 
+    autoPullSwitch?.addEventListener("click", (event) => {
+      const target = event.target instanceof Element ? event.target : null;
+      const option = target?.closest("[data-auto-pull-mode]");
+      if (!option) return;
+      setAutoPullMode(option.dataset.autoPullMode, { announceChange: true });
+    });
+
+    caseUndoBtn?.addEventListener("click", () => {
+      void undoCompleteDrawerItem();
+    });
+
+    reminderAction?.addEventListener("click", () => {
+      const handler = currentReminderAction;
+      if (typeof handler === "function") {
+        void handler();
+      }
+    });
+
     deckBays?.addEventListener("click", (event) => {
       const target = event.target instanceof Element ? event.target : null;
       if (!target) return;
@@ -5950,6 +6487,16 @@
           (candidate) => candidate.id === pullButton.dataset.drawerPull,
         );
         if (item) void pullDrawerItem(item, pullButton);
+        return;
+      }
+
+      const completeDrawerBtn = target.closest("[data-drawer-complete]");
+      if (completeDrawerBtn) {
+        const item = drawerModel.items.find(
+          (candidate) =>
+            candidate.id === completeDrawerBtn.dataset.drawerComplete,
+        );
+        if (item) void completeDrawerItemInCase(item, completeDrawerBtn);
         return;
       }
 
@@ -6260,6 +6807,35 @@
         return;
       }
 
+      const ghostPullBtn = target.closest("[data-ghost-pull]");
+      if (ghostPullBtn) {
+        const item = drawerModel.items.find(
+          (candidate) => candidate.id === ghostPullBtn.dataset.ghostPull,
+        );
+        const preferredSlot = Number(ghostPullBtn.dataset.slot);
+        if (item) {
+          void pullDrawerItem(
+            item,
+            ghostPullBtn,
+            Number.isInteger(preferredSlot) ? preferredSlot : null,
+          );
+        }
+        return;
+      }
+
+      const ghostDrawerBtn = target.closest("[data-ghost-open-drawer]");
+      if (ghostDrawerBtn) {
+        openDrawer();
+        return;
+      }
+
+      const ghostComposeBtn = target.closest("[data-ghost-compose]");
+      if (ghostComposeBtn) {
+        const slot = Number(ghostComposeBtn.dataset.ghostCompose);
+        openComposer(slotRecords.get(slot));
+        return;
+      }
+
       const ghost = target.closest(".ghost-slot");
       if (ghost) {
         const slot = Number(ghost.dataset.slot);
@@ -6469,6 +7045,7 @@
 
   async function bootstrap() {
     applyMode();
+    syncAutoPullSwitchUi();
     buildSlots();
     bindUi();
     renderAllSlots();
@@ -6526,6 +7103,9 @@
     if (reminderTimer) window.clearTimeout(reminderTimer);
     reminderTimer = null;
 
+    if (caseUndoTimer) window.clearTimeout(caseUndoTimer);
+    caseUndoTimer = null;
+
     if (previewDwellTimer) window.clearTimeout(previewDwellTimer);
     previewDwellTimer = null;
 
@@ -6565,6 +7145,8 @@
       activeResonanceKey,
       activeStampTarget,
       activeMoveDrawerId,
+      autoPullMode,
+      pendingDrawerUndo,
       draftKeys: [...bayDrafts.keys()],
       viewport: {
         width: window.innerWidth,

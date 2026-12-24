@@ -43,6 +43,8 @@ const STORE_EVENTS = [
   "note_updated",
   "limit_rejected",
   "drawer_updated",
+  "drawer_completed",
+  "drawer_uncompleted",
   "note_parked",
   "daily_updated",
   "projects_updated",
@@ -448,12 +450,16 @@ function buildSchema({ host, port }) {
         method: "POST",
         path: "/api/notes/:idOrSlot/complete",
         description:
-          "完成便签：从晾衣绳取下并写入完成历史。若暂存抽屉非空且 autoPull !== false，会自动把抽屉最前面的便签补到刚空出的同一 slot。",
+          "完成便签：从晾衣绳取下并写入完成历史。autoPull 支持 boolean 或 \"off\" | \"same-project\" | \"any\"（默认 \"any\"，桌面端默认传 \"off\" 留空并在 suggestions 返回最多 3 张非阻塞智能推荐候选签）。",
         request: {
           contentType: "application/json",
-          body: { autoPull: true },
+          body: { autoPull: "off" },
         },
-        statuses: { 200: "NOTE_COMPLETED", 404: "NOTE_NOT_FOUND" },
+        statuses: {
+          200: "NOTE_COMPLETED",
+          400: "INVALID_INPUT",
+          404: "NOTE_NOT_FOUND",
+        },
       },
       {
         method: "DELETE",
@@ -518,6 +524,31 @@ function buildSchema({ host, port }) {
         path: "/api/drawer/:id",
         description: "从暂存抽屉移除一件事。",
         statuses: { 200: "DRAWER_REMOVED", 404: "DRAWER_ITEM_NOT_FOUND" },
+      },
+      {
+        method: "POST",
+        path: "/api/drawer/:id/complete",
+        description:
+          "在木匣内直接标记某事项已完成：移出暂存抽屉、记入完成历史、解锁关联的合符信物步骤，且不占用晾衣绳 3 个位置、不触发自动补位。",
+        statuses: { 200: "DRAWER_COMPLETED", 404: "DRAWER_ITEM_NOT_FOUND" },
+      },
+      {
+        method: "POST",
+        path: "/api/drawer/:id/uncomplete",
+        description:
+          "撤销木匣内刚才的直接完成操作：从完成历史撤回并放回木匣原来的位置。",
+        statuses: { 200: "DRAWER_UNCOMPLETED", 404: "DRAWER_UNDO_NOT_FOUND" },
+      },
+      {
+        method: "GET",
+        path: "/api/suggestions",
+        description:
+          "返回最多 limit（默认 3）张空夹位顺手推荐候选签（自动过滤 waiting 阻塞项，优先刚解锁信物、同主线同牌袋、其他未上绳主线首步、最新散笺）。",
+        query: {
+          projectId: { type: "string" },
+          pocketId: { type: "string" },
+          limit: { type: "integer", default: 3, minimum: 1, maximum: 12 },
+        },
       },
       {
         method: "POST",
@@ -1590,6 +1621,47 @@ export function createApiServer({
       if (method !== "POST") return methodNotAllowed(res, "POST");
       const body = await readJsonBody(req);
       const result = await store.pullFromDrawer(null, body);
+      sendJson(res, result.status || (result.ok ? 200 : 400), result);
+      return;
+    }
+
+    if (pathname === "/api/suggestions") {
+      if (method !== "GET") return methodNotAllowed(res, "GET");
+      const projectId = url.searchParams.get("projectId") || null;
+      const pocketId = url.searchParams.get("pocketId") || null;
+      const rawUnlocked = url.searchParams.get("unlockedIds") || "";
+      const unlockedIds = rawUnlocked
+        .split(",")
+        .map((entry) => entry.trim())
+        .filter(Boolean);
+      const rawLimit = url.searchParams.get("limit");
+      const limit = rawLimit === null ? 3 : Number.parseInt(rawLimit, 10);
+      sendJson(
+        res,
+        200,
+        await store.suggestNext({ projectId, pocketId, unlockedIds, limit }),
+      );
+      return;
+    }
+
+    const drawerCompleteMatch = pathname.match(
+      /^\/api\/drawer\/([^/]+)\/complete$/,
+    );
+    if (drawerCompleteMatch) {
+      if (method !== "POST") return methodNotAllowed(res, "POST");
+      await readJsonBody(req);
+      const result = await store.completeDrawerItem(drawerCompleteMatch[1]);
+      sendJson(res, result.status || (result.ok ? 200 : 400), result);
+      return;
+    }
+
+    const drawerUncompleteMatch = pathname.match(
+      /^\/api\/drawer\/([^/]+)\/uncomplete$/,
+    );
+    if (drawerUncompleteMatch) {
+      if (method !== "POST") return methodNotAllowed(res, "POST");
+      await readJsonBody(req);
+      const result = await store.uncompleteDrawerItem(drawerUncompleteMatch[1]);
       sendJson(res, result.status || (result.ok ? 200 : 400), result);
       return;
     }
