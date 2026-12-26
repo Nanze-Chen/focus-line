@@ -24,6 +24,7 @@ const {
   dialog,
   ipcMain,
   nativeImage,
+  powerMonitor,
   screen,
   shell,
 } = require("electron");
@@ -56,6 +57,7 @@ let triggerSince = 0;
 let triggerActive = false;
 let graceDeadline = 0;
 let displayBounds = { x: 0, y: 0, width: 1220, height: 900 };
+let displayWorkArea = { x: 0, y: 0, width: 1220, height: 900 };
 let preferredDisplayId = null;
 let dragOffset = null;
 let quitting = false;
@@ -82,6 +84,8 @@ const overlayState = {
 };
 
 let lastStateSignature = "";
+let currentSyncStatus = { enabled: false, state: "disabled", offline: false };
+let syncStatusHandler = null;
 
 // ---------------------------------------------------------------------------
 // Small helpers
@@ -152,13 +156,14 @@ function savePreferences() {
   }
 }
 
-function computeWindowFrame(bounds) {
-  const width = Math.min(bounds.width, 1220);
+function computeWindowFrame(bounds, workArea = bounds) {
+  const anchor = process.platform === "darwin" && workArea ? workArea : bounds;
+  const width = Math.min(anchor.width, 1220);
   return {
     width,
     height: WINDOW_HEIGHT,
-    x: Math.round(bounds.x + (bounds.width - width) / 2),
-    y: bounds.y,
+    x: Math.round(anchor.x + (anchor.width - width) / 2),
+    y: anchor.y,
   };
 }
 
@@ -166,7 +171,8 @@ function windowFrame() {
   const display = screen.getAllDisplays().find(d => d.id === preferredDisplayId)
     ?? screen.getPrimaryDisplay();
   displayBounds = display.bounds;
-  return computeWindowFrame(displayBounds);
+  displayWorkArea = display.workArea || display.bounds;
+  return computeWindowFrame(displayBounds, displayWorkArea);
 }
 
 function isWindowUsable() {
@@ -391,12 +397,22 @@ async function setupBackend() {
   }
 
   attachStoreListeners();
+  attachSyncListeners();
 
   try {
     const initial = await store.listNotes();
     if (initial && Number.isInteger(initial.count)) setCount(initial.count);
   } catch (error) {
     console.error(`[Focus-Line] Could not read notes: ${error?.message || error}`);
+  }
+
+  if (api && api.syncManager) {
+    try {
+      currentSyncStatus = await api.syncManager.getStatus();
+      rebuildTrayMenu();
+    } catch {
+      // Ignore sync status preload errors.
+    }
   }
 
   // When another process owns the port, keep the tray count in step with it.
@@ -485,6 +501,14 @@ function attachStoreListeners() {
     sendState(true);
   };
 
+  const onSyncApplied = (payload = {}) => {
+    const count = noteCountFromPayload(payload);
+    if (count !== null) setCount(count);
+    overlayState.reason = "sync_applied";
+    overlayState.payload = { state: payload.state };
+    sendState(true);
+  };
+
   storeHandlers = [
     ["note_added", onAdded],
     ["limit_rejected", onRejected],
@@ -492,10 +516,46 @@ function attachStoreListeners() {
     ["note_removed", onRemoved],
     ["note_updated", onUpdated],
     ["note_parked", onParked],
+    ["sync_applied", onSyncApplied],
   ];
 
   for (const [eventName, handler] of storeHandlers) {
     store.on(eventName, handler);
+  }
+}
+
+function attachSyncListeners() {
+  if (!api || !api.syncManager) return;
+  syncStatusHandler = (status) => {
+    if (status && typeof status === "object") {
+      currentSyncStatus = status;
+      rebuildTrayMenu();
+    }
+  };
+  api.syncManager.on("status", syncStatusHandler);
+}
+
+function detachSyncListeners() {
+  if (api && api.syncManager && syncStatusHandler) {
+    api.syncManager.off("status", syncStatusHandler);
+  }
+  syncStatusHandler = null;
+}
+
+async function triggerManualSyncFromTray() {
+  try {
+    if (api && api.syncManager) {
+      await api.syncManager.syncNow({ reason: "tray_manual" });
+      return;
+    }
+    await fetch(`http://127.0.0.1:${targetPort}/api/sync`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ reason: "tray_manual" }),
+      signal: AbortSignal.timeout(30000),
+    });
+  } catch (error) {
+    console.warn(`[Focus-Line] Manual sync failed: ${error?.message || error}`);
   }
 }
 
@@ -764,8 +824,9 @@ function pollCursor() {
   if (!isWindowUsable() || quitting) return;
 
   const bounds = displayBounds;
+  const workArea = displayWorkArea || bounds;
 
-  const winBounds = computeWindowFrame(bounds);
+  const winBounds = computeWindowFrame(bounds, workArea);
 
   let point;
   try {
@@ -784,11 +845,15 @@ function pollCursor() {
     return;
   }
 
-  const inTrigger =
-    point.y >= bounds.y &&
-    point.y <= bounds.y + 4 &&
+  const inHorizontalTrigger =
     point.x >= winBounds.x + EDGE_INSET &&
     point.x <= winBounds.x + winBounds.width - EDGE_INSET;
+  const inVerticalTrigger =
+    (point.y >= bounds.y && point.y <= bounds.y + 4) ||
+    (process.platform === "darwin" &&
+      point.y >= workArea.y &&
+      point.y <= workArea.y + 5);
+  const inTrigger = inHorizontalTrigger && inVerticalTrigger;
 
   if (inTrigger) {
     if (!triggerActive) {
@@ -805,7 +870,7 @@ function pollCursor() {
 
   const insideDropZone =
     point.y >= bounds.y &&
-    point.y <= bounds.y + DROP_ZONE_HEIGHT &&
+    point.y <= winBounds.y + DROP_ZONE_HEIGHT &&
     point.x >= winBounds.x &&
     point.x <= winBounds.x + winBounds.width;
 
@@ -1030,7 +1095,8 @@ function buildTrayPng() {
 function createTrayIcon() {
   try {
     const png = buildTrayPng();
-    const image = nativeImage.createFromBuffer(png, { scaleFactor: 1 });
+    const scaleFactor = process.platform === "darwin" ? 2 : 1;
+    const image = nativeImage.createFromBuffer(png, { scaleFactor });
     if (!image.isEmpty()) return image;
   } catch (error) {
     console.warn(`[Focus-Line] Could not draw tray icon: ${error?.message || error}`);
@@ -1042,11 +1108,34 @@ function rebuildTrayMenu() {
   if (!tray) return;
 
   const count = Math.min(3, Math.max(0, currentCount));
+  const syncStateLabel = !currentSyncStatus?.enabled
+    ? "未启用"
+    : currentSyncStatus.state === "syncing"
+      ? "正在同步…"
+      : currentSyncStatus.offline || currentSyncStatus.state === "offline"
+        ? "离线暂存中（联网自动同步）"
+        : currentSyncStatus.state === "error"
+          ? "同步异常"
+          : "已同步";
   const template = [
     {
       label: `当前专注便签：${count}/3`,
       enabled: false,
     },
+    {
+      label: `跨设备私有同步：${syncStateLabel}`,
+      enabled: false,
+    },
+    ...(currentSyncStatus?.enabled
+      ? [
+          {
+            label: "立即同步跨设备数据",
+            click: () => {
+              void triggerManualSyncFromTray();
+            },
+          },
+        ]
+      : []),
     { type: "separator" },
     {
       label: "拉下晾衣绳看看",
@@ -1209,6 +1298,7 @@ async function shutdown() {
   }
 
   cleanupScreenListeners();
+  detachSyncListeners();
   detachStoreListeners();
 
   if (tray) {
@@ -1299,6 +1389,16 @@ async function bootstrap() {
   if (quitting || shutdownStarted) return;
   createTray();
   startCursorWatcher();
+
+  try {
+    powerMonitor.on("resume", () => {
+      if (!quitting && api && api.syncManager && currentSyncStatus?.enabled) {
+        void api.syncManager.syncNow({ reason: "system_resume" });
+      }
+    });
+  } catch {
+    // Ignore powerMonitor registration failures on headless environments.
+  }
 
   if (pendingSecondInstance) {
     pendingSecondInstance = false;

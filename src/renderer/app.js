@@ -6167,6 +6167,35 @@
       }
     });
 
+    sse.addEventListener("sync_applied", (event) => {
+      const data = parseEventData(event);
+      if (!data) {
+        void Promise.all([
+          refreshNotes(),
+          refreshDrawer(),
+          refreshProjects(),
+          refreshDaily(),
+        ]);
+        return;
+      }
+      if (!applyPayloadState(data)) void refreshNotes();
+      if (!applyDrawerPayload(data)) void refreshDrawer();
+      if (data.projects && !applyProjects(data.projects)) {
+        void refreshProjects();
+      }
+      if (data.daily && !applyDaily(data.daily)) {
+        void refreshDaily();
+      }
+      const overflowCount = Number(data.meta?.overflowToDrawerCount) || 0;
+      if (overflowCount > 0) {
+        showCalmReminder(
+          "已同步合并另一台设备的便签",
+          `绳上只留最新 3 张，多出的 ${overflowCount} 张已温柔收进木匣顶部`,
+          4600,
+        );
+      }
+    });
+
     sse.addEventListener("limit_rejected", (event) => {
       const data = parseEventData(event);
       if (!data) return;
@@ -6990,6 +7019,13 @@
     window.addEventListener("resize", () => {
       measureScene();
       updateReminderPosition();
+    });
+
+    window.addEventListener("online", () => {
+      void apiRequest("/api/sync", {
+        method: "POST",
+        body: { reason: "renderer_online" },
+      }).catch(() => {});
     });
 
     toggleButton?.addEventListener("click", () => {

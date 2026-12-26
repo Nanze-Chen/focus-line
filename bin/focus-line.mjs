@@ -18,6 +18,7 @@ import {
   VALID_COLORS,
   formatSnapshotMarkdown,
 } from "../src/core/store.mjs";
+import { FocusSyncManager } from "../src/core/sync.mjs";
 import { createApiServer } from "../src/server/api.mjs";
 
 const CLI_PROJECT_ROOT = path.resolve(
@@ -76,6 +77,10 @@ const USAGE = `Focus-Line 晾衣绳专注便签 CLI
   snapshot restore <file> --into <dir>
                             从快照 JSON 或 Bug 单 Markdown 提取并还原数据到隔离目录
   snapshot serve <file>     一键从 Bug 单快照拉起隔离复现预览页（/preview）
+  sync [now]                立即执行跨设备私有数据拉取、智能合并与推送
+  sync status               查看跨设备私有同步状态（远端仓库、在线/离线、最近同步）
+  sync init                 初始化或接入跨设备私有 Git 同步数据仓库
+  sync pause | resume       暂停或恢复后台自动同步
   peek                      触发桌面晾衣绳预览
   history                   查看最近的完成历史
   help                      显示本帮助
@@ -130,6 +135,13 @@ snapshot 选项:
   --out <file>              同时落盘写入文件（.md 写 Markdown，其他写 JSON）
   --into <dir>              restore 目标隔离数据目录（默认拒绝覆盖主 data/）
   --force-live              显式允许 restore 覆盖默认 data/ 目录
+
+sync init 选项:
+  --remote <url>            指定私有 Git 数据仓库 URL（严禁传入公开代码仓）
+  --repo <owner/name>       通过 gh 检查或自动新建私有数据仓（默认 <gh账号>/focus-line-sync-data）
+  --branch <name>           同步分支名（默认 main）
+  --device <name>           当前设备标识（默认系统主机名）
+  --no-create               若远端私有仓库不存在，不自动创建
 
 全局选项:
   --json                    输出结构化 JSON
@@ -577,7 +589,11 @@ function parseHistoryArgs(args) {
   return { limit };
 }
 
-async function httpJson(port, pathname, { method = "GET", body } = {}) {
+async function httpJson(
+  port,
+  pathname,
+  { method = "GET", body, timeoutMs = HTTP_TIMEOUT_MS } = {},
+) {
   const headers = {};
   if (body !== undefined) {
     headers["Content-Type"] = "application/json";
@@ -587,7 +603,7 @@ async function httpJson(port, pathname, { method = "GET", body } = {}) {
     method,
     headers,
     body: body === undefined ? undefined : JSON.stringify(body),
-    signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
+    signal: AbortSignal.timeout(timeoutMs),
   });
 
   const text = await response.text();
@@ -1665,6 +1681,188 @@ function parseSnapshotExportArgs(args) {
   return parsed;
 }
 
+async function isLocalSyncApiReachable(options) {
+  if (options.dataDir && !options.portExplicit) return false;
+  try {
+    const probe = await httpJson(options.port, "/api/sync/status", {
+      timeoutMs: 450,
+    });
+    return Boolean(probe && probe.code !== "NOT_FOUND");
+  } catch {
+    return false;
+  }
+}
+
+function parseSyncInitArgs(args) {
+  const out = {
+    remoteUrl: undefined,
+    repo: undefined,
+    branch: undefined,
+    deviceName: undefined,
+    createPrivate: true,
+  };
+
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index];
+    if (arg === "--no-create") {
+      out.createPrivate = false;
+      continue;
+    }
+    const eqIdx = arg.indexOf("=");
+    const key =
+      arg.startsWith("--") && arg.length > 2
+        ? arg.slice(2, eqIdx === -1 ? undefined : eqIdx)
+        : null;
+    if (key && ["remote", "repo", "branch", "device"].includes(key)) {
+      const val =
+        eqIdx === -1
+          ? readOptionValue(args, ++index, `--${key}`)
+          : arg.slice(eqIdx + 1);
+      if (key === "remote") out.remoteUrl = val.trim();
+      else if (key === "repo") out.repo = val.trim();
+      else if (key === "branch") out.branch = val.trim();
+      else if (key === "device") out.deviceName = val.trim();
+      continue;
+    }
+    throw new CliError(`未知 sync init 参数：${arg}`);
+  }
+
+  return out;
+}
+
+function formatSyncStatus(status) {
+  if (!status.ok) return errorText(status);
+  const stateLabelMap = {
+    disabled: "未启用",
+    idle: "待命",
+    syncing: "同步中",
+    synced: "已同步",
+    offline: "离线暂存中（联网后自动合并推送）",
+    error: "异常",
+  };
+  const lines = [
+    `Focus-Line 跨设备私有同步状态：${stateLabelMap[status.state] || status.state}`,
+    `  自动同步：${status.enabled ? "已开启" : "已关闭"}`,
+    `  当前设备：${status.deviceName || "unknown"}`,
+    `  数据目录：${status.dataDir || ""}`,
+    `  私有远端：${status.remoteUrl || "（尚未配置）"} (${status.branch || "main"})`,
+    `  本地提交：${status.headCommit ? status.headCommit.slice(0, 8) : "（尚未提交）"} · 远端提交：${status.remoteCommit ? status.remoteCommit.slice(0, 8) : "（未知）"}`,
+    `  待推改动：${status.pendingLocalChanges ? "是" : "否"} · 最近同步：${status.lastSyncedAt || "尚未完成在线同步"}`,
+  ];
+  if (status.lastMergeSummary) {
+    const s = status.lastMergeSummary;
+    lines.push(
+      `  最近合并：绳上 ${s.notesCount}/3 · 木匣 ${s.drawerCount} · 历史 ${s.historyCount}${s.overflowToDrawerCount > 0 ? `（其中 ${s.overflowToDrawerCount} 张超额便签已温柔收进木匣）` : ""}`,
+    );
+  }
+  if (status.lastError) {
+    lines.push(`  状态提示：${status.lastError}`);
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+function formatSyncResult(result) {
+  if (!result.ok) return errorText(result);
+  if (result.offline || result.code === "SYNC_OFFLINE_DEGRADED") {
+    return [
+      `当前处于离线模式：本地便签已安全提交到隔离数据仓（${result.headCommit ? result.headCommit.slice(0, 8) : "local"}）。`,
+      `  提示：${result.message || "网络恢复后将自动拉取远端并智能合并推送。"}`,
+      "",
+    ].join("\n");
+  }
+
+  const actionTextMap = {
+    SYNC_UP_TO_DATE: "跨设备数据已是最新，无需重复推送。",
+    SYNC_PUSHED_INITIAL: "已完成私有同步仓首次初始化并推送当前数据。",
+    SYNC_PUSHED: "已将本机最新改动推送到私有同步数据仓。",
+    SYNC_PULLED: "已从私有同步数据仓拉取另一台设备的最新进展。",
+    SYNC_MERGED_AND_PUSHED: "已完成双端离线改动智能结构化合并并同步到私有数据仓。",
+  };
+  const headline = actionTextMap[result.code] || "跨设备同步完成。";
+  const lines = [headline];
+  if (result.remoteUrl) {
+    lines.push(`  私有远端：${result.remoteUrl} (${result.branch || "main"})`);
+  }
+  if (result.headCommit) {
+    lines.push(`  当前提交：${result.headCommit.slice(0, 8)} · 时间：${result.lastSyncedAt || ""}`);
+  }
+  if (result.summary) {
+    const s = result.summary;
+    lines.push(
+      `  合并摘要：绳上 ${s.notesCount}/3 · 木匣 ${s.drawerCount} · 历史 ${s.historyCount} · 主线 ${s.projectsCount} · 日课 ${s.dailyCount}`,
+    );
+    if (s.overflowToDrawerCount > 0) {
+      lines.push(
+        `  温柔守护：双端合并超出 3 张专注上限，多出的 ${s.overflowToDrawerCount} 张（${(s.overflowTitles || []).join("、")}）已收进木匣顶部，零丢失。`,
+      );
+    }
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+async function runSync(options, args) {
+  const sub = args[0] && !args[0].startsWith("--") ? args[0] : "now";
+  const rest = args[0] && !args[0].startsWith("--") ? args.slice(1) : args;
+  const apiOnline = await isLocalSyncApiReachable(options);
+
+  if (sub === "status") {
+    if (rest.length > 0) throw new CliError("sync status 不接受额外参数");
+    const result = apiOnline
+      ? await httpJson(options.port, "/api/sync/status", { timeoutMs: 3000 })
+      : await new FocusSyncManager({ store: localStore(options) }).getStatus();
+    return { result, human: formatSyncStatus(result) };
+  }
+
+  if (sub === "init") {
+    const initInput = parseSyncInitArgs(rest);
+    const result = apiOnline
+      ? await httpJson(options.port, "/api/sync/init", {
+          method: "POST",
+          body: initInput,
+          timeoutMs: 45_000,
+        })
+      : await new FocusSyncManager({ store: localStore(options) }).initSync(
+          initInput,
+        );
+    return { result, human: formatSyncResult(result) };
+  }
+
+  if (sub === "pause" || sub === "resume") {
+    if (rest.length > 0) throw new CliError(`sync ${sub} 不接受额外参数`);
+    const enabled = sub === "resume";
+    const result = apiOnline
+      ? await httpJson(options.port, "/api/sync/toggle", {
+          method: "POST",
+          body: { enabled },
+          timeoutMs: 45_000,
+        })
+      : await new FocusSyncManager({ store: localStore(options) }).setEnabled(
+          enabled,
+        );
+    const human =
+      sub === "pause" ? formatSyncStatus(result) : formatSyncResult(result);
+    return { result, human };
+  }
+
+  if (sub === "now") {
+    if (rest.length > 0) throw new CliError("sync [now] 不接受额外参数");
+    const result = apiOnline
+      ? await httpJson(options.port, "/api/sync", {
+          method: "POST",
+          body: { reason: "cli" },
+          timeoutMs: 45_000,
+        })
+      : await new FocusSyncManager({ store: localStore(options) }).syncNow({
+          reason: "cli",
+        });
+    return { result, human: formatSyncResult(result) };
+  }
+
+  throw new CliError(
+    `未知 sync 子命令：${sub}（支持：now | status | init | pause | resume）`,
+  );
+}
+
 function parseSnapshotRestoreArgs(args) {
   let sourceFile = null;
   let intoDir = null;
@@ -1926,6 +2124,8 @@ async function dispatch(options) {
       return runSlice(options, args);
     case "snapshot":
       return runSnapshot(options, args);
+    case "sync":
+      return runSync(options, args);
     case "history":
       return runHistory(options, args);
     case "peek":

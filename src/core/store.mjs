@@ -8,6 +8,7 @@
  * of concurrent addNote() calls is serialized and can never exceed MAX_SLOTS.
  */
 
+import { AsyncLocalStorage } from "node:async_hooks";
 import { EventEmitter } from "node:events";
 import { randomBytes } from "node:crypto";
 import { promises as fs } from "node:fs";
@@ -164,6 +165,30 @@ function normalizeLoadedResonance(raw) {
   return { token: parsed.value.token, role: parsed.value.role };
 }
 
+function normalizeLoadedFieldAt(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const out = {};
+  let hasAny = false;
+  for (const [key, val] of Object.entries(raw)) {
+    if (typeof val === "string" && Number.isFinite(Date.parse(val))) {
+      out[key] = val;
+      hasAny = true;
+    }
+  }
+  return hasAny ? out : undefined;
+}
+
+function stampFields(entity, fields, nowIso) {
+  entity.updatedAt = nowIso;
+  if (!Array.isArray(fields) || fields.length === 0) return entity;
+  const nextFieldAt = entity.fieldAt ? { ...entity.fieldAt } : {};
+  for (const field of fields) {
+    nextFieldAt[field] = nowIso;
+  }
+  entity.fieldAt = nextFieldAt;
+  return entity;
+}
+
 function normalizePockets(rawPockets) {
   if (!Array.isArray(rawPockets)) return [];
   const pockets = [];
@@ -176,26 +201,39 @@ function normalizePockets(rawPockets) {
     const title = raw.title.trim().slice(0, POCKET_TITLE_MAX);
     if (title.length === 0) continue;
     seenIds.add(id);
-    pockets.push({
+    const createdAt =
+      typeof raw.createdAt === "string"
+        ? raw.createdAt
+        : new Date().toISOString();
+    const pocket = {
       id,
       title,
-      createdAt:
-        typeof raw.createdAt === "string"
-          ? raw.createdAt
-          : new Date().toISOString(),
-    });
+      createdAt,
+      updatedAt:
+        typeof raw.updatedAt === "string" ? raw.updatedAt : createdAt,
+    };
+    const fieldAt = normalizeLoadedFieldAt(raw.fieldAt);
+    if (fieldAt) pocket.fieldAt = fieldAt;
+    pockets.push(pocket);
     if (pockets.length >= MAX_PROJECT_POCKETS) break;
   }
   return pockets;
 }
 
 function cloneProject(project) {
-  return {
+  const cloned = {
     ...project,
     pockets: Array.isArray(project.pockets)
-      ? project.pockets.map((pocket) => ({ ...pocket }))
+      ? project.pockets.map((pocket) => ({
+          ...pocket,
+          ...(pocket.fieldAt ? { fieldAt: { ...pocket.fieldAt } } : {}),
+        }))
       : [],
   };
+  if (project.fieldAt) {
+    cloned.fieldAt = { ...project.fieldAt };
+  }
+  return cloned;
 }
 
 /**
@@ -279,10 +317,14 @@ function normalizeSlot(value) {
 }
 
 function cloneNote(note) {
-  return {
+  const cloned = {
     ...note,
     resonance: note.resonance ? { ...note.resonance } : null,
   };
+  if (note.fieldAt) {
+    cloned.fieldAt = { ...note.fieldAt };
+  }
+  return cloned;
 }
 
 function toTimestamp(value) {
@@ -376,6 +418,8 @@ export class FocusStore extends EventEmitter {
     this.daily = [];
     this.projects = [];
     this._drawerUndoBuffer = new Map();
+    this._applyingRemoteSync = false;
+    this._lockStorage = new AsyncLocalStorage();
 
     this._queue = Promise.resolve();
     this._loadPromise = null;
@@ -468,12 +512,14 @@ export class FocusStore extends EventEmitter {
         ? color
         : PROJECT_COLOR_CYCLE[activeCount % PROJECT_COLOR_CYCLE.length];
 
+      const nowIso = new Date().toISOString();
       const project = {
         id: this._newProjectId(),
         title: cleanTitle,
         color: chosenColor,
         status: "active",
-        createdAt: new Date().toISOString(),
+        createdAt: nowIso,
+        updatedAt: nowIso,
         archivedAt: null,
         pockets: [],
       };
@@ -515,8 +561,10 @@ export class FocusStore extends EventEmitter {
       }
 
       const current = this.projects[index];
-      const next = { ...current };
+      const next = cloneProject(current);
       const { title, color, status } = input;
+      const nowIso = new Date().toISOString();
+      const changedFields = [];
 
       if (title !== undefined) {
         if (typeof title !== "string") {
@@ -530,6 +578,7 @@ export class FocusStore extends EventEmitter {
           return invalidInput(`title 最多 ${PROJECT_TITLE_MAX} 个字符`);
         }
         next.title = cleanTitle;
+        changedFields.push("title");
       }
 
       if (color !== undefined) {
@@ -537,6 +586,7 @@ export class FocusStore extends EventEmitter {
           return invalidInput(`color 必须是以下之一：${VALID_COLORS.join(", ")}`);
         }
         next.color = color;
+        changedFields.push("color");
       }
 
       if (status !== undefined) {
@@ -544,9 +594,11 @@ export class FocusStore extends EventEmitter {
           return invalidInput("status 必须是 active 或 archived");
         }
         next.status = status;
-        next.archivedAt =
-          status === "archived" ? new Date().toISOString() : null;
+        next.archivedAt = status === "archived" ? nowIso : null;
+        changedFields.push("status", "archivedAt");
       }
+
+      stampFields(next, changedFields, nowIso);
 
       if (current.status !== "active" && next.status === "active") {
         if (this._enrichedActiveProjects().length >= MAX_PROJECT_BAYS) {
@@ -610,11 +662,16 @@ export class FocusStore extends EventEmitter {
       }
 
       const current = this.projects[index];
-      const next = {
-        ...current,
-        status: "archived",
-        archivedAt: new Date().toISOString(),
-      };
+      const nowIso = new Date().toISOString();
+      const next = stampFields(
+        {
+          ...cloneProject(current),
+          status: "archived",
+          archivedAt: nowIso,
+        },
+        ["status", "archivedAt"],
+        nowIso,
+      );
       this.projects[index] = next;
 
       try {
@@ -747,12 +804,15 @@ export class FocusStore extends EventEmitter {
         };
       }
 
+      const nowIso = new Date().toISOString();
       const pocket = {
         id: this._newPocketId(),
         title: cleanTitle,
-        createdAt: new Date().toISOString(),
+        createdAt: nowIso,
+        updatedAt: nowIso,
       };
       project.pockets.push(pocket);
+      project.updatedAt = nowIso;
 
       try {
         await this._persistProjects();
@@ -817,8 +877,14 @@ export class FocusStore extends EventEmitter {
         return invalidInput(`牌袋「${cleanTitle}」已经存在`);
       }
 
-      const nextPocket = { ...current, title: cleanTitle };
+      const nowIso = new Date().toISOString();
+      const nextPocket = stampFields(
+        { ...current, title: cleanTitle },
+        ["title"],
+        nowIso,
+      );
       project.pockets[pocketIndex] = nextPocket;
+      project.updatedAt = nowIso;
 
       const touchedDrawer = this.drawer.filter(
         (item) => item.pocketId === current.id,
@@ -1013,27 +1079,34 @@ export class FocusStore extends EventEmitter {
 
       const nowIso = new Date().toISOString();
       const firstStep = resolvedSteps[0];
-      const activeNote = {
-        ...targetNote,
-        title: firstStep.title,
-        detail: firstStep.detail,
-        color: project.color,
-        projectId: project.id,
-        pocketId: firstStep.pocketId || null,
-        resonance: firstStep.resonance
-          ? { ...firstStep.resonance }
-          : targetNote.resonance
-            ? { ...targetNote.resonance }
-            : null,
-        dailyId: null,
-        createdAt: nowIso,
-      };
+      const activeNote = stampFields(
+        {
+          ...targetNote,
+          taskId: targetNote.taskId || targetNote.id,
+          title: firstStep.title,
+          detail: firstStep.detail,
+          color: project.color,
+          projectId: project.id,
+          pocketId: firstStep.pocketId || null,
+          resonance: firstStep.resonance
+            ? { ...firstStep.resonance }
+            : targetNote.resonance
+              ? { ...targetNote.resonance }
+              : null,
+          dailyId: null,
+          createdAt: nowIso,
+        },
+        ["title", "detail", "color", "projectId", "pocketId", "resonance"],
+        nowIso,
+      );
       this.notes[index] = activeNote;
 
       const queuedItems = [];
       for (const step of resolvedSteps.slice(1)) {
+        const itemId = this._newDrawerId();
         const item = {
-          id: this._newDrawerId(),
+          id: itemId,
+          taskId: itemId,
           title: step.title,
           detail: step.detail,
           color: project.color,
@@ -1042,6 +1115,7 @@ export class FocusStore extends EventEmitter {
           resonance: step.resonance ? { ...step.resonance } : null,
           source: targetNote.source || "manual",
           parkedAt: nowIso,
+          updatedAt: nowIso,
           reason: "",
         };
         this.drawer.push(item);
@@ -1180,18 +1254,23 @@ export class FocusStore extends EventEmitter {
       const hangFirst = source.hangFirst !== false;
       const nowIso = new Date().toISOString();
 
-      const makeDrawerItem = (step) => ({
-        id: this._newDrawerId(),
-        title: step.title,
-        detail: step.detail,
-        color: project.color,
-        projectId: project.id,
-        pocketId: step.pocketId || null,
-        resonance: step.resonance ? { ...step.resonance } : null,
-        source: sourceName,
-        parkedAt: nowIso,
-        reason: "",
-      });
+      const makeDrawerItem = (step) => {
+        const itemId = this._newDrawerId();
+        return {
+          id: itemId,
+          taskId: itemId,
+          title: step.title,
+          detail: step.detail,
+          color: project.color,
+          projectId: project.id,
+          pocketId: step.pocketId || null,
+          resonance: step.resonance ? { ...step.resonance } : null,
+          source: sourceName,
+          parkedAt: nowIso,
+          updatedAt: nowIso,
+          reason: "",
+        };
+      };
 
       let hungNote = null;
       const queuedItems = [];
@@ -1204,8 +1283,10 @@ export class FocusStore extends EventEmitter {
             ? requestedSlot
             : [1, 2, 3].find((candidate) => !usedSlots.has(candidate));
 
+        const noteId = this._newNoteId();
         hungNote = {
-          id: this._newNoteId(),
+          id: noteId,
+          taskId: noteId,
           slot: chosenSlot,
           title: resolvedSteps[0].title,
           detail: resolvedSteps[0].detail,
@@ -1218,6 +1299,7 @@ export class FocusStore extends EventEmitter {
             ? { ...resolvedSteps[0].resonance }
             : null,
           createdAt: nowIso,
+          updatedAt: nowIso,
         };
         this.notes.push(hungNote);
         this._sortNotes();
@@ -1325,12 +1407,14 @@ export class FocusStore extends EventEmitter {
           ? source.trim()
           : "manual";
 
+      const nowIso = new Date().toISOString();
       const item = {
         id: this._newDailyId(),
         title: cleanTitle,
         detail: cleanDetail,
         source: cleanSource,
-        createdAt: new Date().toISOString(),
+        createdAt: nowIso,
+        updatedAt: nowIso,
         completedDates: [],
         skippedDates: [],
       };
@@ -1411,6 +1495,12 @@ export class FocusStore extends EventEmitter {
         next.detail = cleanDetail;
       }
 
+      const nowIso = new Date().toISOString();
+      const changedFields = [];
+      if (title !== undefined) changedFields.push("title");
+      if (detail !== undefined) changedFields.push("detail");
+      stampFields(next, changedFields, nowIso);
+
       this.daily[index] = next;
 
       const linkedNotes = this.notes.filter((note) => note.dailyId === id);
@@ -1418,6 +1508,7 @@ export class FocusStore extends EventEmitter {
       for (const note of linkedNotes) {
         if (title !== undefined) note.title = next.title;
         if (detail !== undefined) note.detail = next.detail;
+        stampFields(note, changedFields, nowIso);
       }
 
       try {
@@ -1553,6 +1644,7 @@ export class FocusStore extends EventEmitter {
       }
       item.completedDates = normalizeDateList([...completedSet]);
       item.skippedDates = normalizeDateList([...skippedSet]);
+      item.updatedAt = new Date().toISOString();
 
       let hungNote = null;
       let autoPulledNote = null;
@@ -1732,15 +1824,19 @@ export class FocusStore extends EventEmitter {
           ? requestedSlot
           : [1, 2, 3].find((candidate) => !usedSlots.has(candidate));
 
+      const nowIso = new Date().toISOString();
+      const noteId = this._newNoteId();
       const note = {
-        id: this._newNoteId(),
+        id: noteId,
+        taskId: noteId,
         slot: chosenSlot,
         title: item.title,
         detail: item.detail,
         color: DEFAULT_SLOT_COLORS[chosenSlot],
         source: item.source || "daily",
         dailyId: item.id,
-        createdAt: new Date().toISOString(),
+        createdAt: nowIso,
+        updatedAt: nowIso,
       };
 
       this.notes.push(note);
@@ -1887,8 +1983,11 @@ export class FocusStore extends EventEmitter {
           ? project.color
           : null;
 
+      const nowIso = new Date().toISOString();
+      const itemId = this._newDrawerId();
       const item = {
-        id: this._newDrawerId(),
+        id: itemId,
+        taskId: itemId,
         title: cleanTitle,
         detail: cleanDetail,
         color: cleanColor,
@@ -1896,7 +1995,8 @@ export class FocusStore extends EventEmitter {
         pocketId: pocketResolution.pocketId || null,
         resonance: parsedResonance.value ?? null,
         source: cleanSource,
-        parkedAt: new Date().toISOString(),
+        parkedAt: nowIso,
+        updatedAt: nowIso,
         reason: cleanReason,
       };
 
@@ -2047,6 +2147,16 @@ export class FocusStore extends EventEmitter {
 
       const pocketChanged =
         (next.pocketId ?? null) !== (current.pocketId ?? null);
+
+      const nowIso = new Date().toISOString();
+      const changedFields = [];
+      if (title !== undefined) changedFields.push("title");
+      if (detail !== undefined) changedFields.push("detail");
+      if (color !== undefined || projectChanged) changedFields.push("color");
+      if (input.resonance !== undefined) changedFields.push("resonance");
+      if (projectChanged) changedFields.push("projectId");
+      if (pocketChanged || projectChanged) changedFields.push("pocketId");
+      stampFields(next, changedFields, nowIso);
 
       this.drawer[index] = next;
 
@@ -2291,8 +2401,10 @@ export class FocusStore extends EventEmitter {
       const removedHistory =
         historyIndex !== -1 ? this.history.splice(historyIndex, 1)[0] : null;
       const sourceEntry = buffered ? buffered.item : removedHistory;
+      const nowIso = new Date().toISOString();
       const restoredItem = this._normalizeDrawerItem({
         id: cleanId,
+        taskId: sourceEntry.taskId || cleanId,
         title: sourceEntry.title,
         detail: sourceEntry.detail || "",
         color: sourceEntry.color ?? null,
@@ -2303,7 +2415,8 @@ export class FocusStore extends EventEmitter {
         parkedAt:
           sourceEntry.parkedAt ||
           sourceEntry.createdAt ||
-          new Date().toISOString(),
+          nowIso,
+        updatedAt: nowIso,
         reason: sourceEntry.reason || "",
       });
 
@@ -2571,8 +2684,10 @@ export class FocusStore extends EventEmitter {
         id = `note_${randomBytes(4).toString("hex")}`;
       } while (this.notes.some((note) => note.id === id));
 
+      const nowIso = new Date().toISOString();
       const note = {
         id,
+        taskId: id,
         slot: chosenSlot,
         title: cleanTitle,
         detail: cleanDetail,
@@ -2585,7 +2700,8 @@ export class FocusStore extends EventEmitter {
         projectId: project ? project.id : null,
         pocketId: pocketResolution.pocketId || null,
         resonance: parsedResonance.value ?? null,
-        createdAt: new Date().toISOString(),
+        createdAt: nowIso,
+        updatedAt: nowIso,
       };
 
       this.notes.push(note);
@@ -2888,8 +3004,10 @@ export class FocusStore extends EventEmitter {
       const previousDrawer = this.drawer.map(cloneNote);
 
       const [note] = this.notes.splice(index, 1);
+      const nowIso = new Date().toISOString();
       const drawerItem = {
         id: this._newDrawerId(),
+        taskId: note.taskId || note.id,
         title: note.title,
         detail: note.detail,
         color: VALID_COLORS.includes(note.color) ? note.color : null,
@@ -2897,7 +3015,14 @@ export class FocusStore extends EventEmitter {
         pocketId: note.pocketId || null,
         resonance: note.resonance ? { ...note.resonance } : null,
         source: note.source,
-        parkedAt: new Date().toISOString(),
+        createdAt: note.createdAt || nowIso,
+        parkedAt: nowIso,
+        updatedAt: nowIso,
+        fieldAt: stampFields(
+          { fieldAt: note.fieldAt ? { ...note.fieldAt } : undefined },
+          ["placement", ...(cleanReason ? ["reason"] : [])],
+          nowIso,
+        ).fieldAt,
         reason: cleanReason,
       };
       this.drawer.push(drawerItem);
@@ -3029,8 +3154,10 @@ export class FocusStore extends EventEmitter {
           ? itemProject.color
           : DEFAULT_SLOT_COLORS[chosenSlot];
 
+      const nowIso = new Date().toISOString();
       const note = {
         id: this._newNoteId(),
+        taskId: item.taskId || item.id,
         slot: chosenSlot,
         title: item.title,
         detail: item.detail,
@@ -3040,7 +3167,13 @@ export class FocusStore extends EventEmitter {
         projectId: item.projectId || null,
         pocketId: item.pocketId || null,
         resonance: item.resonance ? { ...item.resonance } : null,
-        createdAt: new Date().toISOString(),
+        createdAt: nowIso,
+        updatedAt: nowIso,
+        fieldAt: stampFields(
+          { fieldAt: item.fieldAt ? { ...item.fieldAt } : undefined },
+          ["placement", "slot"],
+          nowIso,
+        ).fieldAt,
       };
 
       const previousNotes = this.notes.map(cloneNote);
@@ -3287,6 +3420,16 @@ export class FocusStore extends EventEmitter {
       const pocketChanged =
         (next.pocketId ?? null) !== (current.pocketId ?? null);
 
+      const nowIso = new Date().toISOString();
+      const changedFields = [];
+      if (title !== undefined) changedFields.push("title");
+      if (detail !== undefined) changedFields.push("detail");
+      if (color !== undefined || projectChanged) changedFields.push("color");
+      if (input.resonance !== undefined) changedFields.push("resonance");
+      if (projectChanged) changedFields.push("projectId");
+      if (pocketChanged || projectChanged) changedFields.push("pocketId");
+      stampFields(next, changedFields, nowIso);
+
       this.notes[index] = next;
       this._sortNotes();
 
@@ -3468,11 +3611,163 @@ export class FocusStore extends EventEmitter {
   }
 
   // ---------------------------------------------------------------------------
+  // Cross-Device Sync Atomic Seam
+  // ---------------------------------------------------------------------------
+
+  async withSyncLock(task) {
+    return this._withLock(async () => {
+      await this._ensureLoaded();
+      return task();
+    });
+  }
+
+  async exportRawData({ ensureFilesOnDisk = false } = {}) {
+    return this._withLock(async () => {
+      await this._ensureLoaded();
+      if (ensureFilesOnDisk) {
+        await fs.mkdir(this.dataDir, { recursive: true });
+        const ensureFile = async (file, persistFn) => {
+          try {
+            await fs.stat(file);
+          } catch (error) {
+            if (error.code === "ENOENT") {
+              await persistFn();
+            }
+          }
+        };
+        await Promise.all([
+          ensureFile(this.notesFile, () => this._persistNotes()),
+          ensureFile(this.drawerFile, () => this._persistDrawer()),
+          ensureFile(this.historyFile, () => this._persistHistory()),
+          ensureFile(this.projectsFile, () => this._persistProjects()),
+          ensureFile(this.dailyFile, () => this._persistDaily()),
+        ]);
+      }
+
+      return {
+        notes: this.notes.map(cloneNote),
+        drawer: this.drawer.map(cloneNote),
+        history: this.history.map(cloneNote),
+        projects: this.projects.map(cloneProject),
+        daily: this.daily.map((item) => ({
+          ...item,
+          completedDates: [...item.completedDates],
+          skippedDates: [...item.skippedDates],
+          ...(item.fieldAt ? { fieldAt: { ...item.fieldAt } } : {}),
+        })),
+      };
+    });
+  }
+
+  async applySyncedData(rawData = {}, meta = {}) {
+    return this._withLock(async () => {
+      await this._ensureLoaded();
+
+      const beforeSig = JSON.stringify({
+        notes: this.notes,
+        drawer: this.drawer,
+        history: this.history,
+        projects: this.projects,
+        daily: this.daily,
+      });
+
+      const projects = Array.isArray(rawData.projects) ? rawData.projects : [];
+      const notes = Array.isArray(rawData.notes) ? rawData.notes : [];
+      const drawer = Array.isArray(rawData.drawer) ? rawData.drawer : [];
+      const daily = Array.isArray(rawData.daily) ? rawData.daily : [];
+      const history = Array.isArray(rawData.history) ? rawData.history : [];
+
+      await fs.mkdir(this.dataDir, { recursive: true });
+      await Promise.all([
+        this._atomicWrite(
+          this.projectsFile,
+          `${JSON.stringify(projects, null, 2)}\n`,
+        ),
+        this._atomicWrite(
+          this.notesFile,
+          `${JSON.stringify(notes, null, 2)}\n`,
+        ),
+        this._atomicWrite(
+          this.drawerFile,
+          `${JSON.stringify(drawer, null, 2)}\n`,
+        ),
+        this._atomicWrite(
+          this.dailyFile,
+          `${JSON.stringify(daily, null, 2)}\n`,
+        ),
+        this._atomicWrite(
+          this.historyFile,
+          `${JSON.stringify(history, null, 2)}\n`,
+        ),
+      ]);
+
+      this._loadPromise = null;
+      await this._ensureLoaded();
+
+      // Re-persist normalized arrays so disk & memory match byte-for-byte.
+      await Promise.all([
+        this._persistProjects(),
+        this._persistNotes(),
+        this._persistDrawer(),
+        this._persistDaily(),
+        this._persistHistory(),
+      ]);
+
+      const afterSig = JSON.stringify({
+        notes: this.notes,
+        drawer: this.drawer,
+        history: this.history,
+        projects: this.projects,
+        daily: this.daily,
+      });
+
+      const changed = beforeSig !== afterSig;
+      const state = this._state();
+      const drawerState = this._drawerState();
+      const projectsState = this._projectListState(false);
+      const dailyState = this._dailySnapshot(getLogicalDateKey());
+
+      if (changed) {
+        this._applyingRemoteSync = true;
+        try {
+          this.emit("sync_applied", {
+            state,
+            drawer: drawerState,
+            projects: projectsState,
+            daily: dailyState,
+            meta,
+          });
+          this.emit("projects_updated", projectsState);
+          this.emit("drawer_updated", drawerState);
+          this.emit("daily_updated", dailyState);
+        } finally {
+          this._applyingRemoteSync = false;
+        }
+      }
+
+      return {
+        ok: true,
+        changed,
+        state,
+        drawer: drawerState,
+        projects: projectsState,
+        daily: dailyState,
+      };
+    });
+  }
+
+  // ---------------------------------------------------------------------------
   // Internals
   // ---------------------------------------------------------------------------
 
   _withLock(task) {
-    const run = this._queue.then(task, task);
+    if (this._lockStorage.getStore() === true) {
+      return Promise.resolve().then(task);
+    }
+    const run = this._queue.then(
+      () => this._lockStorage.run(true, task),
+      () => this._lockStorage.run(true, task),
+    );
     this._queue = run.then(
       () => undefined,
       () => undefined,
@@ -3862,8 +4157,10 @@ export class FocusStore extends EventEmitter {
       ? this.projects.find((candidate) => candidate.id === nextItem.projectId) ||
         null
       : null;
+    const nowIso = new Date().toISOString();
     return {
       id: this._newNoteId(),
+      taskId: nextItem.taskId || nextItem.id,
       slot,
       title: nextItem.title,
       detail: nextItem.detail,
@@ -3877,7 +4174,9 @@ export class FocusStore extends EventEmitter {
       projectId: nextItem.projectId || null,
       pocketId: nextItem.pocketId || null,
       resonance: nextItem.resonance ? { ...nextItem.resonance } : null,
-      createdAt: new Date().toISOString(),
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      ...(nextItem.fieldAt ? { fieldAt: { ...nextItem.fieldAt } } : {}),
     };
   }
 
@@ -4432,11 +4731,20 @@ export class FocusStore extends EventEmitter {
       return null;
     }
 
-    return {
-      id:
-        typeof raw.id === "string" && raw.id.length > 0
-          ? raw.id
-          : `note_${randomBytes(4).toString("hex")}`,
+    const id =
+      typeof raw.id === "string" && raw.id.length > 0
+        ? raw.id
+        : `note_${randomBytes(4).toString("hex")}`;
+    const createdAt =
+      typeof raw.createdAt === "string"
+        ? raw.createdAt
+        : new Date().toISOString();
+    const note = {
+      id,
+      taskId:
+        typeof raw.taskId === "string" && raw.taskId.trim().length > 0
+          ? raw.taskId.trim()
+          : id,
       slot,
       title: raw.title.trim(),
       detail: typeof raw.detail === "string" ? raw.detail : "",
@@ -4452,11 +4760,13 @@ export class FocusStore extends EventEmitter {
       projectId: normalizeProjectId(raw.projectId),
       pocketId: normalizePocketId(raw.pocketId),
       resonance: normalizeLoadedResonance(raw.resonance),
-      createdAt:
-        typeof raw.createdAt === "string"
-          ? raw.createdAt
-          : new Date().toISOString(),
+      createdAt,
+      updatedAt:
+        typeof raw.updatedAt === "string" ? raw.updatedAt : createdAt,
     };
+    const fieldAt = normalizeLoadedFieldAt(raw.fieldAt);
+    if (fieldAt) note.fieldAt = fieldAt;
+    return note;
   }
 
   _sanitizePocketRefs(entries) {
@@ -4485,7 +4795,17 @@ export class FocusStore extends EventEmitter {
     }
 
     const status = raw.status === "archived" ? "archived" : "active";
-    return {
+    const createdAt =
+      typeof raw.createdAt === "string"
+        ? raw.createdAt
+        : new Date().toISOString();
+    const archivedAt =
+      status === "archived"
+        ? typeof raw.archivedAt === "string"
+          ? raw.archivedAt
+          : new Date().toISOString()
+        : null;
+    const project = {
       id:
         typeof raw.id === "string" && raw.id.length > 0
           ? raw.id
@@ -4493,18 +4813,17 @@ export class FocusStore extends EventEmitter {
       title: raw.title.trim().slice(0, PROJECT_TITLE_MAX),
       color: VALID_COLORS.includes(raw.color) ? raw.color : "sage",
       status,
-      createdAt:
-        typeof raw.createdAt === "string"
-          ? raw.createdAt
-          : new Date().toISOString(),
-      archivedAt:
-        status === "archived"
-          ? typeof raw.archivedAt === "string"
-            ? raw.archivedAt
-            : new Date().toISOString()
-          : null,
+      createdAt,
+      updatedAt:
+        typeof raw.updatedAt === "string"
+          ? raw.updatedAt
+          : archivedAt || createdAt,
+      archivedAt,
       pockets: normalizePockets(raw.pockets),
     };
+    const fieldAt = normalizeLoadedFieldAt(raw.fieldAt);
+    if (fieldAt) project.fieldAt = fieldAt;
+    return project;
   }
 
   _normalizeDailyItem(raw) {
@@ -4513,7 +4832,11 @@ export class FocusStore extends EventEmitter {
       return null;
     }
 
-    return {
+    const createdAt =
+      typeof raw.createdAt === "string"
+        ? raw.createdAt
+        : new Date().toISOString();
+    const item = {
       id:
         typeof raw.id === "string" && raw.id.length > 0
           ? raw.id
@@ -4527,13 +4850,15 @@ export class FocusStore extends EventEmitter {
         typeof raw.source === "string" && raw.source.length > 0
           ? raw.source
           : "manual",
-      createdAt:
-        typeof raw.createdAt === "string"
-          ? raw.createdAt
-          : new Date().toISOString(),
+      createdAt,
+      updatedAt:
+        typeof raw.updatedAt === "string" ? raw.updatedAt : createdAt,
       completedDates: normalizeDateList(raw.completedDates),
       skippedDates: normalizeDateList(raw.skippedDates),
     };
+    const fieldAt = normalizeLoadedFieldAt(raw.fieldAt);
+    if (fieldAt) item.fieldAt = fieldAt;
+    return item;
   }
 
   _normalizeDrawerItem(raw) {
@@ -4542,11 +4867,20 @@ export class FocusStore extends EventEmitter {
       return null;
     }
 
-    return {
-      id:
-        typeof raw.id === "string" && raw.id.length > 0
-          ? raw.id
-          : `drawer_${randomBytes(4).toString("hex")}`,
+    const id =
+      typeof raw.id === "string" && raw.id.length > 0
+        ? raw.id
+        : `drawer_${randomBytes(4).toString("hex")}`;
+    const parkedAt =
+      typeof raw.parkedAt === "string"
+        ? raw.parkedAt
+        : new Date().toISOString();
+    const item = {
+      id,
+      taskId:
+        typeof raw.taskId === "string" && raw.taskId.trim().length > 0
+          ? raw.taskId.trim()
+          : id,
       title: raw.title.trim(),
       detail:
         typeof raw.detail === "string" ? raw.detail.trim().slice(0, DETAIL_MAX) : "",
@@ -4558,15 +4892,20 @@ export class FocusStore extends EventEmitter {
         typeof raw.source === "string" && raw.source.length > 0
           ? raw.source
           : "manual",
-      parkedAt:
-        typeof raw.parkedAt === "string"
-          ? raw.parkedAt
-          : new Date().toISOString(),
+      parkedAt,
+      updatedAt:
+        typeof raw.updatedAt === "string" ? raw.updatedAt : parkedAt,
       reason:
         typeof raw.reason === "string"
           ? raw.reason.trim().slice(0, REASON_MAX)
           : "",
     };
+    if (typeof raw.createdAt === "string") {
+      item.createdAt = raw.createdAt;
+    }
+    const fieldAt = normalizeLoadedFieldAt(raw.fieldAt);
+    if (fieldAt) item.fieldAt = fieldAt;
+    return item;
   }
 
   async _persistNotes() {

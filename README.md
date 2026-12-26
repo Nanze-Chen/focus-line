@@ -28,7 +28,7 @@
 
 ## 快速开始
 
-环境：Node.js 20+，Windows 10/11（Electron 35）。
+环境：Node.js 20+，Windows 10/11 或 macOS（Electron 35）。
 
 ```powershell
 npm install
@@ -37,8 +37,8 @@ npm start
 
 或者直接双击：
 
-- `start.bat`：带控制台启动，便于看日志。
-- `start-silent.vbs`：无控制台静默启动，适合双击或放进 `shell:startup`。
+- Windows：`start.bat`（带控制台）或 `start-silent.vbs`（无控制台静默启动，可放 `shell:startup`）。
+- macOS：`chmod +x start-mac.command && ./start-mac.command`（后台静默常驻顶部菜单栏）。
 
 窗口是透明的、无边框、置顶、点击穿透的。启动后桌面顶部会出现一条极细的亚麻色提示线（可在托盘关闭）。把鼠标移到屏幕顶部中央停留一下，晾衣绳就会放下。
 
@@ -79,6 +79,26 @@ http://127.0.0.1:17373/preview
 | --- | --- | --- |
 | `FOCUS_LINE_PORT` | `17373` | 本地 HTTP + SSE 端口；Electron、CLI、MCP 共用 |
 | `FOCUS_LINE_DATA_DIR` | `<项目>/data` | 便签与完成历史的存放目录 |
+| `FOCUS_LINE_SYNC_REMOTE` | `""` | 可选覆盖跨设备私有同步 Git 仓库 URL |
+| `FOCUS_LINE_SYNC_INTERVAL_MS` | `60000` | 后台定时轮询同步间隔（毫秒） |
+| `FOCUS_LINE_SYNC_DEBOUNCE_MS` | `2500` | 本地改动防抖自动同步延迟（毫秒） |
+
+## 跨设备离线可用与私有 Git 自动同步（Windows ↔ MacBook）
+
+Focus-Line 采用**代码仓与个人数据仓彻底隔离**的设计：`data/` 目录被公开代码仓严格忽略，内部独立初始化私有 Git 数据仓库（如 `<你的账号>/focus-line-sync-data`），并在代码层硬性拦截指向 `focus-line` 代码仓或任何公开仓库的同步请求。
+
+- **离线优先**：断网时两端各自正常增删改便签、木匣、主线、日课与完成历史，无任何报错弹窗阻塞。
+- **零冲突标记结构化合并**：不依赖文本行级 `git merge`，直接在内存做三方（`base / local / remote`）字段级与条目级结构化 JSON 合并——**完成态胜出**、`history` 按任务/条目 ID 去重、严格守住 **3 张专注上限**（双端合并后若超 3 张，保留最新 3 张在绳上，多出的自动温柔收进木匣顶部，绝不丢任务）。
+- **全自动触发**：本地变更 2.5 秒防抖自动推送、60 秒定时轮询、断网重连 / 睡眠唤醒自动恢复同步，合并后通过 SSE 自动刷新在线桌面端 UI。
+
+```bash
+# 初始化并接入私有同步数据仓（若未传 --remote，将通过 gh 检查或自动创建私有仓 focus-line-sync-data）
+node bin/focus-line.mjs sync init
+
+# 查看同步状态 / 手动立即同步
+node bin/focus-line.mjs sync status
+node bin/focus-line.mjs sync
+```
 
 ## 数据与 API
 
@@ -113,6 +133,7 @@ GET    /renderer/*
 src/
 ├─ core/
 │  ├─ store.mjs          # FocusStore、3 张上限、持久化与并发互斥
+│  ├─ sync.mjs           # 隔离私有 Git 同步引擎与三方结构化 JSON 合并
 │  └─ messages.mjs       # 统一的温柔提醒文案（agent / voice / UI）
 ├─ server/
 │  ├─ api.mjs            # 无依赖 HTTP + SSE + 静态渲染页

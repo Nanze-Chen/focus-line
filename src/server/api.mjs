@@ -17,6 +17,7 @@ import {
   SNAPSHOT_SCHEMA,
   formatSnapshotMarkdown,
 } from "../core/store.mjs";
+import { FocusSyncManager } from "../core/sync.mjs";
 import {
   buildFullReminder,
   buildProjectBaysFullReminder,
@@ -49,6 +50,7 @@ const STORE_EVENTS = [
   "daily_updated",
   "projects_updated",
   "project_limit_rejected",
+  "sync_applied",
 ];
 
 const MIME_TYPES = {
@@ -1081,16 +1083,19 @@ function buildSchema({ host, port }) {
       "daily_updated",
       "projects_updated",
       "project_limit_rejected",
+      "sync_applied",
+      "sync_status",
       "ui_peek",
     ],
   };
 }
 
 /**
- * @param {{ store: import("../core/store.mjs").FocusStore, rendererDir?: string, host?: string, port?: number, onReload?: (() => any) | null, onRelaunch?: (() => any) | null, onGetDiagnostics?: (() => any) | null }} options
+ * @param {{ store: import("../core/store.mjs").FocusStore, syncManager?: import("../core/sync.mjs").FocusSyncManager | null, rendererDir?: string, host?: string, port?: number, onReload?: (() => any) | null, onRelaunch?: (() => any) | null, onGetDiagnostics?: (() => any) | null }} options
  */
 export function createApiServer({
   store,
+  syncManager = null,
   rendererDir,
   host = "127.0.0.1",
   port = DEFAULT_PORT,
@@ -1101,6 +1106,8 @@ export function createApiServer({
   if (!store) {
     throw new Error("createApiServer requires a FocusStore instance");
   }
+
+  const sync = syncManager || new FocusSyncManager({ store });
 
   const rendererRoot = path.resolve(
     rendererDir || path.join(PROJECT_ROOT, "renderer"),
@@ -1139,6 +1146,9 @@ export function createApiServer({
     store.on(eventName, handler);
     storeListeners.set(eventName, handler);
   }
+
+  const onSyncStatus = (payload) => broadcast("sync_status", payload);
+  sync.on("status", onSyncStatus);
 
   async function openSse(req, res) {
     res.writeHead(200, {
@@ -1441,6 +1451,52 @@ export function createApiServer({
           ? Math.min(parsedLimit, 100)
           : 20;
       sendJson(res, 200, await store.getHistory(limit));
+      return;
+    }
+
+    if (pathname === "/api/sync/status") {
+      if (method !== "GET") return methodNotAllowed(res, "GET");
+      sendJson(res, 200, await sync.getStatus());
+      return;
+    }
+
+    if (pathname === "/api/sync" || pathname === "/api/sync/trigger") {
+      if (method === "GET" && pathname === "/api/sync") {
+        sendJson(res, 200, await sync.getStatus());
+        return;
+      }
+      if (method === "POST") {
+        const body = await readJsonBody(req);
+        const reason =
+          typeof body.reason === "string" && body.reason.trim()
+            ? body.reason.trim()
+            : "api";
+        const result = await sync.syncNow({ reason });
+        sendJson(res, result.status || (result.ok ? 200 : 400), result);
+        return;
+      }
+      return methodNotAllowed(
+        res,
+        pathname === "/api/sync" ? "GET, POST" : "POST",
+      );
+    }
+
+    if (pathname === "/api/sync/init") {
+      if (method !== "POST") return methodNotAllowed(res, "POST");
+      const body = await readJsonBody(req);
+      const result = await sync.initSync(body);
+      if (result.ok && server.listening) {
+        await sync.start();
+      }
+      sendJson(res, result.status || (result.ok ? 200 : 400), result);
+      return;
+    }
+
+    if (pathname === "/api/sync/toggle") {
+      if (method !== "POST") return methodNotAllowed(res, "POST");
+      const body = await readJsonBody(req);
+      const result = await sync.setEnabled(Boolean(body.enabled));
+      sendJson(res, result.status || (result.ok ? 200 : 400), result);
       return;
     }
 
@@ -1793,10 +1849,12 @@ export function createApiServer({
 
   const api = {
     server,
+    syncManager: sync,
 
     async start() {
       if (server.listening) {
         serverPort = server.address().port;
+        await sync.start();
         return api;
       }
 
@@ -1816,12 +1874,16 @@ export function createApiServer({
         server.listen(serverPort, host);
       });
 
+      await sync.start();
       return api;
     },
 
     async stop() {
       if (stopping) return;
       stopping = true;
+
+      sync.off("status", onSyncStatus);
+      await sync.stop();
 
       for (const [res, timer] of sseClients) {
         clearInterval(timer);
