@@ -178,6 +178,9 @@
   let caseUndoTimer = null;
   let pendingDrawerUndo = null;
   let lastCompletionContext = null;
+  // Explicitly empty clips should stay available for a manual choice.
+  const keepEmptySlots = new Set();
+  let nextWakeAt = Infinity;
   const AUTO_PULL_STORAGE_KEY = "focus-line:auto-pull-mode";
   const CASE_UNDO_DURATION_MS = 3200;
   let autoPullMode = (() => {
@@ -289,12 +292,166 @@
     return item.resonanceStatus !== "unlocked";
   }
 
+  function reservation(item) {
+    return model.notes.find((note) => note.nextTaskId === (item.taskId || item.id));
+  }
+
+  function canChooseNext(item, note = null) {
+    const owner = reservation(item);
+    return (!owner || owner.id === note?.id) && !item.waitingForAgent &&
+      !(Date.parse(item.deferredUntil) > Date.now()) && !isDrawerItemWaiting(item);
+  }
+
+  function deferButton(item) {
+    return `<button type="button" data-defer-item="${escapeHtml(item.id)}"
+      aria-label="今天先不做「${escapeHtml(item.title)}」" title="明天起再推荐">今天先不做</button>`;
+  }
+
+  function decorateDrawerPull(button, item) {
+    const paused = item.waitingForAgent || Date.parse(item.deferredUntil) > Date.now();
+    const owner = reservation(item);
+    if (!paused && !owner) return;
+    delete button.dataset.drawerPull;
+    if (paused) {
+      button.dataset.restoreItem = item.id;
+      button.textContent = item.waitingForAgent ? "等 Agent · 恢复" : "暂缓 · 恢复";
+      button.title = "恢复到纸匣候选，不会自动挂上";
+    } else {
+      button.disabled = true;
+      button.textContent = `${pad(owner.slot)} 已预选`;
+      button.title = `先到第 ${owner.slot} 张便签取消预选`;
+    }
+    button.setAttribute("aria-label", `${button.textContent}「${item.title}」`);
+  }
+
+  function updateNextControls(element, note) {
+    const pick = element.querySelector('[data-action="pick-next"]');
+    const choice = note.nextTaskId && drawerModel.items.find(
+      (item) => (item.taskId || item.id) === note.nextTaskId,
+    );
+    pick.textContent = !note.nextTaskId ? "预选下一张"
+      : choice && canChooseNext(choice, note) ? `下一张 · ${choice.title}` : "预选已失效";
+    pick.title = !note.nextTaskId ? "选好后，完成这张便签就会自动接上"
+      : `${pick.textContent}，点击更换或取消预选`;
+    for (const button of element.querySelectorAll(".next-tools button:not(:first-child)")) {
+      button.hidden = Boolean(note.dailyId);
+    }
+    const picker = element.querySelector(".next-picker");
+    if (picker) renderNextPicker(picker, note);
+  }
+
+  function renderNextPicker(picker, note) {
+    const choices = drawerModel.items.filter((item) => canChooseNext(item, note));
+    const markup = `
+      <div class="next-picker-head">
+        <strong>完成后接上</strong>
+        <button type="button" data-action="close-next">返回</button>
+      </div>
+      <div class="next-options">
+        ${choices.map((item) => {
+          const key = item.taskId || item.id;
+          const chosen = key === note.nextTaskId;
+          const context = [item.projectTitle, item.pocketTitle].filter(Boolean).join(" / ");
+          return `<div class="next-option">
+            <button type="button" data-action="choose-next" data-next-choice="${escapeHtml(key)}"
+              aria-pressed="${chosen}" title="${escapeHtml([context, item.title].filter(Boolean).join(" · "))}">
+              ${context ? `<small>${escapeHtml(context)}</small>` : ""}
+              <span>${chosen ? "✓ " : ""}${escapeHtml(item.title)}</span>
+            </button>
+            ${deferButton(item)}
+          </div>`;
+        }).join("") || '<p>纸匣里暂时没有可接上的下一步。</p>'}
+      </div>
+      ${note.nextTaskId ? '<button type="button" data-action="choose-next" data-next-choice="">取消预选</button>' : ""}
+    `;
+    // Polls and SSE may arrive while scrolling or navigating by keyboard.
+    if (picker.renderedChoices === markup) return;
+    const scrollTop = picker.querySelector(".next-options")?.scrollTop || 0;
+    const active = document.activeElement;
+    const activeKey = picker.contains(active) ? JSON.stringify(active.dataset) : "";
+    picker.renderedChoices = markup;
+    picker.innerHTML = markup;
+    picker.querySelector(".next-options").scrollTop = scrollTop;
+    if (activeKey) {
+      const buttons = [...picker.querySelectorAll("button")];
+      const next = buttons.find((button) => JSON.stringify(button.dataset) === activeKey);
+      (next || buttons[0]).focus({ preventScroll: true });
+    }
+  }
+
+  function openNextPicker(element, note) {
+    closeNextPicker();
+    const picker = document.createElement("section");
+    picker.className = "next-picker";
+    picker.setAttribute("aria-label", "预选下一张");
+    renderNextPicker(picker, note);
+    element.querySelector('[data-action="pick-next"]').setAttribute("aria-expanded", "true");
+    element.querySelector(".next-tools").inert = true;
+    element.querySelector(".note-actions").inert = true;
+    element.append(picker);
+    picker.querySelector("button").focus({ preventScroll: true });
+  }
+
+  function closeNextPicker(restoreFocus = false) {
+    const picker = slotsRoot.querySelector(".next-picker");
+    if (!picker) return false;
+    const element = picker.closest(".note");
+    picker.remove();
+    element.querySelector(".next-tools").inert = false;
+    element.querySelector(".note-actions").inert = false;
+    const opener = element.querySelector('[data-action="pick-next"]');
+    opener.setAttribute("aria-expanded", "false");
+    if (restoreFocus) opener.focus({ preventScroll: true });
+    return true;
+  }
+
+  async function chooseNext(element, note, nextTaskId) {
+    element.dataset.busy = "1";
+    try {
+      const result = await apiRequest(`/api/notes/${encodeURIComponent(note.id)}`, {
+        method: "PATCH", body: { nextTaskId, expectedUpdatedAt: note.updatedAt },
+      });
+      if (!result.response.ok || !result.data.ok) throw new Error(result.data.error || "请重新选择");
+      if (element.querySelector(".next-picker")) closeNextPicker(true);
+      const message = nextTaskId ? "已预选，完成后自动接上" : "预选已取消";
+      showCalmReminder(message, nextTaskId ? "随时可以更换下一张" : "将按当前补位设置继续");
+      announce(message);
+    } catch (error) {
+      showCalmReminder("预选未保存", error.message);
+      announce(error.message);
+    } finally {
+      await Promise.all([refreshNotes(), refreshDrawer()]);
+      delete element.dataset.busy;
+    }
+  }
+
+  async function setDrawerPause(button, id, pause) {
+    if (button.disabled) return;
+    button.disabled = true;
+    try {
+      const result = await apiRequest(`/api/drawer/${encodeURIComponent(id)}`, {
+        method: "PATCH",
+        body: pause ? { deferToday: true } : { deferToday: false, waitingForAgent: false },
+      });
+      if (!result.response.ok || !result.data.ok) throw new Error(result.data.error || "请稍后重试");
+      const message = pause ? "今天先不做，明天恢复推荐" : "已恢复到纸匣";
+      showCalmReminder(message, pause ? "需要时可在纸匣提前恢复" : "可手动挂上或预选");
+      announce(message);
+    } catch (error) {
+      showCalmReminder("纸匣未更新", error.message);
+      announce(error.message);
+    } finally {
+      await Promise.all([refreshNotes(), refreshDrawer()]);
+      button.disabled = false;
+    }
+  }
+
   function computeSuggestionsForSlot(slot, limit = 3) {
     const safeLimit = Math.max(0, Number(limit) || 0);
     const items = drawerModel.items || [];
     if (safeLimit === 0 || items.length === 0) return [];
 
-    const readyItems = items.filter((item) => !isDrawerItemWaiting(item));
+    const readyItems = items.filter((item) => canChooseNext(item));
     if (readyItems.length === 0) return [];
 
     const context =
@@ -500,6 +657,8 @@
   function setOpenState(open) {
     const next = Boolean(open);
     const wasOpen = overlayOpen;
+    if (!next) closeNextPicker();
+    if (next && Date.now() >= nextWakeAt) applyDrawer(drawerModel);
     overlayOpen = next;
     app.classList.toggle("is-open", next);
     app.classList.toggle("is-retracted", !next);
@@ -816,6 +975,11 @@
       <p class="note-detail"></p>
       <time class="note-time"></time>
       <div class="note-resonance-row" hidden></div>
+      <div class="next-tools">
+        <button type="button" data-action="pick-next" aria-expanded="false">预选下一张</button>
+        <button type="button" data-action="defer-today" title="收进纸匣，明天起再推荐">今天先不做</button>
+        <button type="button" data-action="wait-agent" title="只标记等待并收进纸匣，不会自动发送">等 Agent</button>
+      </div>
       <div class="note-actions">
         <button class="note-action note-action--complete" type="button" data-action="complete" aria-label="完成这张便签">
           <svg viewBox="0 0 12 12" width="11" height="11" fill="none" aria-hidden="true" focusable="false"><path d="M2.4 6.3l2.4 2.4 4.8-5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
@@ -849,6 +1013,7 @@
 
   function updateNoteElement(element, note) {
     const sourcePill = element.querySelector(".source-pill");
+    updateNextControls(element, note);
     const dailyTag = element.querySelector(".note-daily-tag");
     const source = sourceMeta(note.source);
     element.dataset.color = VALID_COLORS.has(note.color) ? note.color : "cream";
@@ -956,7 +1121,7 @@
           `${item.id}:${item.title}:${item.projectColor || item.color || ""}:${item.suggestReason || ""}`,
       )
       .join("|");
-    return `${slot}::${drawerModel.count}::${pickSig}`;
+    return `${slot}::${keepEmptySlots.has(slot)}::${drawerModel.count}::${pickSig}`;
   }
 
   function createGhostElement(record, precomputedSuggestions = null) {
@@ -1006,6 +1171,7 @@
                   ? `${item.projectTitle}${item.pocketTitle ? " / " + item.pocketTitle : ""}：${item.title}`
                   : `散笺：${item.title}`;
                 return `
+                  <div class="next-ghost-row" role="listitem">
                   <button
                     type="button"
                     class="ghost-pick${isUnlocked ? " is-unlocked" : ""}"
@@ -1018,11 +1184,13 @@
                     <span class="ghost-pick-title">${escapeHtml(item.title)}</span>
                     ${isUnlocked ? '<span class="ghost-pick-tag">已解锁</span>' : ""}
                   </button>
+                  ${deferButton(item)}
+                  </div>
                 `;
               })
               .join("")}
           </div>`
-        : `<p class="ghost-waiting-note">木匣里的事项还在等前序步骤解锁</p>`;
+        : `<p class="ghost-waiting-note">暂无可推荐的下一步，可到纸匣查看</p>`;
 
     ghost.innerHTML = `
       <div class="ghost-head">
@@ -1404,6 +1572,7 @@
       }
     }
 
+    window.focusLineSplit?.attach(form, note);
     return form;
   }
 
@@ -1421,6 +1590,7 @@
     }
     const prevTransform = record.ghostEl?.style.transform || "";
     const ghost = createGhostElement(record, suggestions);
+    if (keepEmptySlots.has(record.slot)) ghost.dataset.keepEmpty = "true";
     if (prevTransform) ghost.style.transform = prevTransform;
     record.ghostEl = ghost;
     record.ghostSig = nextSig;
@@ -1754,7 +1924,16 @@
     const dt = clamp((now - lastFrameTime) / 16.6667, 0.2, 2.5);
     lastFrameTime = now;
 
-    spring.target = BASE_SAG + model.count * 12;
+    const extra = slotsRoot.querySelector(".gt-extra");
+    const clips = slotsRoot.querySelectorAll(".gt-clip").length;
+    const fitted = clips && !composerSlot;
+    const slots = extra ? 4 : 3;
+    const compact = fitted && (extra || sceneWidth < 1080);
+    const zoom = compact ? Math.min(1, (sceneWidth - 96) / slots / 266) : 1;
+    if (slotsRoot.style.getPropertyValue("--gt-scale") !== String(zoom)) {
+      slotsRoot.style.setProperty("--gt-scale", String(zoom));
+    }
+    spring.target = BASE_SAG + Math.min(3, model.count + clips) * 12;
 
     if (reduceMotion) {
       spring.value += (spring.target - spring.value) * 0.24;
@@ -1773,7 +1952,11 @@
     if (ropeGrip) ropeGrip.setAttribute("d", path.d);
 
     for (const record of slotRecords.values()) {
-      const geometry = curvePoint(record.t, sceneWidth, spring.value);
+      const t = compact ? (record.slot - 0.5) / slots : record.t;
+      const geometry = curvePoint(t, sceneWidth, spring.value);
+      if (record.el.classList.contains("gt-occupied")) {
+        record.el.style.setProperty("--gt-angle", (record.restTilt + geometry.angle * .9).toFixed(3) + "deg");
+      }
       record.el.style.left = `${geometry.x.toFixed(2)}px`;
       record.el.style.top = `${geometry.y.toFixed(2)}px`;
 
@@ -1821,6 +2004,13 @@
           `rotate(${(geometry.angle * 0.66).toFixed(3)}deg)`;
       }
     }
+    if (extra) {
+      const g = curvePoint(.875, sceneWidth, spring.value);
+      extra.style.left = g.x.toFixed(2) + "px";
+      extra.style.top = g.y.toFixed(2) + "px";
+      extra.style.setProperty("--gt-angle", (g.angle * .75).toFixed(3) + "deg");
+      extra.querySelector(".pin-wrap").style.transform = "translateX(-50%) rotate(" + g.angle.toFixed(3) + "deg)";
+    }
   }
 
   function getPhysics(noteId, slot) {
@@ -1844,6 +2034,7 @@
 
   function refreshTimestamps() {
     const now = Date.now();
+    if (now >= nextWakeAt) applyDrawer(drawerModel);
     for (const record of slotRecords.values()) {
       if (!record.noteEl) continue;
       const createdAt = record.noteEl.dataset.createdAt;
@@ -1889,6 +2080,9 @@
       seenSlots.add(slot);
       notes.push({
         id: String(raw.id || `slot-${slot}`),
+        taskId: typeof raw.taskId === "string" ? raw.taskId : "",
+        nextTaskId: typeof raw.nextTaskId === "string" ? raw.nextTaskId : "",
+        updatedAt: typeof raw.updatedAt === "string" ? raw.updatedAt : undefined,
         slot,
         title: typeof raw.title === "string" ? raw.title : "未命名专注便签",
         detail: typeof raw.detail === "string" ? raw.detail : "",
@@ -1938,6 +2132,7 @@
     const previousCount = model.count;
 
     for (const note of notes) {
+      keepEmptySlots.delete(note.slot);
       if (!previousIds.has(note.id)) {
         const state = getPhysics(note.id, note.slot);
         state.velocity += reduceMotion ? 0 : 2.35;
@@ -2066,6 +2261,9 @@
       if (!raw || typeof raw !== "object") continue;
       items.push({
         id: String(raw.id || `drawer-${index}`),
+        taskId: typeof raw.taskId === "string" ? raw.taskId : "",
+        deferredUntil: typeof raw.deferredUntil === "string" ? raw.deferredUntil : "",
+        waitingForAgent: raw.waitingForAgent === true,
         title:
           typeof raw.title === "string" && raw.title.trim()
             ? raw.title
@@ -2717,6 +2915,7 @@
     pull.innerHTML = `<svg viewBox="0 0 11 11" width="10" height="10" fill="none" aria-hidden="true" focusable="false"><path d="M3 8L8 3M4 3h4v4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg><span>挂上</span>`;
     pull.title = "挂到晾衣绳上";
     pull.setAttribute("aria-label", `挂上「${item.title}」`);
+    decorateDrawerPull(pull, item);
 
     const directDone = document.createElement("button");
     directDone.type = "button";
@@ -2794,7 +2993,7 @@
     button.setAttribute("aria-expanded", expanded ? "true" : "false");
     button.textContent = expanded
       ? "↑ 收拢牌堆"
-      : `底叠 ${Math.max(1, count - 2)} 张 · 翻看`;
+      : count === 2 ? "翻看两张" : `底叠 ${count - 2} 张 · 翻看`;
     button.title = expanded ? "收回牌堆，只露最前两步" : "翻开这一格的整叠纸牌";
     const hiddenKeys = [
       ...new Set(hiddenItems.map((item) => item.resonanceKey).filter(Boolean)),
@@ -2857,6 +3056,7 @@
       pull.textContent = "挂上";
       pull.title = "挂到晾衣绳上";
       pull.setAttribute("aria-label", `挂上「${item.title}」`);
+      decorateDrawerPull(pull, item);
 
       const directDone = document.createElement("button");
       directDone.type = "button";
@@ -3024,8 +3224,8 @@
     if (items.length > 0) {
       stack.append(createDeckTopCard(items[0], project));
       if (items.length >= 2) stack.append(createDeckPeekCard(items[1]));
-      if (items.length >= 3) {
-        stack.append(createDeckEdges(items.length));
+      if (items.length >= 2) {
+        if (items.length >= 3) stack.append(createDeckEdges(items.length));
         stack.append(createFanButton(key, items.length, false, items.slice(2)));
       }
       return stack;
@@ -3148,6 +3348,7 @@
     pull.textContent = "挂上";
     pull.title = "挂到晾衣绳上";
     pull.setAttribute("aria-label", `挂上「${item.title}」`);
+    decorateDrawerPull(pull, item);
 
     const directDone = document.createElement("button");
     directDone.type = "button";
@@ -3748,6 +3949,16 @@
         ? next.count
         : items.length;
     drawerModel = { items, count };
+    nextWakeAt = Infinity;
+    const now = Date.now();
+    for (const item of items) {
+      const wakeAt = Date.parse(item.deferredUntil);
+      if (wakeAt > now) nextWakeAt = Math.min(nextWakeAt, wakeAt);
+    }
+    for (const note of model.notes) {
+      const el = slotRecords.get(note.slot)?.noteEl;
+      if (el?.dataset.noteId === note.id) updateNextControls(el, note);
+    }
     renderDeckBays();
     refreshGhostSlots();
     updateDrawerBadge();
@@ -4136,6 +4347,11 @@
         { method: "POST", body },
       );
 
+      if (result.data.code === "NEXT_RESERVED") {
+        showCalmReminder("已有便签预选了这一步", "请先在相应的便签上取消预选");
+        await Promise.all([refreshNotes(), refreshDrawer()]);
+        return;
+      }
       if (
         result.response.status === 409 ||
         result.data.code === "CLOTHESLINE_FULL"
@@ -4861,6 +5077,7 @@
       if (!result.response.ok || !result.data.ok) {
         throw new Error(result.data.error || `放回失败（HTTP ${result.status}）`);
       }
+      keepEmptySlots.add(pulledNote.slot);
       lastCompletionContext = {
         slot: pulledNote.slot,
         projectId: pulledNote.projectId || "",
@@ -4904,6 +5121,7 @@
         ? result.data.unlockedItems
         : [];
 
+      if (!autoPulledNote) keepEmptySlots.add(note.slot);
       lastCompletionContext = autoPulledNote
         ? null
         : {
@@ -4929,7 +5147,13 @@
           }
         : null;
 
-      if (unlockedItems.length > 0) {
+      if (note.nextTaskId) {
+        const message = autoPulledNote
+          ? `已接上预选的「${autoPulledNote.title}」`
+          : "预选的下一步已不可用，夹位已留空";
+        showCalmReminder(`已完成「${note.title}」`, message, 5200, parkBackAction);
+        announce(message);
+      } else if (unlockedItems.length > 0) {
         const unlocked = unlockedItems[0] || {};
         const unlockedToken =
           unlocked.resonance && typeof unlocked.resonance.token === "string"
@@ -5010,7 +5234,7 @@
     }
   }
 
-  async function parkNote(note, noteElement) {
+  async function parkNote(note, noteElement, options = {}) {
     if (!note || !noteElement || noteElement.dataset.busy === "1") return;
     noteElement.dataset.busy = "1";
     noteElement.classList.add("is-removing");
@@ -5024,7 +5248,7 @@
     try {
       const result = await apiRequest(
         `/api/notes/${encodeURIComponent(note.id)}/park`,
-        { method: "POST", body: {} },
+        { method: "POST", body: { ...options, expectedUpdatedAt: note.updatedAt } },
       );
       if (!result.response.ok || !result.data.ok) {
         throw new Error(result.data.error || `暂存失败（HTTP ${result.status}）`);
@@ -5038,6 +5262,14 @@
       await refreshDrawer();
       await refreshProjects();
 
+      if (options.deferToday || options.waitingForAgent) {
+        const feedback = options.waitingForAgent
+          ? "已腾出夹位，等待 Agent。未发送任务，可从纸匣恢复。"
+          : "今天先不做，明天恢复推荐。也可随时从纸匣恢复。";
+        showCalmReminder(`「${note.title}」已收进纸匣`, feedback);
+        announce(feedback);
+        return;
+      }
       showCalmReminder(
         `已将「${note.title}」先收进暂存抽屉，腾出空位`,
         drawerCount && drawerCount > 0
@@ -5293,6 +5525,7 @@
             projectTitle: projectTitle || undefined,
             color,
             steps,
+            expectedUpdatedAt: form.dataset.expectedUpdatedAt || undefined,
           },
         },
       );
@@ -5916,7 +6149,7 @@
     }
     return Boolean(
       target.closest(
-        ".note, .ghost-slot, .composer, .top-handle, .composer-close, .composer-submit, .drawer-trigger, .holding-drawer, .daily-trigger, .daily-drawer, .reminder-pill.has-action, #rope-grip",
+        ".note, .ghost-slot, .composer, .top-handle, .composer-close, .composer-submit, .drawer-trigger, .holding-drawer, .daily-trigger, .daily-drawer, .reminder-pill.has-action, .george-tasks, .gt-clip, #rope-grip",
       ),
     );
   }
@@ -6510,6 +6743,11 @@
         return;
       }
 
+      const restore = target.closest("[data-restore-item]");
+      if (restore) {
+        void setDrawerPause(restore, restore.dataset.restoreItem, false);
+        return;
+      }
       const pullButton = target.closest("[data-drawer-pull]");
       if (pullButton) {
         const item = drawerModel.items.find(
@@ -6822,7 +7060,18 @@
           (candidate) => candidate.id === noteElement.dataset.noteId,
         );
         if (!note) return;
-        if (action.dataset.action === "complete") {
+        if (noteElement.dataset.busy === "1") return;
+        if (action.dataset.action === "pick-next") {
+          openNextPicker(noteElement, note);
+        } else if (action.dataset.action === "close-next") {
+          closeNextPicker(true);
+        } else if (action.dataset.action === "choose-next") {
+          void chooseNext(noteElement, note, action.dataset.nextChoice || null);
+        } else if (action.dataset.action === "defer-today" && !note.dailyId) {
+          void parkNote(note, noteElement, { deferToday: true });
+        } else if (action.dataset.action === "wait-agent" && !note.dailyId) {
+          void parkNote(note, noteElement, { waitingForAgent: true });
+        } else if (action.dataset.action === "complete") {
           void completeNote(note, noteElement);
         } else if (action.dataset.action === "slice") {
           openSlicer(slotRecords.get(note.slot), note);
@@ -6836,6 +7085,11 @@
         return;
       }
 
+      const defer = target.closest("[data-defer-item]");
+      if (defer) {
+        void setDrawerPause(defer, defer.dataset.deferItem, true);
+        return;
+      }
       const ghostPullBtn = target.closest("[data-ghost-pull]");
       if (ghostPullBtn) {
         const item = drawerModel.items.find(
@@ -6949,6 +7203,10 @@
 
     document.addEventListener("keydown", (event) => {
       if (event.key !== "Escape") return;
+      if (closeNextPicker(true)) {
+        event.preventDefault();
+        return;
+      }
       if (composerSlot !== null) {
         event.preventDefault();
         closeComposer();
@@ -7000,6 +7258,9 @@
       }
     });
 
+    document.addEventListener("pointerdown", (event) => {
+      if (!event.target.closest(".next-picker")) closeNextPicker();
+    });
     document.addEventListener("pointermove", handlePointerMove, {
       passive: true,
     });
@@ -7166,6 +7427,13 @@
     return {
       mode: isElectron ? "overlay" : "preview",
       overlayOpen,
+      georgeHealth: document.querySelector("#george-tasks")?.dataset.health || "not-loaded",
+      georgePC: document.querySelectorAll("#george-tasks .gt-row[data-origin=george]").length,
+      georgeNext: document.querySelectorAll("#george-tasks .gt-row .gt-next-label").length,
+      georgeClips: document.querySelectorAll("#slots .gt-clip").length,
+      georgeClipVisible: Array.from(document.querySelectorAll("#slots .gt-clip")).filter(el => el.getClientRects().length).length,
+      georgeRows: document.querySelectorAll("#george-tasks .gt-row").length,
+      georgeVisible: Boolean(document.querySelector("#george-tasks")?.getClientRects().length),
       overlayPinned,
       showHandle,
       isDrawerOpen,

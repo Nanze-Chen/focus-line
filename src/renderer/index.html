@@ -17,6 +17,12 @@
       href="/renderer/styles.css"
       onerror="this.onerror=null;this.href='./styles.css'"
     />
+    <link rel="stylesheet" href="/renderer/next-loop.css"
+      onerror="this.onerror=null;this.href='./next-loop.css'" />
+    <link rel="stylesheet" href="/renderer/agent-split.css"
+      onerror="this.onerror=null;this.href='./agent-split.css'" />
+    <link rel="stylesheet" href="/renderer/george-tasks.css"
+      onerror="this.onerror=null;this.href='./george-tasks.css'" />
   </head>
   <body>
     <div class="ambient-wash" aria-hidden="true"></div>
@@ -381,10 +387,16 @@
     </section>
 
     <div id="sr-status" class="sr-only" aria-live="polite"></div>
+    <script defer src="/renderer/agent-split.js"
+      onerror="this.onerror=null;var u=document.createElement('script');u.src='./agent-split.js';document.head.appendChild(u);"
+    ></script>
     <script
       src="/renderer/app.js"
       defer
       onerror="this.onerror=null;var s=document.createElement('script');s.src='./app.js';s.defer=true;document.head.appendChild(s);"
+    ></script>
+    <script defer src="/renderer/george-tasks.js"
+      onerror="this.onerror=null;var t=document.createElement('script');t.src='./george-tasks.js';document.head.appendChild(t);"
     ></script>
   </body>
 </html>

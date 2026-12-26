@@ -36,6 +36,7 @@ import {
   POCKET_TITLE_MAX,
   VALID_COLORS,
   parseResonanceInput,
+  taskPreferences,
 } from "./store.mjs";
 
 export const SYNC_DATA_FILES = [
@@ -233,6 +234,17 @@ function resolveField(field, baseItem, localItem, remoteItem) {
   const lJson = canonicalJson(lVal);
   const rJson = canonicalJson(rVal);
   return cloneValue(lJson >= rJson ? lVal : rVal);
+}
+
+// Older clients may omit optional preferences on an unrelated edit. Only
+// treat an omission as a clear when its field clock actually advanced.
+function resolveTaskPreference(field, base, local, remote) {
+  const current = (side) => {
+    if (side[field] !== undefined) return side;
+    if (toMs(side.fieldAt?.[field]) > toMs(base?.fieldAt?.[field])) return side;
+    return base;
+  };
+  return resolveField(field, base, current(local), current(remote));
 }
 
 export function taskKeyOf(entry) {
@@ -665,6 +677,7 @@ function indexActiveSideTasks(side, projectAliasMap, pocketAliasMap) {
     const normalized = {
       id,
       taskId: taskKey,
+      ...taskPreferences(raw, placement === "drawer"),
       placement,
       slot:
         placement === "rope" &&
@@ -754,6 +767,9 @@ function hasActiveTaskChangedFromBase(baseTask, candidateTask) {
   if (!baseTask || !candidateTask) return true;
   return (
     baseTask.placement !== candidateTask.placement ||
+    baseTask.nextTaskId !== candidateTask.nextTaskId ||
+    baseTask.deferredUntil !== candidateTask.deferredUntil ||
+    baseTask.waitingForAgent !== candidateTask.waitingForAgent ||
     baseTask.title !== candidateTask.title ||
     baseTask.detail !== candidateTask.detail ||
     baseTask.color !== candidateTask.color ||
@@ -1192,6 +1208,9 @@ export function mergeFocusData({ base = null, local, remote }) {
       survivingActive.push({
         id: chosenId,
         taskId: key,
+        nextTaskId: resolveTaskPreference("nextTaskId", b, l, r),
+        deferredUntil: resolveTaskPreference("deferredUntil", b, l, r),
+        waitingForAgent: resolveTaskPreference("waitingForAgent", b, l, r),
         placement,
         slot,
         title,
@@ -1285,6 +1304,7 @@ export function mergeFocusData({ base = null, local, remote }) {
           : DEFAULT_SLOT_COLORS[item.slot];
 
       const noteObj = {
+        ...taskPreferences(item, false),
         id: noteId,
         taskId: item.taskId || noteId,
         slot: item.slot,
@@ -1327,6 +1347,7 @@ export function mergeFocusData({ base = null, local, remote }) {
         : null;
 
     const drawerObj = {
+      ...taskPreferences(item, true),
       id: drawerId,
       taskId: item.taskId || item.id,
       title: item.title,

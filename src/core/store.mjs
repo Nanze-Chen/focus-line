@@ -95,6 +95,40 @@ function invalidInput(error) {
   return { ok: false, code: "INVALID_INPUT", status: 400, error };
 }
 
+function conflict(code, error) {
+  return { ok: false, status: 409, code, error };
+}
+
+function staleNote() {
+  return conflict("STALE_NOTE", "这张便签刚被修改，请核对最新内容后重试。");
+}
+
+function nextEditTime(item) {
+  const previous = Date.parse(item.updatedAt);
+  return new Date(Math.max(Date.now(), Number.isFinite(previous) ? previous + 1 : 0)).toISOString();
+}
+
+// "Today" follows the local calendar, not a fixed 24h period or the daily ritual rollover.
+function nextMidnight() {
+  const date = new Date();
+  date.setHours(24, 0, 0, 0);
+  return date.toISOString();
+}
+
+// Omit inactive fields to preserve the shape of old records. A clear is still
+// stamped in fieldAt so offline merges can distinguish it from a stale edit.
+export function taskPreferences(raw, inDrawer) {
+  const fields = {};
+  if (typeof raw.nextTaskId === "string" && raw.nextTaskId.trim()) {
+    fields.nextTaskId = raw.nextTaskId.trim();
+  }
+  if (inDrawer && typeof raw.deferredUntil === "string" && Number.isFinite(Date.parse(raw.deferredUntil))) {
+    fields.deferredUntil = new Date(raw.deferredUntil).toISOString();
+  }
+  if (inDrawer && raw.waitingForAgent === true) fields.waitingForAgent = true;
+  return fields;
+}
+
 function normalizeProjectId(value) {
   if (typeof value !== "string") return null;
   const trimmed = value.trim();
@@ -996,6 +1030,9 @@ export class FocusStore extends EventEmitter {
       }
 
       const targetNote = this.notes[index];
+      if (source.expectedUpdatedAt !== undefined && source.expectedUpdatedAt !== targetNote.updatedAt) {
+        return staleNote();
+      }
       const steps = normalizeSliceSteps(source.steps);
       if (!steps) {
         return invalidInput(
@@ -1077,7 +1114,7 @@ export class FocusStore extends EventEmitter {
       }
       const resolvedSteps = stepPockets.steps;
 
-      const nowIso = new Date().toISOString();
+      const nowIso = nextEditTime(targetNote);
       const firstStep = resolvedSteps[0];
       const activeNote = stampFields(
         {
@@ -2056,6 +2093,12 @@ export class FocusStore extends EventEmitter {
 
       const current = this.drawer[index];
       const next = cloneNote(current);
+      if (input.deferToday !== undefined && typeof input.deferToday !== "boolean") {
+        return invalidInput("deferToday 必须是布尔值");
+      }
+      if (input.waitingForAgent !== undefined && typeof input.waitingForAgent !== "boolean") {
+        return invalidInput("waitingForAgent 必须是布尔值");
+      }
       const { title, detail, color, projectId } = input;
 
       if (input.resonance !== undefined) {
@@ -2148,8 +2191,18 @@ export class FocusStore extends EventEmitter {
       const pocketChanged =
         (next.pocketId ?? null) !== (current.pocketId ?? null);
 
-      const nowIso = new Date().toISOString();
+      const nowIso = nextEditTime(current);
       const changedFields = [];
+      if (input.deferToday !== undefined) {
+        if (input.deferToday) next.deferredUntil = nextMidnight();
+        else delete next.deferredUntil;
+        changedFields.push("deferredUntil");
+      }
+      if (input.waitingForAgent !== undefined) {
+        if (input.waitingForAgent) next.waitingForAgent = true;
+        else delete next.waitingForAgent;
+        changedFields.push("waitingForAgent");
+      }
       if (title !== undefined) changedFields.push("title");
       if (detail !== undefined) changedFields.push("detail");
       if (color !== undefined || projectChanged) changedFields.push("color");
@@ -2418,6 +2471,8 @@ export class FocusStore extends EventEmitter {
           nowIso,
         updatedAt: nowIso,
         reason: sourceEntry.reason || "",
+        fieldAt: sourceEntry.fieldAt,
+        ...taskPreferences(sourceEntry, true),
       });
 
       if (
@@ -2984,7 +3039,9 @@ export class FocusStore extends EventEmitter {
     });
   }
 
-  async parkNote(idOrSlot, { reason = "" } = {}) {
+  async parkNote(idOrSlot, {
+    reason = "", deferToday = false, waitingForAgent = false, expectedUpdatedAt,
+  } = {}) {
     return this._withLock(async () => {
       await this._ensureLoaded();
       const index = this._findIndex(idOrSlot);
@@ -3000,12 +3057,25 @@ export class FocusStore extends EventEmitter {
         return invalidInput(`reason 最多 ${REASON_MAX} 个字符`);
       }
 
+      if (typeof deferToday !== "boolean" || typeof waitingForAgent !== "boolean") {
+        return invalidInput("deferToday 与 waitingForAgent 必须是布尔值");
+      }
+      if (expectedUpdatedAt !== undefined && expectedUpdatedAt !== this.notes[index].updatedAt) {
+        return staleNote();
+      }
+      if ((deferToday || waitingForAgent) && this.notes[index].dailyId) {
+        return invalidInput("请在日课中选择今日跳过，保留日课关联。");
+      }
+
       const previousNotes = this.notes.map(cloneNote);
       const previousDrawer = this.drawer.map(cloneNote);
 
       const [note] = this.notes.splice(index, 1);
-      const nowIso = new Date().toISOString();
+      const nowIso = nextEditTime(note);
       const drawerItem = {
+        ...taskPreferences(note, false),
+        ...(deferToday ? { deferredUntil: nextMidnight() } : {}),
+        ...(waitingForAgent ? { waitingForAgent: true } : {}),
         id: this._newDrawerId(),
         taskId: note.taskId || note.id,
         title: note.title,
@@ -3020,7 +3090,12 @@ export class FocusStore extends EventEmitter {
         updatedAt: nowIso,
         fieldAt: stampFields(
           { fieldAt: note.fieldAt ? { ...note.fieldAt } : undefined },
-          ["placement", ...(cleanReason ? ["reason"] : [])],
+          [
+            "placement",
+            ...(cleanReason ? ["reason"] : []),
+            ...(deferToday ? ["deferredUntil"] : []),
+            ...(waitingForAgent ? ["waitingForAgent"] : []),
+          ],
           nowIso,
         ).fieldAt,
         reason: cleanReason,
@@ -3091,7 +3166,10 @@ export class FocusStore extends EventEmitter {
             error: "暂存抽屉里目前没有便签。",
           };
         }
-        index = 0;
+        index = this.drawer.findIndex((item) => this._canOffer(item));
+        if (index === -1) {
+          return conflict("NO_READY_ITEM", "没有可以自动挂上的便签。");
+        }
       } else {
         index = this._findDrawerIndex(id);
         if (index === -1) {
@@ -3136,6 +3214,9 @@ export class FocusStore extends EventEmitter {
       }
 
       const item = this.drawer[index];
+      if (this._reservedByOther(item)) {
+        return conflict("NEXT_RESERVED", "已预选为下一张，请先取消预选。");
+      }
       const usedSlots = new Set(notes.map((note) => note.slot));
       const requestedSlot = normalizeSlot(slot);
       const chosenSlot =
@@ -3143,38 +3224,7 @@ export class FocusStore extends EventEmitter {
           ? requestedSlot
           : [1, 2, 3].find((candidate) => !usedSlots.has(candidate));
 
-      const itemProject = item.projectId
-        ? this.projects.find(
-            (candidate) => candidate.id === item.projectId,
-          ) || null
-        : null;
-      const chosenColor = VALID_COLORS.includes(item.color)
-        ? item.color
-        : itemProject && VALID_COLORS.includes(itemProject.color)
-          ? itemProject.color
-          : DEFAULT_SLOT_COLORS[chosenSlot];
-
-      const nowIso = new Date().toISOString();
-      const note = {
-        id: this._newNoteId(),
-        taskId: item.taskId || item.id,
-        slot: chosenSlot,
-        title: item.title,
-        detail: item.detail,
-        color: chosenColor,
-        source: item.source,
-        dailyId: null,
-        projectId: item.projectId || null,
-        pocketId: item.pocketId || null,
-        resonance: item.resonance ? { ...item.resonance } : null,
-        createdAt: nowIso,
-        updatedAt: nowIso,
-        fieldAt: stampFields(
-          { fieldAt: item.fieldAt ? { ...item.fieldAt } : undefined },
-          ["placement", "slot"],
-          nowIso,
-        ).fieldAt,
-      };
+      const note = this._drawerItemToNote(item, chosenSlot);
 
       const previousNotes = this.notes.map(cloneNote);
       const previousDrawer = this.drawer.map(cloneNote);
@@ -3283,7 +3333,26 @@ export class FocusStore extends EventEmitter {
       }
 
       const current = this.notes[index];
+      if (input.expectedUpdatedAt !== undefined && input.expectedUpdatedAt !== current.updatedAt) {
+        return staleNote();
+      }
       const next = cloneNote(current);
+      if (input.nextTaskId === null) {
+        delete next.nextTaskId;
+      } else if (input.nextTaskId !== undefined) {
+        if (typeof input.nextTaskId !== "string" || !input.nextTaskId.trim()) {
+          return invalidInput("nextTaskId 必须是有效任务编号或 null");
+        }
+        const taskId = input.nextTaskId.trim();
+        const candidate = this.drawer.find((item) => (item.taskId || item.id) === taskId);
+        if (candidate && this._reservedByOther(candidate, current)) {
+          return conflict("NEXT_RESERVED", "这一步已被其他便签预选。");
+        }
+        if (!candidate || !this._canOffer(candidate, current)) {
+          return conflict("NEXT_UNAVAILABLE", "这一步已不在纸匣或暂时无法执行，请重新选择。");
+        }
+        next.nextTaskId = taskId;
+      }
 
       if (title !== undefined) {
         if (typeof title !== "string") {
@@ -3420,8 +3489,9 @@ export class FocusStore extends EventEmitter {
       const pocketChanged =
         (next.pocketId ?? null) !== (current.pocketId ?? null);
 
-      const nowIso = new Date().toISOString();
+      const nowIso = nextEditTime(current);
       const changedFields = [];
+      if (input.nextTaskId !== undefined) changedFields.push("nextTaskId");
       if (title !== undefined) changedFields.push("title");
       if (detail !== undefined) changedFields.push("detail");
       if (color !== undefined || projectChanged) changedFields.push("color");
@@ -4152,13 +4222,27 @@ export class FocusStore extends EventEmitter {
     );
   }
 
+  _reservedByOther(item, owner = null) {
+    return this.notes.some(
+      (note) => note !== owner && note.nextTaskId === (item.taskId || item.id),
+    );
+  }
+
+  _canOffer(item, owner = null) {
+    return !item.waitingForAgent &&
+      !(Date.parse(item.deferredUntil) > Date.now()) &&
+      !this._reservedByOther(item, owner) &&
+      !this._isWaitingResonance(item);
+  }
+
   _drawerItemToNote(nextItem, slot) {
     const nextItemProject = nextItem.projectId
       ? this.projects.find((candidate) => candidate.id === nextItem.projectId) ||
         null
       : null;
-    const nowIso = new Date().toISOString();
+    const nowIso = nextEditTime(nextItem);
     return {
+      ...taskPreferences(nextItem, false),
       id: this._newNoteId(),
       taskId: nextItem.taskId || nextItem.id,
       slot,
@@ -4176,7 +4260,11 @@ export class FocusStore extends EventEmitter {
       resonance: nextItem.resonance ? { ...nextItem.resonance } : null,
       createdAt: nowIso,
       updatedAt: nowIso,
-      ...(nextItem.fieldAt ? { fieldAt: { ...nextItem.fieldAt } } : {}),
+      fieldAt: stampFields(
+        { fieldAt: nextItem.fieldAt },
+        ["placement", "slot", "deferredUntil", "waitingForAgent"],
+        nowIso,
+      ).fieldAt,
     };
   }
 
@@ -4185,11 +4273,18 @@ export class FocusStore extends EventEmitter {
     completedNote = null,
     unlockedIds = new Set(),
   } = {}) {
+    // A deliberate choice overrides automatic mode, including "off". If it
+    // became unavailable, leave the clip free rather than pulling a surprise.
+    if (completedNote?.nextTaskId) {
+      return this.drawer.findIndex(
+        (item) => (item.taskId || item.id) === completedNote.nextTaskId && this._canOffer(item),
+      );
+    }
     if (mode === "off" || this.drawer.length === 0) return -1;
 
     const projectId = completedNote?.projectId || null;
     const pocketId = completedNote?.pocketId || null;
-    const isReady = (candidate) => !this._isWaitingResonance(candidate);
+    const isReady = (candidate) => this._canOffer(candidate);
 
     let nextIndex = -1;
 
@@ -4242,9 +4337,7 @@ export class FocusStore extends EventEmitter {
     const safeLimit = Math.max(0, Number(limit) || 0);
     if (safeLimit === 0 || this.drawer.length === 0) return [];
 
-    const readyItems = this.drawer.filter(
-      (item) => !this._isWaitingResonance(item),
-    );
+    const readyItems = this.drawer.filter((item) => this._canOffer(item));
     if (readyItems.length === 0) return [];
 
     const picked = [];
@@ -4740,6 +4833,7 @@ export class FocusStore extends EventEmitter {
         ? raw.createdAt
         : new Date().toISOString();
     const note = {
+      ...taskPreferences(raw, false),
       id,
       taskId:
         typeof raw.taskId === "string" && raw.taskId.trim().length > 0
@@ -4876,6 +4970,7 @@ export class FocusStore extends EventEmitter {
         ? raw.parkedAt
         : new Date().toISOString();
     const item = {
+      ...taskPreferences(raw, true),
       id,
       taskId:
         typeof raw.taskId === "string" && raw.taskId.trim().length > 0

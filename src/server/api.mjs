@@ -179,7 +179,26 @@ function readJsonBody(req) {
   });
 }
 
-function buildSchema({ host, port }) {
+function isLoopback(address) {
+  return address === "127.0.0.1" || address === "::1" || address === "::ffff:127.0.0.1";
+}
+
+// Local command-line clients have no Origin. Browser requests must match
+// both our actual listener and the origin of the page opening the connection.
+function localExchangeRequest(req) {
+  if (!isLoopback(req.socket.remoteAddress) || !isLoopback(req.socket.localAddress)) return false;
+  const { host, origin, referer } = req.headers;
+  const port = req.socket.localPort;
+  if (!["127.0.0.1", "localhost", "[::1]"].some((name) => host === name + ":" + port)) return false;
+  if (!req.url.startsWith("/") || req.url.startsWith("//")) return false;
+  const expected = "http://" + host;
+  if (origin !== undefined && origin !== expected) return false;
+  if (req.headers["sec-fetch-site"] && req.headers["sec-fetch-site"] !== "same-origin") return false;
+  if (referer !== undefined && URL.parse(referer)?.origin !== expected) return false;
+  return true;
+}
+
+function buildSchema({ host, port, hasExchange = false }) {
   const sampleNotes = [
     {
       id: "note_8a1b2c3d",
@@ -351,6 +370,18 @@ function buildSchema({ host, port }) {
       "晾衣绳最多同时挂 3 张专注便签；主线木匣最多同时有 4 条 active 长期主线（散笺不占格位）。超过上限时必须拒绝，并提醒用户先完成或结项归档，不要再增加新的并行战场。",
     cors: CORS_HEADERS,
     endpoints: [
+      ...(hasExchange ? [
+        {
+          method: "GET",
+          path: "/api/exchange",
+          description: "仅限本机同源读取任务动态。可传 refresh=1 请求刷新。",
+        },
+        {
+          method: "POST",
+          path: "/api/exchange/refresh",
+          description: "仅限本机同源手动刷新任务动态。",
+        },
+      ] : []),
       {
         method: "GET",
         path: "/api/health",
@@ -441,18 +472,23 @@ function buildSchema({ host, port }) {
       {
         method: "PATCH",
         path: "/api/notes/:idOrSlot",
-        description: "按便签 id 或 slot（1/2/3）更新 title、detail、color。",
+        description: "按便签 id 或 slot（1/2/3）更新 title、detail、color。传 nextTaskId 预选纸匣任务的 taskId，传 null 取消。可传 expectedUpdatedAt 防止覆盖较新的编辑。",
         request: {
           contentType: "application/json",
           body: { title: "新的标题", detail: "新的说明", color: "sage" },
         },
-        statuses: { 200: "NOTE_UPDATED", 400: "INVALID_INPUT", 404: "NOTE_NOT_FOUND" },
+        statuses: {
+          200: "NOTE_UPDATED",
+          400: "INVALID_INPUT",
+          404: "NOTE_NOT_FOUND",
+          409: "NEXT_RESERVED | NEXT_UNAVAILABLE | STALE_NOTE",
+        },
       },
       {
         method: "POST",
         path: "/api/notes/:idOrSlot/complete",
         description:
-          "完成便签：从晾衣绳取下并写入完成历史。autoPull 支持 boolean 或 \"off\" | \"same-project\" | \"any\"（默认 \"any\"，桌面端默认传 \"off\" 留空并在 suggestions 返回最多 3 张非阻塞智能推荐候选签）。",
+          "完成便签：从晾衣绳取下并写入完成历史。预选任务优先于 autoPull，在原夹位接上，失效则留空。无预选时 autoPull 支持 boolean 或 \"off\" | \"same-project\" | \"any\"（默认 \"any\"，桌面端默认传 \"off\" 留空并在 suggestions 返回最多 3 张非阻塞智能推荐候选签）。",
         request: {
           contentType: "application/json",
           body: { autoPull: "off" },
@@ -510,7 +546,7 @@ function buildSchema({ host, port }) {
       {
         method: "PATCH",
         path: "/api/drawer/:id",
-        description: "更新暂存抽屉里某件事的 title、detail、color。",
+        description: "更新暂存抽屉里某件事的 title、detail、color。布尔值 deferToday、waitingForAgent 可分别开启或解除今日暂缓、等待 Agent。",
         request: {
           contentType: "application/json",
           body: { title: "新的标题", detail: "新的说明", color: "apricot" },
@@ -545,7 +581,7 @@ function buildSchema({ host, port }) {
         method: "GET",
         path: "/api/suggestions",
         description:
-          "返回最多 limit（默认 3）张空夹位顺手推荐候选签（自动过滤 waiting 阻塞项，优先刚解锁信物、同主线同牌袋、其他未上绳主线首步、最新散笺）。",
+          "返回最多 limit（默认 3）张空夹位顺手推荐候选签（自动过滤已预选、暂缓和等待项，优先刚解锁信物、同主线同牌袋、其他未上绳主线首步、最新散笺）。",
         query: {
           projectId: { type: "string" },
           pocketId: { type: "string" },
@@ -556,7 +592,7 @@ function buildSchema({ host, port }) {
         method: "POST",
         path: "/api/drawer/:id/pull",
         description:
-          "把暂存抽屉里的指定便签挂到晾衣绳；满 3 张时返回 409 CLOTHESLINE_FULL 且不改动任何状态。",
+          "将指定便签挂回绳上并解除暂缓和等待。已被预选的便签请先取消预选。",
         request: {
           contentType: "application/json",
           body: { slot: 1 },
@@ -564,30 +600,30 @@ function buildSchema({ host, port }) {
         statuses: {
           200: "DRAWER_PULLED",
           404: "DRAWER_ITEM_NOT_FOUND",
-          409: "CLOTHESLINE_FULL",
+          409: "CLOTHESLINE_FULL | NEXT_RESERVED",
         },
       },
       {
         method: "POST",
         path: "/api/drawer/pull",
         description:
-          "把暂存抽屉最前面的便签（索引 0）挂到晾衣绳；空抽屉返回 404 DRAWER_EMPTY。",
+          "挂上纸匣里首个可执行的便签，跳过已预选、暂缓和等待中的便签。",
         statuses: {
           200: "DRAWER_PULLED",
           404: "DRAWER_EMPTY",
-          409: "CLOTHESLINE_FULL",
+          409: "CLOTHESLINE_FULL | NO_READY_ITEM",
         },
       },
       {
         method: "POST",
         path: "/api/notes/:idOrSlot/park",
         description:
-          "把卡住/等待中的便签从晾衣绳取下来，放进暂存抽屉，释放专注位但不写入完成历史。",
+          "把卡住/等待中的便签从晾衣绳取下来，放进暂存抽屉，释放专注位但不写入完成历史。普通便签可传 deferToday 或 waitingForAgent 为 true。可传 expectedUpdatedAt 校验版本。",
         request: {
           contentType: "application/json",
           body: { reason: "暂时卡住，先腾出专注位" },
         },
-        statuses: { 200: "NOTE_PARKED", 404: "NOTE_NOT_FOUND" },
+        statuses: { 200: "NOTE_PARKED", 400: "INVALID_INPUT", 404: "NOTE_NOT_FOUND", 409: "STALE_NOTE" },
       },
       {
         method: "POST",
@@ -840,7 +876,7 @@ function buildSchema({ host, port }) {
         method: "POST",
         path: "/api/notes/:idOrSlot/slice",
         description:
-          "裁纸拆细：把晾衣绳上的粗便签拆成一条主线隔板 + 1..12 个微步骤。第一步原地替换该便签，其余按顺序进入项目纸匣。复用已有 active 主线永远成功；若需要新建第 5 条 active 主线则返回 409 PROJECT_BAYS_FULL 且不改动便签。",
+          "裁纸拆细：可传 expectedUpdatedAt 校验版本，避免覆盖修改。把晾衣绳上的粗便签拆成一条主线隔板 + 1..12 个微步骤。第一步原地替换该便签，其余按顺序进入项目纸匣。复用已有 active 主线永远成功；若需要新建第 5 条 active 主线则返回 409 PROJECT_BAYS_FULL 且不改动便签。",
         request: {
           contentType: "application/json",
           body: {
@@ -854,7 +890,7 @@ function buildSchema({ host, port }) {
           200: "NOTE_SLICED",
           400: "INVALID_INPUT",
           404: "NOTE_NOT_FOUND",
-          409: "PROJECT_BAYS_FULL",
+          409: "PROJECT_BAYS_FULL | STALE_NOTE",
         },
       },
       {
@@ -894,6 +930,9 @@ function buildSchema({ host, port }) {
     models: {
       note: {
         id: "string (note_xxxxxxxx)",
+        taskId: "string (stable task id)",
+        updatedAt: "ISO-8601 string",
+        nextTaskId: "optional stable task id",
         slot: "integer 1|2|3",
         title: "string, 1..80 chars after trim",
         detail: "string, 0..200 chars after trim",
@@ -931,6 +970,10 @@ function buildSchema({ host, port }) {
       },
       drawerItem: {
         id: "string (drawer_xxxxxxxx)",
+        taskId: "string (stable task id)",
+        deferredUntil: "optional ISO-8601 string",
+        waitingForAgent: "optional boolean",
+        nextTaskId: "optional stable task id",
         title: "string, 1..80 chars after trim",
         detail: "string, 0..200 chars after trim",
         color: "cream|sage|apricot|null",
@@ -1072,6 +1115,7 @@ function buildSchema({ host, port }) {
       },
     },
     sseEvents: [
+      ...(hasExchange ? ["exchange_updated"] : []),
       "init",
       "note_added",
       "note_completed",
@@ -1091,11 +1135,12 @@ function buildSchema({ host, port }) {
 }
 
 /**
- * @param {{ store: import("../core/store.mjs").FocusStore, syncManager?: import("../core/sync.mjs").FocusSyncManager | null, rendererDir?: string, host?: string, port?: number, onReload?: (() => any) | null, onRelaunch?: (() => any) | null, onGetDiagnostics?: (() => any) | null }} options
+ * @param {{ store: import("../core/store.mjs").FocusStore, syncManager?: import("../core/sync.mjs").FocusSyncManager | null, exchangeFeed?: object | null, rendererDir?: string, host?: string, port?: number, onReload?: (() => any) | null, onRelaunch?: (() => any) | null, onGetDiagnostics?: (() => any) | null }} options
  */
 export function createApiServer({
   store,
   syncManager = null,
+  exchangeFeed = null,
   rendererDir,
   host = "127.0.0.1",
   port = DEFAULT_PORT,
@@ -1122,11 +1167,42 @@ export function createApiServer({
 
   /** @type {Map<import("node:http").ServerResponse, NodeJS.Timeout>} */
   const sseClients = new Map();
+  const exchangeClients = new WeakSet();
+  let exchangeReady = false;
+  let exchangeAttached = false;
+  const onExchange = (payload) => broadcast("exchange_updated", payload);
+
+  async function startExchange() {
+    if (!exchangeFeed || stopping || exchangeAttached || !isLoopback(server.address()?.address)) return;
+    exchangeFeed.on("updated", onExchange);
+    exchangeAttached = true;
+    try {
+      await exchangeFeed.start();
+      exchangeReady = !stopping;
+    } catch {
+      await stopExchange();
+      console.warn("Task feed unavailable. Local notes remain available.");
+    }
+  }
+
+  async function stopExchange() {
+    if (!exchangeAttached) return;
+    exchangeAttached = false;
+    exchangeReady = false;
+    exchangeFeed.off("updated", onExchange);
+    try {
+      await exchangeFeed.stop();
+    } catch {
+      console.warn("Task feed shutdown failed.");
+    }
+  }
+
   const storeListeners = new Map();
 
   function broadcast(event, payload) {
     const frame = `event: ${event}\ndata: ${JSON.stringify(payload ?? null)}\n\n`;
     for (const [res, timer] of sseClients) {
+      if (event === "exchange_updated" && !exchangeClients.has(res)) continue;
       if (res.writableEnded || res.destroyed) {
         clearInterval(timer);
         sseClients.delete(res);
@@ -1151,12 +1227,15 @@ export function createApiServer({
   sync.on("status", onSyncStatus);
 
   async function openSse(req, res) {
+    if (exchangeReady && localExchangeRequest(req)) {
+      exchangeClients.add(res);
+      for (const name of Object.keys(CORS_HEADERS)) res.removeHeader(name);
+    }
     res.writeHead(200, {
       "Content-Type": "text/event-stream; charset=utf-8",
       "Cache-Control": "no-cache",
       Connection: "keep-alive",
       "X-Accel-Buffering": "no",
-      ...CORS_HEADERS,
     });
 
     if (typeof res.flushHeaders === "function") res.flushHeaders();
@@ -1305,15 +1384,7 @@ export function createApiServer({
   }
 
   async function handleRequest(req, res) {
-    setCors(res);
-
     const method = (req.method || "GET").toUpperCase();
-
-    if (method === "OPTIONS") {
-      res.writeHead(204, CORS_HEADERS);
-      res.end();
-      return;
-    }
 
     const url = new URL(req.url || "/", "http://localhost");
 
@@ -1326,6 +1397,35 @@ export function createApiServer({
 
     if (pathname.length > 1 && pathname.endsWith("/")) {
       pathname = pathname.replace(/\/+$/, "") || "/";
+    }
+
+    if (pathname === "/api/exchange" || pathname === "/api/exchange/refresh") {
+      res.setHeader("Cache-Control", "no-store");
+      res.setHeader("Cross-Origin-Resource-Policy", "same-origin");
+      if (!exchangeReady) return notFound(res);
+      if (!localExchangeRequest(req)) {
+        return sendJson(res, 403, { ok: false, code: "LOCAL_ONLY" });
+      }
+      const refresh = pathname === "/api/exchange/refresh";
+      const allowed = refresh ? "POST" : "GET";
+      if (method !== allowed) return methodNotAllowed(res, allowed);
+      try {
+        const forceRefresh = /^(1|true|yes)$/i.test(url.searchParams.get("refresh") || "");
+        const result = refresh
+          ? await exchangeFeed.refresh({ reason: "manual" })
+          : await exchangeFeed.getFeed({ forceRefresh });
+        sendJson(res, 200, result ?? await exchangeFeed.getFeed({ forceRefresh: false }));
+      } catch {
+        sendJson(res, 503, { ok: false, code: "EXCHANGE_UNAVAILABLE" });
+      }
+      return;
+    }
+
+    setCors(res);
+    if (method === "OPTIONS") {
+      res.writeHead(204, CORS_HEADERS);
+      res.end();
+      return;
     }
 
     if (pathname === "/api/health") {
@@ -1604,6 +1704,7 @@ export function createApiServer({
         200,
         buildSchema({
           host,
+          hasExchange: exchangeReady && localExchangeRequest(req),
           port: server.address()?.port ?? serverPort,
         }),
       );
@@ -1855,6 +1956,7 @@ export function createApiServer({
       if (server.listening) {
         serverPort = server.address().port;
         await sync.start();
+        await startExchange();
         return api;
       }
 
@@ -1875,6 +1977,7 @@ export function createApiServer({
       });
 
       await sync.start();
+      await startExchange();
       return api;
     },
 
@@ -1882,6 +1985,7 @@ export function createApiServer({
       if (stopping) return;
       stopping = true;
 
+      await stopExchange();
       sync.off("status", onSyncStatus);
       await sync.stop();
 

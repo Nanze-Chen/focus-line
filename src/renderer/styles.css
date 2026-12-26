@@ -408,7 +408,7 @@ body.preview-mode .daily-drawer {
 
 /* Washi papers ------------------------------------------------------------ */
 
-.note {
+:is(.note, .gt-paper) {
   position: relative;
   isolation: isolate;
   width: var(--note-width);
@@ -431,7 +431,7 @@ body.preview-mode .daily-drawer {
     0 28px 44px -34px rgba(57, 41, 25, 0.34);
 }
 
-.note::before {
+:is(.note, .gt-paper)::before {
   content: "";
   position: absolute;
   top: 0;
@@ -451,7 +451,7 @@ body.preview-mode .daily-drawer {
 }
 
 /* The soft, lifted bottom-corner shadow of a sheet that is really hanging. */
-.note::after {
+:is(.note, .gt-paper)::after {
   content: "";
   position: absolute;
   right: 10%;
@@ -471,17 +471,17 @@ body.preview-mode .daily-drawer {
   pointer-events: none;
 }
 
-.note[data-color="cream"] {
+:is(.note, .gt-paper)[data-color="cream"] {
   background: linear-gradient(168deg, #FDF9F0 0%, #F7EFE0 100%);
   border-color: rgba(182, 156, 118, 0.28);
 }
 
-.note[data-color="sage"] {
+:is(.note, .gt-paper)[data-color="sage"] {
   background: linear-gradient(168deg, #F2F6EC 0%, #E7EEE0 100%);
   border-color: rgba(126, 150, 114, 0.26);
 }
 
-.note[data-color="apricot"] {
+:is(.note, .gt-paper)[data-color="apricot"] {
   background: linear-gradient(168deg, #FDF3EB 0%, #F7E8DB 100%);
   border-color: rgba(190, 140, 108, 0.26);
 }

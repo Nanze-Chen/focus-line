@@ -6,3 +6,7 @@ data/
 .scratch/
 context_engineering/
 tools/
+
+# Per-device connections and local instructions do not ship with the app.
+/local-adapters/
+/AGENTS.md

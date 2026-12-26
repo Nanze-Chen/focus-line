@@ -14,6 +14,7 @@
 const path = require("node:path");
 const fs = require("node:fs");
 const zlib = require("node:zlib");
+const { CHANNEL: GEORGE_CHANNEL, createGeorgeTaskReader } = require("./george-tasks.cjs");
 
 const {
   app,
@@ -356,6 +357,12 @@ async function setupBackend() {
 
   store = new storeModule.FocusStore();
   api = apiModule.createApiServer({
+    exchangeFeed: process.platform === "win32"
+      ? await require("../platforms/windows.cjs").createFeed().catch(() => {
+        console.warn("[Focus-Line] Optional device adapter unavailable. Using local cache.");
+        return null;
+      })
+      : null,
     store,
     rendererDir: path.join(__dirname, "../renderer"),
     host: "127.0.0.1",
@@ -572,7 +579,16 @@ function detachStoreListeners() {
 // Window
 // ---------------------------------------------------------------------------
 
+let closeSplit = null;
 function registerIpc() {
+  closeSplit = require("./split-ipc.cjs").installSplit({
+    ipcMain, dialog, engine: require("./agent-split.cjs"),
+    host: () => ({ mainWindow, targetPort, ownsApi: Boolean(api) }),
+  });
+  ipcMain.handle(GEORGE_CHANNEL, createGeorgeTaskReader(() => ({
+    mainWindow, targetPort, ownsApi: Boolean(api),
+  })));
+
   ipcMain.on("overlay:rope-drag", (event, phase) => {
     if (!isWindowUsable() || event.sender !== mainWindow.webContents) return;
     const point = screen.getCursorScreenPoint();
@@ -1292,6 +1308,8 @@ function cleanupScreenListeners() {
 }
 
 async function shutdown() {
+  closeSplit?.();
+  if (process.platform === "darwin") require("../platforms/macos.cjs").stop();
   quitting = true;
   cancelHideWindow();
   if (cursorTimer) {
@@ -1335,6 +1353,7 @@ async function shutdown() {
   }
 
   try {
+    ipcMain.removeHandler(GEORGE_CHANNEL);
     ipcMain.removeHandler("overlay:get-config");
     ipcMain.removeHandler("overlay:get-state");
   } catch {
@@ -1395,6 +1414,7 @@ async function bootstrap() {
   if (quitting || shutdownStarted) return;
   createTray();
   startCursorWatcher();
+  if (api && process.platform === "darwin") require("../platforms/macos.cjs").start();
 
   try {
     powerMonitor.on("resume", () => {

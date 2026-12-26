@@ -1,0 +1,91 @@
+/* Keep the current task readable. Additional actions appear on hover or focus. */
+.note:has(> .next-tools) { padding-bottom: 64px; }
+.note:has(> .next-tools) .note-title { -webkit-line-clamp: 2; }
+.note:has(> .next-tools):has(.note-resonance-row:not([hidden])) .note-detail {
+  -webkit-line-clamp: 1;
+}
+.next-tools {
+  position: absolute;
+  z-index: 3;
+  inset: auto 12px 35px;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  border-top: 1px dashed rgb(104 79 49 / 21%);
+}
+:is(.next-picker, .next-tools, .next-ghost-row) button:not(.ghost-pick) {
+  padding: 3px 4px;
+  min-height: 25px;
+  border: 0;
+  border-radius: 3px;
+  font: 500 11.5px/1.4 var(--humanist-font);
+  background: transparent;
+  color: #625545;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.next-tools button:first-child {
+  flex: 1;
+  overflow: hidden;
+  text-align: left;
+  text-overflow: ellipsis;
+}
+.next-tools button:not(:first-child) { flex: none; }
+.note:not(:hover):not(:focus-within) .next-tools button:not(:first-child) {
+  position: absolute;
+  pointer-events: none;
+  opacity: 0;
+}
+:is(.next-picker, .next-tools) button:is([data-action="pick-next"], [aria-pressed="true"]) {
+  color: #375e40;
+  font-weight: 600;
+}
+.next-picker {
+  position: absolute;
+  z-index: 5;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 12px 10px 9px;
+  background: inherit;
+  border-radius: inherit;
+  font: 13px/1.45 var(--humanist-font);
+}
+.next-picker-head, .next-option, .next-ghost-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 3px;
+}
+.next-picker-head { padding-left: 4px; }
+.next-options {
+  flex: 1;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+.next-options p { padding: 4px; color: var(--ink-soft); }
+.next-option { border-top: 1px solid rgb(104 79 49 / 16%); }
+.next-option > button:first-child, .next-ghost-row .ghost-pick {
+  flex: 1;
+  min-width: 0;
+  text-align: left;
+}
+.next-option > button:first-child { min-height: 36px; }
+.next-option :is(small, span) {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.next-option span { color: var(--ink); font-size: 13px; }
+.next-option small { color: var(--ink-soft); font-size: 11px; }
+:is(.next-picker, .next-tools, .next-ghost-row) button:not(.ghost-pick):is(:hover, :focus-visible),
+.next-picker button[aria-pressed="true"] {
+  background: rgb(83 118 77 / 12%);
+  color: #375e40;
+}
+:is(.next-picker, .next-tools, .next-ghost-row) button:focus-visible {
+  outline: 2px solid var(--olive);
+  outline-offset: -2px;
+}

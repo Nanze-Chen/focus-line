@@ -32,6 +32,8 @@ const host = process.env.FOCUS_LINE_HOST || "127.0.0.1";
 const port = resolvePort(process.env.FOCUS_LINE_PORT);
 
 const store = new FocusStore();
+// A standalone API or CLI process must not start the desktop task feed.
+// Only the running overlay may supply its optional exchangeFeed manager.
 const api = createApiServer({ store, rendererDir, host, port });
 
 try {
