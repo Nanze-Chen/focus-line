@@ -104,6 +104,15 @@ async function clientScenario(scenario) {
   const getProjectBay = () =>
     document.querySelector(`[data-bay-key="${projectId}"]`);
 
+  // SSE can display a card before submitBayForm clears and refocuses the input.
+  // Its success announcement runs after the final refresh and focus callback.
+  const waitForSubmission = (title) =>
+    waitFor(
+      () => document.getElementById("sr-status")?.textContent.includes(`「${title}」`),
+      4000,
+      `submission confirmation for ${title}`,
+    );
+
   // 1) Empty loose bay CTA button ("写一张散笺") focuses the loose .bay-input
   const emptyLooseBtn = getLooseBay()?.querySelector(
     '[data-bay-focus-input="loose"]',
@@ -190,8 +199,7 @@ async function clientScenario(scenario) {
     4000,
     "first loose card added via Enter key",
   );
-  await nextFrame();
-  await nextFrame();
+  await waitForSubmission("混元 harness 接入基座");
 
   const looseInputAfterEnter = getLooseBay()?.querySelector(".bay-input");
   const looseClearedAfterEnter = looseInputAfterEnter?.value === "";
@@ -211,7 +219,7 @@ async function clientScenario(scenario) {
     4000,
     "second loose card added via clicking ↵ submit button",
   );
-  await nextFrame();
+  await waitForSubmission("构建参数表配置器");
   const looseClearedAfterClick =
     getLooseBay()?.querySelector(".bay-input")?.value === "";
 
@@ -262,7 +270,7 @@ async function clientScenario(scenario) {
     4000,
     "first project step added via Enter",
   );
-  await nextFrame();
+  await waitForSubmission("tapd流水线联调");
 
   projInput = getProjectBay()?.querySelector(".bay-input");
   projInput.value = "补充回归验收";
@@ -277,6 +285,7 @@ async function clientScenario(scenario) {
     4000,
     "second project step added via clicking ↵ submit button",
   );
+  await waitForSubmission("补充回归验收");
 
   return {
     ok: true,
