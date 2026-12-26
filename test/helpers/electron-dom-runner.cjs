@@ -189,7 +189,13 @@ async function clientScenario(scenario) {
     4000,
     "first created card-pocket in rail",
   );
-  await sleep(80);
+  // The SSE update can render the pocket before the submit handler finishes
+  // refreshing the drawer. Wait for its success announcement before reopening.
+  await waitFor(
+    () => document.getElementById("sr-status")?.textContent.includes("改简历"),
+    4000,
+    "first pocket creation confirmation",
+  );
 
   const pocketTitlesAfterFirstSubmit = Array.from(
     getBay().querySelectorAll(".card-pocket .pocket-title"),

@@ -758,11 +758,17 @@ async function createOverlayWindow() {
     event.preventDefault();
   });
   mainWindow.setTitle("");
-  try {
-    mainWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
-  } catch {
-    // Only supported on some platforms.
-  }
+  const enableAllWorkspaces = () => {
+    try {
+      mainWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+    } catch {
+      // Only supported on some platforms.
+    }
+  };
+  // On macOS, changing the process type before the first show can leave
+  // the overlay off screen even when Electron reports it as visible.
+  if (process.platform === "darwin") mainWindow.once("show", enableAllWorkspaces);
+  else enableAllWorkspaces();
   mainWindow.setSkipTaskbar(true);
   mainWindow.setMenuBarVisibility(false);
   mainWindow.setIgnoreMouseEvents(true, { forward: true });

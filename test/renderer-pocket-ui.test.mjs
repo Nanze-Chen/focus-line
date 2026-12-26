@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import ELECTRON_BIN from "electron";
 
 import { FocusStore } from "../src/core/store.mjs";
 import { createApiServer } from "../src/server/api.mjs";
@@ -14,13 +15,6 @@ const __dirname = path.dirname(__filename);
 const ROOT_DIR = path.resolve(__dirname, "..");
 const RENDERER_DIR = path.join(ROOT_DIR, "src", "renderer");
 const RUNNER_PATH = path.join(__dirname, "helpers", "electron-dom-runner.cjs");
-const ELECTRON_BIN = path.join(
-  ROOT_DIR,
-  "node_modules",
-  "electron",
-  "dist",
-  process.platform === "win32" ? "electron.exe" : "electron",
-);
 
 async function runElectronDomScenario(
   url,
