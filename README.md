@@ -28,7 +28,7 @@
 
 ## 快速开始
 
-环境：Node.js 20+，Windows 10/11 或 macOS（Electron 35）。
+环境：Node.js 22.12+，Windows 10/11 或 macOS（Electron 45）。
 
 ```powershell
 npm install
