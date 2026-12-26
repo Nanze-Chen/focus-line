@@ -8,6 +8,7 @@
     "focus-line": "./bin/focus-line.mjs"
   },
   "scripts": {
+    "postinstall": "node -e \"const fs=require('node:fs');if((process.env.HTTPS_PROXY||process.env.HTTP_PROXY||process.env.https_proxy||process.env.http_proxy)&&!process.env.ELECTRON_GET_USE_PROXY)process.env.ELECTRON_GET_USE_PROXY='true';if(fs.existsSync('./node_modules/electron/install.js'))require('./node_modules/electron/install.js')\"",
     "test": "node --test test/*.test.mjs",
     "api": "node src/server/start-api.mjs",
     "cli": "node bin/focus-line.mjs",
@@ -15,10 +16,10 @@
     "start": "electron ."
   },
   "engines": {
-    "node": ">=20"
+    "node": ">=22.12.0"
   },
   "devDependencies": {
-    "electron": "^35.0.0"
+    "electron": "^45.8.2"
   },
   "license": "MIT"
 }
