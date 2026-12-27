@@ -104,6 +104,53 @@ async function clientScenario(scenario) {
   const getAddBtn = () =>
     document.querySelector(`${baySelector} .bay-add-pocket-btn`);
 
+  if (scenario.move) {
+    const { rope, spare, foreignProject } = scenario.move;
+    const item = id => getBay().querySelector(`[data-drag-item="${id}"]`);
+    const named = () => getBay().querySelector(".card-pocket:not(.card-pocket--unassigned)");
+    const visible = id => {
+      const card = item(id);
+      if (!card || !card.draggable) return false;
+      const rect = card.getBoundingClientRect();
+      const area = getBay().getBoundingClientRect();
+      return rect.width > 0 && rect.height > 0 && rect.top >= area.top && rect.bottom <= area.bottom;
+    };
+    const before = getBay().innerText.includes(rope.title);
+    getAddBtn().click();
+    await nextFrame();
+    const during = getBay().innerText.includes(rope.title);
+    const input = getBay().querySelector(".pocket-create-input");
+    input.value = "折纸";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    input.form.requestSubmit();
+    await waitFor(() => named() && item(rope.id), 4000, "unassigned rope card after new pocket");
+    await sleep(300);
+    const after = visible(rope.id);
+    const drag = (card, target) => {
+      const dataTransfer = new DataTransfer();
+      const dispatch = (node, name) => node.dispatchEvent(new DragEvent(name, {
+        dataTransfer, bubbles:true, cancelable:true,
+      }));
+      dispatch(card, "dragstart");
+      dispatch(target, "dragover");
+      const accepted = !dispatch(target, "drop");
+      dispatch(card, "dragend");
+      return accepted;
+    };
+    const foreign = document.querySelector(`[data-bay-key="${foreignProject}"] .card-pocket:not(.card-pocket--unassigned)`);
+    drag(item(rope.id), foreign);
+    await sleep(100);
+    const stayed = !!item(rope.id)?.closest(".card-pocket--unassigned");
+    drag(item(rope.id), named());
+    await waitFor(() => named()?.contains(item(rope.id)), 4000, "move rope note");
+    const stable = item(rope.id).innerText.includes(rope.title);
+    const card = document.querySelector(`[data-drag-item="${spare.id}"]`);
+    drag(card, document.querySelector(`[data-bay-key="${foreignProject}"] .card-pocket:not(.card-pocket--unassigned)`));
+    await waitFor(() => document.querySelector(`[data-bay-key="${foreignProject}"] .card-pocket:not(.card-pocket--unassigned) [data-drag-item="${spare.id}"]`),
+      4000, "move queued card");
+    return { before, during, after, stayed, stable };
+  }
+
   // Step 1: Click "+ 牌袋" on a project that currently has 0 pockets
   getAddBtn().click();
   await nextFrame();

@@ -4839,28 +4839,76 @@ body.overlay-mode .inspector {
 
 /* Pockets rail ------------------------------------------------------------ */
 
-.bay-pockets-rail {
+/* The return target stays visible while the pocket destinations scroll. */
+.bay-pockets-rail,
+.bay-pocket-list {
   display: flex;
   flex: 1;
   flex-direction: column;
-  gap: 5px;
+  gap: 6px;
   min-height: 0;
+}
+
+.bay-pockets-rail {
   margin: 3px -2px 0;
-  padding: 2px 3px 2px 2px;
+  padding: 2px;
+}
+
+.bay-pocket-list,
+.bay-rope-list,
+.bay-rope-list + .bay-stack,
+.card-pocket--unassigned .pocket-contents {
+  min-height: 0;
   overflow-x: hidden;
   overflow-y: auto;
   overscroll-behavior: contain;
   scrollbar-width: thin;
-  scrollbar-color: rgba(146, 116, 80, 0.32) transparent;
+  scrollbar-color: rgba(146, 116, 80, 0.4) transparent;
 }
 
-.bay-pockets-rail::-webkit-scrollbar {
-  width: 4px;
+.bay-pocket-list { padding: 2px; margin: -2px; }
+.bay-rope-list { max-height: 42%; margin-bottom: 6px; }
+.bay-rope-list + .bay-stack > :not(.bay-fanned-list) { flex-shrink: 0; }
+.pocket-contents:empty { display: none; }
+.bay-rope-list > * + *, .pocket-contents > * + * { margin-top: 4px; }
+
+.bay-rope-task {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 5px;
+  padding: 6px;
+  border: 1px solid rgba(114, 141, 90, 0.34);
+  border-left: 3px solid #86a176;
+  border-radius: 3px;
+  background: linear-gradient(160deg, #f6f9ef, #eef3e7);
+  box-shadow: 0 2px 3px rgba(48, 46, 24, 0.06);
 }
 
-.bay-pockets-rail::-webkit-scrollbar-thumb {
-  border-radius: 999px;
-  background: rgba(146, 116, 80, 0.3);
+.bay-rope-task .pocket-on-rope {
+  padding: 0 4px;
+  color: #436341;
+  background: rgba(108, 144, 81, 0.09);
+  border-color: rgba(108, 144, 81, 0.2);
+  font-family: var(--humanist-font);
+  font-size: 10px;
+  cursor: inherit;
+}
+
+.bay-rope-task .pocket-move-tray { grid-column: 1 / -1; margin: 0; }
+.pocket-count { font: 10px/1.4 var(--humanist-font); color: #675039; }
+.deck-bay [data-drag-item][draggable="true"] { cursor: grab; }
+.deck-bay .is-moving-card { cursor: grabbing; opacity: 0.55; }
+.deck-bay .card-pocket.is-pocket-target {
+  border-color: #577c48;
+  background: #e4edda;
+  box-shadow: inset 0 0 0 1px #577c48;
+}
+
+.deck-bay [data-toggle-move]:focus-visible,
+.deck-bay [data-move-pocket]:focus-visible {
+  outline: 2px solid #4b7857;
+  outline-offset: 1px;
 }
 
 /* Stitched kraft-linen card pocket ---------------------------------------- */
@@ -4884,9 +4932,22 @@ body.overlay-mode .inspector {
 }
 
 .card-pocket--unassigned {
+  max-height: 48%;
   border-style: dashed;
   background: rgba(232, 223, 207, 0.48);
 }
+
+.card-pocket--unassigned .pocket-fanned-list {
+  max-height: none;
+  padding: 0;
+  overflow: visible;
+}
+
+.card-pocket--unassigned .bay-form { flex: none; }
+.pocket-contents :is(.bay-fanned-actions, .pocket-card-actions, .pocket-card-bar, .bay-fanned-foot) {
+  flex-wrap: wrap;
+}
+.pocket-contents :is(.bay-fanned-action, .pocket-card-action) { font-size: 9.5px; }
 
 .pocket-head {
   display: flex;

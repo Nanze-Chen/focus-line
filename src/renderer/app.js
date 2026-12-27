@@ -151,6 +151,9 @@
   let openPocketInputKey = null;
   let activeStampTarget = null;
   let activeMoveDrawerId = null;
+  let activeMoveKind = "drawer";
+  let pocketDrag = null;
+  const movingItems = new Set();
   let activeResonanceKey = "";
   const bayDrafts = new Map();
   let focusedBayDraft = null;
@@ -2263,6 +2266,7 @@
       if (!raw || typeof raw !== "object") continue;
       items.push({
         id: String(raw.id || `drawer-${index}`),
+        updatedAt: typeof raw.updatedAt === "string" ? raw.updatedAt : undefined,
         taskId: typeof raw.taskId === "string" ? raw.taskId : "",
         deferredUntil: typeof raw.deferredUntil === "string" ? raw.deferredUntil : "",
         waitingForAgent: raw.waitingForAgent === true,
@@ -2633,7 +2637,9 @@
       const slot = project.activeSlots[0] || 1;
       const badge = document.createElement("span");
       badge.className = "bay-on-rope";
-      badge.textContent = `绳上 ${pad(slot)}`;
+      badge.textContent = project.activeNoteCount > 1
+        ? `绳上 ${project.activeNoteCount} 张`
+        : `绳上 ${pad(slot)}`;
       badge.title = `绳上 ${project.activeNoteCount} 张 · 夹位 ${project.activeSlots
         .map((value) => pad(value))
         .join(" / ")}`;
@@ -2849,7 +2855,7 @@
     if (activeStampTarget && activeStampTarget.id === item.id) {
       container.append(createStampTray(item, project));
     }
-    if (activeMoveDrawerId === item.id && project) {
+    if (activeMoveKind === "drawer" && activeMoveDrawerId === item.id && project) {
       container.append(createPocketMoveTray(item, project));
     }
   }
@@ -3015,6 +3021,7 @@
     for (const [index, item] of items.entries()) {
       const row = document.createElement("div");
       row.className = "bay-fanned-item";
+      if (project) markPocketSource(row, item, project, "drawer");
       row.dataset.color = VALID_COLORS.has(item.color) ? item.color : "cream";
       row.setAttribute("role", "listitem");
       if (item.resonanceKey) row.dataset.resonanceKey = item.resonanceKey;
@@ -3103,7 +3110,7 @@
 
       if (
         (activeStampTarget && activeStampTarget.id === item.id) ||
-        activeMoveDrawerId === item.id
+        (activeMoveKind === "drawer" && activeMoveDrawerId === item.id)
       ) {
         const trayWrap = document.createElement("div");
         trayWrap.className = "bay-fanned-tray";
@@ -3288,10 +3295,11 @@
     return tray;
   }
 
-  function createPocketMoveTray(item, project) {
+  function createPocketMoveTray(item, project, kind = "drawer") {
     const tray = document.createElement("div");
     tray.className = "pocket-move-tray";
     tray.dataset.moveTray = item.id;
+    tray.dataset.moveKind = kind;
     const options = [
       `<button type="button" class="pocket-move-option${!item.pocketId ? " is-active" : ""}" data-move-pocket="" title="留在这条主线的未入袋主脉">主脉 · 未入袋</button>`,
     ];
@@ -3313,9 +3321,40 @@
     return tray;
   }
 
+  function markPocketSource(card, item, project, kind) {
+    card.dataset.dragItem = item.id;
+    card.dataset.moveKind = kind;
+    card.draggable = project.pockets.length > 0;
+    if (card.draggable) card.title = "拖到同一主线的牌袋，或点「袋」选择";
+  }
+
+  // A reference to a live clip is not a drawer item. Do not give it pull,
+  // complete or delete controls, or change its slot when moving it.
+  function createRopeTask(note, project) {
+    const card = document.createElement("article");
+    card.className = "bay-rope-task";
+    markPocketSource(card, note, project, "notes");
+    if (note.resonanceKey) card.dataset.resonanceKey = note.resonanceKey;
+    const slot = document.createElement("span");
+    slot.className = "pocket-on-rope";
+    slot.textContent = `绳上 ${pad(note.slot)}`;
+    const title = document.createElement("span");
+    title.className = "bay-status-title";
+    title.textContent = note.title;
+    title.title = note.title;
+    const move = createMicroAction("袋", "toggleMove", note.id,
+      `为绳上第 ${note.slot} 张「${note.title}」选择牌袋`);
+    card.append(slot, title, move);
+    if (activeMoveKind === "notes" && activeMoveDrawerId === note.id) {
+      card.append(createPocketMoveTray(note, project, "notes"));
+    }
+    return card;
+  }
+
   function createPocketTopCard(item, project) {
     const card = document.createElement("article");
     card.className = "pocket-top-card";
+    markPocketSource(card, item, project, "drawer");
     card.dataset.color = VALID_COLORS.has(item.color)
       ? item.color
       : VALID_COLORS.has(project?.color)
@@ -3389,7 +3428,7 @@
     card.append(bar);
     if (
       (activeStampTarget && activeStampTarget.id === item.id) ||
-      activeMoveDrawerId === item.id
+      (activeMoveKind === "drawer" && activeMoveDrawerId === item.id)
     ) {
       card.classList.add("is-tray-open");
     }
@@ -3411,7 +3450,7 @@
     card.dataset.pocketKey = pocketKey;
     if (pocket.id) card.dataset.pocketId = pocket.id;
 
-    const expanded = expandedPocketKeys.has(pocketKey);
+    const expanded = unassigned || expandedPocketKeys.has(pocketKey);
     const hiddenItems = expanded ? [] : pocketItems.slice(1);
     const hiddenKeys = [
       ...new Set(hiddenItems.map((item) => item.resonanceKey).filter(Boolean)),
@@ -3434,24 +3473,22 @@
 
     head.append(stud, title);
 
-    const ropeNotes = model.notes.filter(
-      (note) =>
-        note.projectId === project.id &&
-        (note.pocketId || "") === (pocket.id || ""),
+    const ropeNotes = model.notes.filter((note) =>
+      note.projectId === project.id && (unassigned
+        ? !project.pockets.some((entry) => entry.id === note.pocketId)
+        : note.pocketId === pocket.id),
     );
-    if (ropeNotes.length > 0) {
-      const badge = document.createElement("span");
-      badge.className = "pocket-on-rope";
-      badge.textContent = `绳 ${pad(ropeNotes[0].slot)}`;
-      const keys = [
-        ...new Set(ropeNotes.map((note) => note.resonanceKey).filter(Boolean)),
-      ];
-      if (keys.length > 0) badge.dataset.resonanceKeys = keys.join("|");
-      badge.title = `这一袋有 ${ropeNotes.length} 张挂上绳`;
-      head.append(badge);
+    if (ropeNotes.length) card.classList.remove("card-pocket--empty");
+    if (unassigned) {
+      const count = document.createElement("span");
+      count.className = "pocket-count";
+      count.textContent = pocketItems.length || ropeNotes.length
+        ? `${pocketItems.length + ropeNotes.length} 张`
+        : "拖回这里";
+      head.append(count);
     }
 
-    if (pocketItems.length > 1) {
+    if (!unassigned && pocketItems.length > 1) {
       const depth = document.createElement("button");
       depth.type = "button";
       depth.className = "pocket-depth-btn";
@@ -3496,18 +3533,26 @@
 
     card.append(head);
 
+    // Keep every live clip accessible even when its drawer stack is folded.
+    const body = document.createElement("div");
+    body.className = "pocket-contents";
+    if (unassigned) body.dataset.scrollKey = `unassigned:${project.id}`;
+    for (const note of ropeNotes) body.append(createRopeTask(note, project));
+    card.append(body);
     if (expanded && pocketItems.length > 0) {
       const fanned = createFannedList(pocketItems, project, pocketKey);
       fanned.classList.add("pocket-fanned-list");
-      card.append(fanned);
-      const collapse = document.createElement("button");
-      collapse.type = "button";
-      collapse.className = "pocket-step-add";
-      collapse.dataset.pocketDepth = pocketKey;
-      collapse.textContent = "↑ 收拢袋口";
-      card.append(collapse);
+      body.append(fanned);
+      if (!unassigned) {
+        const collapse = document.createElement("button");
+        collapse.type = "button";
+        collapse.className = "pocket-step-add";
+        collapse.dataset.pocketDepth = pocketKey;
+        collapse.textContent = "↑ 收拢袋口";
+        card.append(collapse);
+      }
     } else if (pocketItems.length > 0) {
-      card.append(createPocketTopCard(pocketItems[0], project));
+      body.append(createPocketTopCard(pocketItems[0], project));
       if (pocketItems.length === 1) {
         const lip = document.createElement("div");
         lip.className = "pocket-lip-cuff pocket-lip-cuff--slim";
@@ -3532,7 +3577,7 @@
         lip.append(tag, lipTitle);
         card.append(lip);
       }
-    } else {
+    } else if (!unassigned && !ropeNotes.length) {
       const hint = document.createElement("p");
       hint.className = "pocket-empty-hint";
       hint.textContent = "空袋 · 先写下这一支能动手的第一步";
@@ -3608,29 +3653,30 @@
 
     const rail = document.createElement("div");
     rail.className = "bay-pockets-rail";
-    rail.dataset.scrollKey = `rail:${project.id}`;
+    const pockets = document.createElement("div");
+    pockets.className = "bay-pocket-list";
+    pockets.dataset.scrollKey = `rail:${project.id}`;
 
     const pocketIds = new Set(project.pockets.map((pocket) => pocket.id));
     const unassigned = items.filter(
       (item) => !item.pocketId || !pocketIds.has(item.pocketId),
     );
-    if (unassigned.length > 0) {
-      rail.append(
-        createCardPocketElement({
-          project,
-          pocket: { id: "", title: "主脉 · 未入袋" },
-          pocketKey: `${project.id}:unassigned`,
-          pocketItems: unassigned,
-          unassigned: true,
-        }),
-      );
-    }
+    // Always keep a return target, even after the last loose card is moved.
+    rail.append(
+      createCardPocketElement({
+        project,
+        pocket: { id: "", title: "主脉 · 未入袋" },
+        pocketKey: `${project.id}:unassigned`,
+        pocketItems: unassigned,
+        unassigned: true,
+      }),
+    );
 
     for (const pocket of project.pockets) {
       const pocketItems = items.filter(
         (item) => (item.pocketId || "") === pocket.id,
       );
-      rail.append(
+      pockets.append(
         createCardPocketElement({
           project,
           pocket,
@@ -3649,7 +3695,8 @@
       add.disabled = true;
       add.textContent = "已达到 12 个牌袋上限";
     }
-    rail.append(add);
+    pockets.append(add);
+    rail.append(pockets);
 
     bay.append(rail);
     return bay;
@@ -3718,26 +3765,140 @@
     }
   }
 
-  async function moveDrawerItemPocket(item, targetPocketId) {
-    if (!item) return;
-    try {
-      const result = await apiRequest(
-        `/api/drawer/${encodeURIComponent(item.id)}`,
-        {
-          method: "PATCH",
-          body: { pocketId: targetPocketId || null },
-        },
-      );
-      if (!result.response.ok || !result.data.ok) {
-        throw new Error(result.data.error || `移入牌袋失败（HTTP ${result.status}）`);
-      }
+  function moveSource(kind, id) {
+    const items = kind === "notes" ? model.notes : drawerModel.items;
+    return items.find((item) => item.id === id);
+  }
+
+  async function moveIntoPocket(kind, item, pocketId, restoreFocus = false) {
+    const key = `${kind}:${item.id}`;
+    const project = activeProjects().find((entry) => entry.id === item.projectId);
+    const pocket = project?.pockets.find((entry) => entry.id === pocketId);
+    if (!project || (pocketId && !pocket) || movingItems.has(key)) return;
+    if (item.pocketId === pocketId) {
       activeMoveDrawerId = null;
-      await Promise.all([refreshDrawer(), refreshProjects()]);
-      announce(`已将「${item.title}」移入并行牌袋。`);
+      renderDeckBays();
+      return;
+    }
+    movingItems.add(key);
+    try {
+      // Patch only membership, in place. The store compares this version under
+      // its lock, including updates committed between drag start and drop.
+      const result = await apiRequest(`/api/${kind}/${encodeURIComponent(item.id)}`, {
+        method: "PATCH",
+        body: { pocketId: pocketId || null, expectedUpdatedAt: item.updatedAt },
+      });
+      if (!result.response.ok || !result.data.ok) {
+        throw new Error(result.data.error || "任务已变化，请重新选择");
+      }
+      if (activeMoveDrawerId === item.id && activeMoveKind === kind) activeMoveDrawerId = null;
+      // Reveal the moved card even if it sorts behind another card in this pocket.
+      if (pocket && kind === "drawer") expandedPocketKeys.add(`${project.id}:${pocket.id}`);
+      await Promise.all([kind === "notes" ? refreshNotes() : refreshDrawer(), refreshProjects()]);
+      const destination = pocket ? `「${pocket.title}」` : "主脉 · 未入袋";
+      announce(`已将「${item.title}」移至${destination}。`);
+      const group = Array.from(deckBays.querySelectorAll("[data-pocket-key]")).find(
+        (el) => el.dataset.pocketKey === `${project.id}:${pocketId || "unassigned"}`,
+      );
+      if (group && isDrawerOpen) {
+        const moved = Array.from(group.querySelectorAll("[data-drag-item]")).find(
+          (el) => el.dataset.dragItem === item.id && el.dataset.moveKind === kind,
+        );
+        moved?.scrollIntoView({ block: "nearest", inline: "nearest" });
+        if (restoreFocus && document.activeElement === document.body) {
+          (moved?.querySelector("[data-toggle-move]") || group.querySelector("button"))?.focus();
+        }
+      }
     } catch (error) {
       announce(`移入牌袋失败：${error.message}`);
-      await refreshDrawer();
+      showCalmReminder("未能移入牌袋", error.message);
+      await Promise.all([refreshNotes(), refreshDrawer(), refreshProjects()]);
+    } finally {
+      movingItems.delete(key);
     }
+  }
+
+  function clearPocketDrag() {
+    if (!pocketDrag) return;
+    pocketDrag.source.classList.remove("is-moving-card");
+    pocketDrag.target?.classList.remove("is-pocket-target");
+    pocketDrag = null;
+  }
+
+  function bindPocketDrag() {
+    if (!deckBays) return;
+    // Carry only a marker. Never import text, a file or an ID from a drop.
+    const marker = "application/x-focus-line-pocket";
+    let pressedControl = null;
+    deckBays.addEventListener("pointerdown", (event) => {
+      pressedControl = event.target.closest("button,input,textarea,select,[contenteditable]");
+    }, true);
+    deckBays.addEventListener("pointerup", () => { pressedControl = null; });
+    deckBays.addEventListener("dragstart", (event) => {
+      const source = event.target.closest("[data-drag-item]");
+      if (!source) return;
+      const kind = source.dataset.moveKind;
+      const item = moveSource(kind, source.dataset.dragItem);
+      if (!source.draggable || !item || !isDrawerOpen || !event.dataTransfer ||
+          source.contains(pressedControl) || event.target.closest("button,input,textarea") ||
+          movingItems.has(`${kind}:${item.id}`)) {
+        event.preventDefault();
+        return;
+      }
+      clearPocketDrag();
+      event.dataTransfer.effectAllowed = "move";
+      event.dataTransfer.setData(marker, "move");
+      pocketDrag = { source, kind, item, target: null };
+      source.classList.add("is-moving-card");
+    });
+
+    function targetFor(event) {
+      const group = event.target.closest(".card-pocket");
+      if (!group || !pocketDrag || !isDrawerOpen || !pocketDrag.source.isConnected) return null;
+      const { item } = pocketDrag;
+      if (event.target.closest("input,textarea,[contenteditable]") ||
+          group.closest("[data-bay-key]")?.dataset.bayKey !== item.projectId ||
+          (group.dataset.pocketId || "") === item.pocketId) return null;
+      return group;
+    }
+
+    deckBays.addEventListener("dragover", (event) => {
+      if (!pocketDrag || !event.dataTransfer) return;
+      const target = targetFor(event);
+      if (pocketDrag.target !== target) {
+        pocketDrag.target?.classList.remove("is-pocket-target");
+        target?.classList.add("is-pocket-target");
+        pocketDrag.target = target;
+      }
+      // The list may be longer than the bay. Keep the loose cards fixed and
+      // scroll only this project's destinations when hovering its edge.
+      const list = event.target.closest(".bay-pocket-list");
+      if (list && list.closest("[data-bay-key]")?.dataset.bayKey === pocketDrag.item.projectId) {
+        const rect = list.getBoundingClientRect();
+        if (event.clientY < rect.top + 16) list.scrollTop -= 18;
+        else if (event.clientY > rect.bottom - 16) list.scrollTop += 18;
+      }
+      event.preventDefault();
+      event.dataTransfer.dropEffect = target ? "move" : "none";
+    });
+    deckBays.addEventListener("dragleave", (event) => {
+      const target = pocketDrag?.target;
+      if (target && !target.contains(event.relatedTarget)) {
+        target.classList.remove("is-pocket-target");
+        pocketDrag.target = null;
+      }
+    });
+    deckBays.addEventListener("drop", (event) => {
+      if (!pocketDrag) return;
+      event.preventDefault();
+      const target = targetFor(event);
+      const { kind, item } = pocketDrag;
+      clearPocketDrag();
+      if (target && event.dataTransfer?.getData(marker) === "move") {
+        void moveIntoPocket(kind, item, target.dataset.pocketId || "");
+      }
+    });
+    deckBays.addEventListener("dragend", clearPocketDrag);
   }
 
   async function submitPocketCreateForm(form) {
@@ -3859,15 +4020,27 @@
     if (creatingPocketProjectId === project.id) {
       bay.append(createPocketCreateForm(project));
     }
-    bay.append(
-      createBayForm(project.id, project),
-      createBayStack({ key: project.id, project, slot, items }),
-    );
+    bay.append(createBayForm(project.id, project));
+    const ropeNotes = model.notes.filter((note) => note.projectId === project.id);
+    if (ropeNotes.length) {
+      const live = document.createElement("div");
+      live.className = "bay-rope-list";
+      live.dataset.scrollKey = `rope:${project.id}`;
+      for (const note of ropeNotes) live.append(createRopeTask(note, project));
+      bay.append(live);
+    }
+    if (creatingPocketProjectId === project.id && items.length) {
+      bay.append(createFannedList(items, project, project.id));
+    } else if (items.length || !ropeNotes.length) {
+      bay.append(createBayStack({ key: project.id, project, slot, items }));
+    }
     return bay;
   }
 
   function renderDeckBays() {
     if (!deckBays) return;
+    // A refreshed snapshot invalidates the source DOM and any in-flight drag.
+    clearPocketDrag();
     captureBayDrafts();
 
     const projects = activeProjects().slice(0, 4);
@@ -3914,7 +4087,7 @@
     }
     if (
       activeMoveDrawerId &&
-      !drawerModel.items.some((item) => item.id === activeMoveDrawerId)
+      !moveSource(activeMoveKind, activeMoveDrawerId)
     ) {
       activeMoveDrawerId = null;
     }
@@ -3998,6 +4171,7 @@
 
   function applyDrawerOpenState(open) {
     isDrawerOpen = Boolean(open);
+    if (!isDrawerOpen) clearPocketDrag();
     app?.classList.toggle("drawer-open", isDrawerOpen);
     holdingDrawer?.classList.toggle("is-open", isDrawerOpen);
     drawerTrigger?.classList.toggle("is-open", isDrawerOpen);
@@ -6538,6 +6712,7 @@
       }
     });
 
+    bindPocketDrag();
     deckBays?.addEventListener("click", (event) => {
       const target = event.target instanceof Element ? event.target : null;
       if (!target) return;
@@ -6690,14 +6865,19 @@
 
       const moveToggleBtn = target.closest("[data-toggle-move]");
       if (moveToggleBtn) {
-        const item = drawerModel.items.find(
-          (candidate) => candidate.id === moveToggleBtn.dataset.toggleMove,
-        );
+        const kind = moveToggleBtn.closest("[data-drag-item]")?.dataset.moveKind || "drawer";
+        const item = moveSource(kind, moveToggleBtn.dataset.toggleMove);
         if (item) {
-          activeMoveDrawerId =
-            activeMoveDrawerId === item.id ? null : item.id;
+          const alreadyOpen = activeMoveKind === kind && activeMoveDrawerId === item.id;
+          activeMoveDrawerId = alreadyOpen ? null : item.id;
+          activeMoveKind = kind;
           activeStampTarget = null;
           renderDeckBays();
+          if (!alreadyOpen) {
+            const tray = deckBays.querySelector(".pocket-move-tray");
+            tray?.scrollIntoView({ block: "nearest" });
+            if (!event.detail) tray?.querySelector("button")?.focus();
+          }
         }
         return;
       }
@@ -6705,15 +6885,9 @@
       const moveOptionBtn = target.closest("[data-move-pocket]");
       if (moveOptionBtn) {
         const tray = moveOptionBtn.closest(".pocket-move-tray");
-        const item = drawerModel.items.find(
-          (candidate) => candidate.id === tray?.dataset.moveTray,
-        );
-        if (item) {
-          void moveDrawerItemPocket(
-            item,
-            moveOptionBtn.dataset.movePocket || "",
-          );
-        }
+        const kind = tray?.dataset.moveKind;
+        const item = moveSource(kind, tray?.dataset.moveTray);
+        if (item) void moveIntoPocket(kind, item, moveOptionBtn.dataset.movePocket || "", !event.detail);
         return;
       }
 

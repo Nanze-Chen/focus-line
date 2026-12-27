@@ -981,8 +981,14 @@ export class FocusStore extends EventEmitter {
       const touchedDrawer = this.drawer.filter(
         (item) => item.pocketId === removed.id,
       );
-      for (const note of touchedNotes) note.pocketId = null;
-      for (const item of touchedDrawer) item.pocketId = null;
+      // Removing a pocket is a placement edit too. A drag that started
+      // before this change must not restore a stale assignment.
+      const affected = [...touchedNotes, ...touchedDrawer];
+      const originals = affected.map(entry => ({ ...entry }));
+      for (const entry of affected) {
+        entry.pocketId = null;
+        stampFields(entry, ["pocketId"], nextEditTime(entry));
+      }
 
       try {
         await this._persistProjects();
@@ -990,8 +996,10 @@ export class FocusStore extends EventEmitter {
         if (touchedDrawer.length > 0) await this._persistDrawer();
       } catch (error) {
         project.pockets.splice(pocketIndex, 0, removed);
-        for (const note of touchedNotes) note.pocketId = removed.id;
-        for (const item of touchedDrawer) item.pocketId = removed.id;
+        affected.forEach((entry, i) => {
+          if (!Object.hasOwn(originals[i], "fieldAt")) delete entry.fieldAt;
+          Object.assign(entry, originals[i]);
+        });
         throw error;
       }
 
@@ -2092,6 +2100,9 @@ export class FocusStore extends EventEmitter {
       }
 
       const current = this.drawer[index];
+      if (input.expectedUpdatedAt !== undefined && input.expectedUpdatedAt !== current.updatedAt) {
+        return staleNote();
+      }
       const next = cloneNote(current);
       if (input.deferToday !== undefined && typeof input.deferToday !== "boolean") {
         return invalidInput("deferToday 必须是布尔值");

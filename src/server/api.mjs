@@ -546,13 +546,14 @@ function buildSchema({ host, port, hasExchange = false }) {
       {
         method: "PATCH",
         path: "/api/drawer/:id",
-        description: "更新暂存抽屉里某件事的 title、detail、color。布尔值 deferToday、waitingForAgent 可分别开启或解除今日暂缓、等待 Agent。",
+        description: "更新暂存抽屉里的 title、detail、color。传 pocketId 在同一主线归袋，传 null 移出牌袋。可传 expectedUpdatedAt 防止覆盖新编辑。布尔值 deferToday、waitingForAgent 可分别开启或解除今日暂缓、等待 Agent。",
         request: {
           contentType: "application/json",
           body: { title: "新的标题", detail: "新的说明", color: "apricot" },
         },
         statuses: {
           200: "DRAWER_UPDATED",
+          409: "STALE_NOTE",
           400: "INVALID_INPUT",
           404: "DRAWER_ITEM_NOT_FOUND",
         },

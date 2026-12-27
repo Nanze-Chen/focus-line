@@ -192,3 +192,28 @@ test("renderer UI: clicking + 牌袋 in a 0-pocket project bay opens form, creat
   assert.equal(fourthAttempt.code, "CLOTHESLINE_FULL");
   assert.equal((await store.listNotes()).count, 3);
 });
+
+test("first pocket retains a lone rope task, and only same-column drops move the original cards", async t => {
+  const temp = await fs.mkdtemp(path.join(os.tmpdir(),"focus-pocket-drag-"));
+  const store = new FocusStore({ dataDir:path.join(temp,"data") });
+  const api = createApiServer({store, port:0, rendererDir:RENDERER_DIR, syncManager:null});
+  await api.start();
+  t.after(async () => {
+    await api.stop();
+    await fs.rm(temp,{recursive:true,force:true,maxRetries:5});
+  });
+  const projectId = (await store.addProject({ title:"比赛" })).project.id;
+  const foreignProject = (await store.addProject({ title:"野餐" })).project.id;
+  const rope = (await store.addNote({ title:"试飞纸飞机", slot:2, projectId })).note;
+  const basket = (await store.addPocket(foreignProject,{ title:"餐篮" })).pocket.id;
+  const existing = (await store.addToDrawer({ title:"带杯子", projectId:foreignProject, pocketId:basket })).item;
+  const spare = (await store.addToDrawer({ title:"带餐巾", projectId:foreignProject })).item;
+  const result = await runElectronDomScenario(
+    `http://127.0.0.1:${api.getPort()}/?mode=overlay&apiPort=${api.getPort()}`,
+    { projectId, move:{rope,spare,foreignProject} }, path.join(temp,"profile"), {mockBridge:true},
+  );
+  assert.deepEqual(result,{before:true,during:true,after:true,stayed:true,stable:true,consoleErrors:[]});
+  const pocket = (await store.listProjects()).projects.find(p=>p.id===projectId).pockets[0];
+  assert.deepEqual((await store.listNotes()).notes.map(n=>[n.id,n.slot,n.pocketId]),[[rope.id,2,pocket.id]]);
+  assert.deepEqual((await store.listDrawer()).items.map(d=>[d.id,d.pocketId]),[[existing.id,basket],[spare.id,basket]]);
+});
