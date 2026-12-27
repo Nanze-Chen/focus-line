@@ -44,6 +44,9 @@ contextBridge.exposeInMainWorld("focusLineBridge", {
     ipcRenderer.send("overlay:request-retract");
   },
 
+  splitAvailable() {
+    return ipcRenderer.invoke("overlay:split-available");
+  },
   suggestSteps(goal) {
     return ipcRenderer.invoke("overlay:split-preview", goal);
   },

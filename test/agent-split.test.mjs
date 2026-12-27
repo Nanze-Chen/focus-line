@@ -8,9 +8,17 @@ import path from "node:path";
 import os from "node:os";
 import split from "../src/electron/agent-split.cjs";
 
-const { suggestSteps, validateGoal } = split;
+const { available, suggestSteps, validateGoal } = split;
 const text = "准备一场小组读书会";
 const steps = ["列出三个讨论问题", "选出一个问题写进提纲"];
+
+const HELP = [
+  "  -c, --config <KEY=VALUE>", "  --ephemeral", "  --ignore-user-config",
+  "  --skip-git-repo-check", "  --no-read-memories", "  --no-subagents",
+  "  --web-search <MODE> [possible values: disabled, cached, live]",
+  "  -s, --sandbox <MODE> [possible values: read-only, workspace-write]",
+  "  --color <WHEN>", "  --json", "  --output-schema <FILE>",
+].join("\n");
 
 // Fake both discovery and the CLI so tests never probe an account or send prompts.
 function fakeCli(t, reply, storeQuery = (_cmd, _args, _opts, cb) => cb(new Error("no store"))) {
@@ -22,8 +30,25 @@ function fakeCli(t, reply, storeQuery = (_cmd, _args, _opts, cb) => cb(new Error
     ? { isFile: () => true, uid: 0, mode: 0o755 }
     : statSync(p, ...args));
   t.mock.method(fs, "accessSync", (p, ...args) => isCli(p) ? undefined : accessSync(p, ...args));
-  const call = { count: 0 };
+  const call = { count: 0, probes: [], help: () => HELP, login: () => 0 };
   t.mock.method(cp, "spawn", (cli, args, options) => {
+    if (args.length === 2) {
+      const child = new EventEmitter();
+      const check = args.join(" ");
+      call.probes.push({ cli, args, options, files: fs.readdirSync(options.cwd) });
+      child.kill = signal => { call.probeKilled = signal; };
+      if (check === "exec --help") child.stdout = new PassThrough();
+      queueMicrotask(() => {
+        if (check === "exec --help") {
+          const help = call.help(cli);
+          if (help === null) return;
+          child.stdout.write(help);
+          child.emit("close", 0);
+        } else if (check === "login status") child.emit("close", call.login(cli));
+        else assert.fail("Unexpected probe");
+      });
+      return child;
+    }
     call.count++;
     call.killed = null;
     const schemaPath = args[args.indexOf("--output-schema") + 1];
@@ -186,4 +211,72 @@ test("Windows resolves a signed Store package without passing task content to Po
     await suggestSteps(text);
     assert.doesNotMatch(call.cli, /WindowsApps/);
   }
+});
+
+test("availability runs only isolated help and login exit probes, with no task or login output", async t => {
+  const call = fakeCli(t, () => assert.fail("must not send a goal"));
+  assert.equal(await available(), true);
+  assert.equal(call.count, 0);
+  assert.deepEqual(call.probes.map(p => p.args), [["exec", "--help"], ["login", "status"]]);
+  for (const { options, files } of call.probes) {
+    assert.deepEqual(files, []);
+    assert.equal(fs.existsSync(options.cwd), false);
+    assert.equal(options.env.OPENAI_API_KEY, undefined);
+    assert.equal(options.shell, false);
+    assert.equal(options.windowsHide, true);
+    assert.equal(options.stdio[0], "ignore");
+    assert.equal(options.stdio[2], "ignore");
+  }
+  assert.equal(call.probes[1].options.stdio[1], "ignore");
+});
+
+test("an older CLI cannot fall back to a persistent or less restricted session", async t => {
+  const call = fakeCli(t, () => assert.fail("no inference"));
+  for (const flag of ["--ephemeral", "--ignore-user-config", "--no-subagents",
+    "--no-read-memories", "--sandbox", "--web-search", "--output-schema",
+    "--skip-git-repo-check", "--json", "--config", "--color", "disabled", "read-only"]) {
+    call.help = () => HELP.replace(flag, flag.startsWith("--") ? flag + "-other" : "not-supported");
+    assert.equal(await available(), false, flag);
+  }
+  await assert.rejects(suggestSteps(text), /无法使用已有/);
+  assert.ok(call.probes.every(p => p.args[1] === "--help"));
+  assert.equal(call.count, 0);
+});
+
+test("the first compatible, logged-in CLI is used, and send always probes again", async t => {
+  const call = fakeCli(t, io => respond(io, { steps }));
+  const searched = new Set();
+  call.help = cli => {
+    searched.add(cli);
+    return cli === [...searched][0] ? HELP.replace("--ephemeral", "") : HELP;
+  };
+  call.login = cli => cli === [...searched][1] ? 1 : 0;
+  assert.equal(await available(), true);
+  assert.equal(searched.size, 3);
+  assert.deepEqual(await suggestSteps(text), steps);
+  assert.equal(call.cli, [...searched][2]);
+  assert.equal(call.count, 1);
+  call.login = () => 1;
+  await assert.rejects(suggestSteps(text), /无法使用已有/);
+  assert.equal(call.count, 1);
+  assert.equal(await available(), false);
+  assert.ok(call.probes.every(p => !fs.existsSync(p.options.cwd)));
+});
+
+test("a hung or cancelled capability probe is bounded and cannot start inference", async t => {
+  const call = fakeCli(t, () => assert.fail("no inference"));
+  call.help = () => null;
+  const controller = new AbortController();
+  const pending = suggestSteps(text, { signal: controller.signal });
+  await new Promise(resolve => setImmediate(resolve));
+  controller.abort();
+  await assert.rejects(pending, /已取消/);
+  assert.equal(call.probeKilled, "SIGKILL");
+  const { setTimeout } = globalThis;
+  t.mock.method(globalThis, "setTimeout", (fn, ms, ...args) => setTimeout(fn, ms === 4000 ? 1 : ms, ...args));
+  call.probeKilled = null;
+  assert.equal(await available(), false);
+  assert.equal(call.probeKilled, "SIGKILL");
+  assert.ok(call.probes.every(p => !fs.existsSync(p.options.cwd)));
+  assert.equal(call.count, 0);
 });

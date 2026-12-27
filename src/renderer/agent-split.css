@@ -15,3 +15,20 @@
 .split-agent textarea {width:100%;resize:none;box-sizing:border-box;font:14px/20px var(--humanist-font);padding:4px;margin-top:8px;border:1px solid var(--thread);border-radius:4px;background:transparent;color:var(--ink)}
 .split-agent-actions {display:flex; gap:4px;flex-wrap:wrap;}
 .composer--slice:has(.split-agent) {max-height:min(400px,calc(100vh - 120px));overflow-y:auto;scrollbar-width:thin;}
+.composer--slice .split-hidden { display:none !important; }
+.note-tags:has(.split-badge) .source-pill { display:none; }
+.split-badge {
+  border: 1px solid var(--thread);
+  border-radius: 12px;
+  background: var(--slice-paper, #faf3e4);
+  padding: 1px 7px;
+  font: 600 11px/16px var(--humanist-font);
+  color: #78552d;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.split-badge[data-state="ready"], .split-agent [data-split="use"], .split-agent [data-split="hide"] {
+  background: #e2eddc;
+  color: #355639;
+}
+.split-badge:hover, .split-badge:focus-visible { outline: 2px solid var(--olive); }

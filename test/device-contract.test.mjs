@@ -33,7 +33,7 @@ test("split requires a fresh native confirmation from the app-owned main frame",
   const event = {sender,senderFrame:frame};
   const host = () => ({mainWindow:{webContents:sender,isDestroyed:()=>false},targetPort:18080,ownsApi:true});
   let calls=0, prompts=0, run, consent=false;
-  const ipcMain = {handle(_, fn){run=fn;},on(){},removeHandler(){},removeAllListeners(){}};
+  const ipcMain = {handle(name, fn){if (name === ipc.START) run=fn;},on(){},removeHandler(){},removeAllListeners(){}};
   const dialog = {showMessageBox: async (_,opts) => {
     assert.equal(opts.defaultId,0);
     assert.equal(opts.cancelId,0);
@@ -53,5 +53,25 @@ test("split requires a fresh native confirmation from the app-owned main frame",
   assert.ok((await run(event,card.title)).cancelled);
   assert.equal(prompts,3);
   assert.equal(calls,1);
+  close();
+});
+
+test("split discovery is local, argument-free, coalesced and checked again after navigation", async () => {
+  const frame = {url:"http://127.0.0.1:18080/?mode=overlay"};
+  const sender = {mainFrame:frame,isDestroyed:()=>false,getURL:()=>frame.url};
+  const event = {sender,senderFrame:frame};
+  const host = () => ({mainWindow:{webContents:sender,isDestroyed:()=>false},targetPort:18080,ownsApi:true});
+  let calls=0, check;
+  const ipcMain = {handle(name, fn){if(name===ipc.AVAILABLE)check=fn;},on(){},removeHandler(){},removeAllListeners(){}};
+  const engine = {async available(){calls++;return true;}};
+  const close=ipc.installSplit({host,ipcMain,engine});
+  assert.equal(await check({...event,senderFrame:{...frame}}),false);
+  assert.equal(await check(event,card.title),false);
+  assert.equal(calls,0);
+  assert.deepEqual(await Promise.all([check(event),check(event)]),[true,true]);
+  assert.equal(calls,1);
+  const pending=check(event);
+  frame.url="about:blank";
+  assert.equal(await pending,false);
   close();
 });

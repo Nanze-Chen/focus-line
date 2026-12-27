@@ -79,7 +79,7 @@ function storeBinary(signal) {
 
 // Fixed installation locations only. Do not resolve through a shell, the
 // project folder, a user-entered path, or cmd/PowerShell shims.
-function findCli(store) {
+function* installedClis(store) {
   const home = os.homedir();
   const windows = os.platform() === "win32";
   const arch = process.arch === "arm64" ? "aarch64" : "x86_64";
@@ -111,10 +111,9 @@ function findCli(store) {
       if (!stat.isFile() || (!windows && ((stat.mode & 0o022) ||
           ![0, process.getuid()].includes(stat.uid)))) continue;
       fs.accessSync(real, fs.constants.X_OK);
-      return real;
+      yield real;
     } catch { /* try the next known location */ }
   }
-  throw new Error(UNAVAILABLE);
 }
 
 function environment() {
@@ -133,11 +132,83 @@ const SCHEMA = {
   properties: { steps: { type: "array", items: { type: "string" } } },
 };
 
+// Keep the required options and the actual invocation in sync. A CLI without
+// ephemeral operation or any other isolation flag must never receive a task.
+const EXEC_OPTIONS = [
+  "--ephemeral", "--ignore-user-config", "--skip-git-repo-check",
+  "--no-read-memories", "--no-subagents", "--web-search", "disabled",
+  "--sandbox", "read-only", "--color", "never", "--json", "--output-schema",
+];
+const REQUIRED_FLAGS = [...EXEC_OPTIONS.filter(s => s.startsWith("--")), "--config"];
+
+function supportsSplit(help) {
+  const flags = new Set(Array.from(help.matchAll(/^\s*(?:-\w,\s*)?(--[a-z-]+)(?=\s|=|$)/gm), m => m[1]));
+  return REQUIRED_FLAGS.every(flag => flags.has(flag)) &&
+    /\bread-only\b/.test(help) && /\bdisabled\b/.test(help);
+}
+
+// Only 'exec --help' writes to a pipe. No account information is captured,
+// interpreted or returned by the 'login status' exit-code check.
+function probe(cli, cwd, checkHelp, signal, timeout) {
+  if (signal?.aborted || timeout <= 0) return false;
+  return new Promise(resolve => {
+    let child;
+    try {
+      child = cp.spawn(cli, checkHelp ? ["exec", "--help"] : ["login", "status"], {
+        cwd, env: environment(), shell: false, windowsHide: true,
+        stdio: ["ignore", checkHelp ? "pipe" : "ignore", "ignore"],
+      });
+    } catch { return resolve(false); }
+    let help = "", settled = false;
+    const stop = () => finish(false, true);
+    const timer = setTimeout(stop, Math.min(timeout, 4000));
+    function finish(ok, kill = false) {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", stop);
+      if (kill) child.kill("SIGKILL");
+      resolve(ok);
+    }
+    child.on("error", () => finish(false));
+    child.once("close", code => finish(code === 0 && (!checkHelp || supportsSplit(help))));
+    if (checkHelp) {
+      child.stdout.on("error", stop);
+      child.stdout.setEncoding("utf8");
+      child.stdout.on("data", chunk => {
+        if (settled) return;
+        help += chunk;
+        if (help.length > 65536) stop();
+      });
+    }
+    signal?.addEventListener("abort", stop, { once: true });
+    if (signal?.aborted) stop();
+  });
+}
+
+async function findUsableCli(signal) {
+  const deadline = Date.now() + 15000;
+  const store = os.platform() === "win32" ? await storeBinary(signal) : null;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "focus-probe-"));
+  try {
+    for (const cli of installedClis(store)) {
+      if (signal?.aborted || Date.now() >= deadline) break;
+      if (await probe(cli, dir, true, signal, deadline - Date.now()) &&
+          await probe(cli, dir, false, signal, deadline - Date.now())) return cli;
+    }
+    return null;
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+async function available() {
+  try { return Boolean(await findUsableCli()); } catch { return false; }
+}
+
 function run(cli, cwd, schema, goal, signal) {
   const args = [
-    "exec", "--ephemeral", "--ignore-user-config", "--skip-git-repo-check",
-    "--no-read-memories", "--no-subagents", "--web-search", "disabled",
-    "--sandbox", "read-only", "--color", "never", "--json", "--output-schema", schema,
+    "exec", ...EXEC_OPTIONS, schema,
     "-c", "project_doc_max_bytes=0", "-c", "mcp_servers={}",
     "-c", "features.shell_tool=false", "-c", "features.apps=false",
     "-c", "features.hooks=false", "-c", "features.memories=false",
@@ -207,9 +278,9 @@ async function suggestSteps(value, { signal } = {}) {
   if (signal?.aborted) throw new Error(CANCELLED);
   let scratch;
   try {
-    const store = os.platform() === "win32" ? await storeBinary(signal) : null;
+    const cli = await findUsableCli(signal);
     if (signal?.aborted) throw new Error(CANCELLED);
-    const cli = findCli(store);
+    if (!cli) throw new Error(UNAVAILABLE);
     scratch = fs.mkdtempSync(path.join(os.tmpdir(), "focus-split-"));
     const cwd = path.join(scratch, "empty");
     fs.mkdirSync(cwd, { mode: 0o700 });
@@ -226,4 +297,4 @@ async function suggestSteps(value, { signal } = {}) {
   }
 }
 
-module.exports = { validateGoal, suggestSteps };
+module.exports = { available, validateGoal, suggestSteps };

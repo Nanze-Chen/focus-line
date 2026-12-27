@@ -1086,6 +1086,7 @@
       time.title = new Date(iso).toLocaleString("zh-CN");
     }
 
+    window.focusLineSplit?.decorate(element, note);
     const completeButton = element.querySelector('[data-action="complete"]');
     const sliceButton = element.querySelector('[data-action="slice"]');
     const editButton = element.querySelector('[data-action="edit"]');
@@ -1572,7 +1573,7 @@
       }
     }
 
-    window.focusLineSplit?.attach(form, note);
+    window.focusLineSplit?.attach(form, note, closeComposer);
     return form;
   }
 
@@ -2129,6 +2130,7 @@
     const notes = normalizeNotes(rawNotes);
     const previousIds = new Set(model.notes.map((note) => note.id));
     const nextIds = new Set(notes.map((note) => note.id));
+    window.focusLineSplit?.reconcile(notes);
     const previousCount = model.count;
 
     for (const note of notes) {
@@ -5264,7 +5266,9 @@
 
       if (options.deferToday || options.waitingForAgent) {
         const feedback = options.waitingForAgent
-          ? "已腾出夹位，等待 Agent。未发送任务，可从纸匣恢复。"
+          ? (window.focusLineSplit?.hasJob(note)
+            ? "已腾出夹位。恢复并挂回这张签后，可查看本次拆分。"
+            : "已腾出夹位，等待 Agent。未发送任务，可从纸匣恢复。")
           : "今天先不做，明天恢复推荐。也可随时从纸匣恢复。";
         showCalmReminder(`「${note.title}」已收进纸匣`, feedback);
         announce(feedback);
